@@ -109,9 +109,10 @@ in this release even though the native C ABI serializes its own calls.
 Use `Database.open(path, read_only=True)` for read-only handles, and
 `Database.set_busy_timeout(milliseconds)` to choose how long a call waits for
 another handle. A file database opened without a busy timeout waits up to 10
-seconds. A transaction that conflicts with another handle's commit raises
-`ZovaError` with `status_name == "ZOVA_CONFLICT"`, and waiting does not help:
-roll back and run all of it again. `docs/concurrency.md` lists, per lock
+seconds. A transaction that conflicts with another handle's commit, one to a
+file it used or one that changed a table in any file, raises `ZovaError` with
+`status_name == "ZOVA_CONFLICT"`, and waiting does not help: roll back and run
+all of it again. `docs/concurrency.md` lists, per lock
 error, whether to wait or retry.
 
 A result may hold a code this package does not know, from a newer native
@@ -358,6 +359,14 @@ with zova.Database.open("app.zova") as db:
 SQL `zova_notify(...)` follows the same transaction rules when the surrounding
 transaction/savepoint was opened through Zova helpers; raw SQL transaction
 scopes are rejected because Zova cannot track their notification lifetime.
+`notify` is rejected there too, with an invalid-argument error.
+Outside a transaction, `zova_notify(...)` inside a statement that writes is
+delivered when that statement succeeds and dropped when it fails; in a query it
+is delivered at once.
+
+After a transaction failed with a conflict, `notify` fails with the same error until
+the rollback, and nothing is delivered. So does the next step of an open query
+that calls `zova_notify(...)`: it cannot be read to its end.
 
 Event delivery is queue-only in v0.18: no callbacks, no blocking receive, no
 cross-process delivery, no replay after restart, and no automatic logging of SQL,

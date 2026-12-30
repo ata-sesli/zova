@@ -3240,11 +3240,19 @@ test "cli salvage reads a CWAL set that refuses to open and names the members at
     try expectContains(dry_run.stderr, "cwal_set_needs_repair");
     try expectContains(dry_run.stderr, "newest commit marker ");
     try expectContains(dry_run.stderr, ": main; behind: vector_store (");
+    // Such a set is read outside the protocol, which has no read of every
+    // file at one commit (#848).
+    try expectContains(dry_run.stderr, "\"one_moment\": false");
+    var dry_run_text = try runCli(&.{ "zova", "salvage", "--dry-run", main_path });
+    defer dry_run_text.deinit();
+    try expectCliCode(&dry_run_text, 4);
+    try expectContains(dry_run_text.stderr, "one_moment: false (");
 
     var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
     defer salvage.deinit();
     try expectCliCode(&salvage, 0);
     try expectContains(salvage.stdout, "cwal_set_needs_repair");
+    try expectContains(salvage.stdout, "\"one_moment\": false");
 
     // The source is as it was, and the destination is a new single file,
     // CWAL as every new database is, with the rows and vectors each member
@@ -4133,6 +4141,255 @@ test "cli store creation and split name the WAL or journal that a deleted databa
     var split = try runCli(&.{ "zova", "split", "--objects", main_path, store_path });
     defer split.deinit();
     try std.testing.expectEqual(@as(u8, 0), split.code);
+}
+
+/// Another handle's commit between two reads of one command: an object, a
+/// vector, a row and a key together, so any committed state holds as many of
+/// each.
+const CommitBetweenReads = struct {
+    var path: [:0]const u8 = undefined;
+    var commits: u8 = 0;
+    /// The points between two reads that pass before the commit.
+    var skip: u8 = 0;
+    var failure: ?anyerror = null;
+
+    fn arm(main: [:0]const u8) void {
+        path = main;
+        skip = 0;
+        commits = 0;
+        failure = null;
+        cli.common.read_hook = run;
+    }
+
+    fn run(_: *zova.Database) void {
+        if (commits != 0) return;
+        if (skip != 0) {
+            skip -= 1;
+            return;
+        }
+        commits += 1;
+        commit() catch |err| {
+            failure = err;
+        };
+    }
+
+    fn commit() !void {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try add(&db, "two");
+    }
+
+    fn add(db: *zova.Database, name: []const u8) !void {
+        try db.begin();
+        errdefer db.rollback() catch {};
+        _ = try db.putObject(name);
+        try db.putVector("docs", name, .{ .f32 = &.{ 1.0, 2.0 } });
+        try db.exec("insert into things(name) values ('x')");
+        try db.kvPut("things", name, "x");
+        try db.commit();
+    }
+
+    fn create(main: [:0]const u8, stores: ?[2][:0]const u8) !void {
+        var db = try zova.Database.create(main);
+        defer db.deinit();
+        if (stores) |files| {
+            try zova.createObjectStore(files[0]);
+            try zova.createVectorStore(files[1]);
+            try db.bindNamedStore(.object, "default", files[0]);
+            try db.bindNamedStore(.vector, "default", files[1]);
+        }
+        try db.createVectorCollection("docs", .{ .dimensions = 2, .metric = .l2 });
+        try db.exec("create table things(id integer primary key, name text)");
+        try add(&db, "one");
+    }
+
+    /// The one commit succeeded, and the report counts `expected` objects
+    /// and as many vectors.
+    fn check(result: *const CliResult, expected: i64) !void {
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(u8, 1), commits);
+        errdefer std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
+        try std.testing.expectEqual(@as(u8, 0), result.code);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.stdout, .{});
+        defer parsed.deinit();
+        for ([_][2][]const u8{ .{ "objects", "count" }, .{ "vectors", "rows" } }) |name| {
+            const group = parsed.value.object.get(name[0]) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(expected, (group.object.get(name[1]) orelse return error.TestUnexpectedResult).integer);
+        }
+    }
+};
+
+test "cli info and stats report the numbers of one moment beside a writer" {
+    defer cli.common.read_hook = null;
+    for ([_]bool{ false, true }) |bound| for ([_][]const u8{ "info", "stats" }) |command| {
+        errdefer std.debug.print("{s}, stores bound: {}\n", .{ command, bound });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "moment.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "moment-objects.zova");
+        const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moment-vectors.zova");
+        try CommitBetweenReads.create(main_path, if (bound) .{ objects, vectors } else null);
+        CommitBetweenReads.arm(main_path);
+        var beside = try runCli(&.{ "zova", command, "--json", main_path });
+        defer beside.deinit();
+        try CommitBetweenReads.check(&beside, 1);
+        // The next one sees the commit.
+        var after = try runCli(&.{ "zova", command, "--json", main_path });
+        defer after.deinit();
+        try CommitBetweenReads.check(&after, 2);
+    };
+}
+
+/// A statement of the command's own handle fails between two of its reads,
+/// as with a page that cannot be read. SQLite ends the transaction then.
+const ReadErrorBetweenReads = struct {
+    const c = zova.sqlite.c;
+    /// The points between two reads that pass before the error.
+    var skip: u8 = 0;
+    var dropped: bool = false;
+
+    fn arm(points: u8) void {
+        skip = points;
+        dropped = false;
+        cli.common.read_hook = run;
+    }
+
+    fn run(db: *zova.Database) void {
+        if (dropped) return;
+        if (skip != 0) {
+            skip -= 1;
+            return;
+        }
+        const handle = db.sqlite_db.handle;
+        const held = c.sqlite3_get_autocommit(handle) == 0;
+        if (c.sqlite3_create_function_v2(handle, "zova_test_read_error", 0, c.SQLITE_UTF8, null, fail, null, null, null) != c.SQLITE_OK) return;
+        db.exec("select zova_test_read_error() from sqlite_schema") catch {};
+        dropped = held and c.sqlite3_get_autocommit(handle) != 0;
+    }
+
+    fn fail(context: ?*c.sqlite3_context, _: c_int, _: [*c]?*c.sqlite3_value) callconv(.c) void {
+        c.sqlite3_result_error_code(context, c.SQLITE_IOERR);
+    }
+};
+
+test "cli reads what is left after an error that ends its read (#848)" {
+    defer cli.common.read_hook = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "error.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "error-objects.zova");
+    const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "error-vectors.zova");
+    const copy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "error-copy.zova");
+    try CommitBetweenReads.create(main_path, .{ objects, vectors });
+    for ([_][]const []const u8{
+        &.{ "zova", "info", "--json", main_path },
+        &.{ "zova", "stats", "--json", main_path },
+        &.{ "zova", "doctor", "--json", main_path },
+        &.{ "zova", "doctor", "--json", main_path },
+        &.{ "zova", "check", "--deep", "--json", main_path },
+    }, [_]u8{ 0, 0, 0, 1, 0 }) |args, points| {
+        errdefer std.debug.print("^ {s}, points before the error: {d}\n", .{ args[1], points });
+        cli.common.read_hook = null;
+        var clean = try runCli(args);
+        defer clean.deinit();
+        ReadErrorBetweenReads.arm(points);
+        var after = try runCli(args);
+        defer after.deinit();
+        try std.testing.expect(ReadErrorBetweenReads.dropped);
+        try std.testing.expectEqual(clean.code, after.code);
+        // The same numbers; the checks also say that they no longer belong
+        // to one moment.
+        const says = std.mem.eql(u8, args[1], "doctor") or std.mem.eql(u8, args[1], "check");
+        try std.testing.expectEqual(says, std.mem.indexOf(u8, clean.stdout, "\"one_moment\": true") != null);
+        const expected = try std.mem.replaceOwned(u8, std.testing.allocator, clean.stdout, "\"one_moment\": true", "\"one_moment\": false");
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, after.stdout);
+        if (!says) continue;
+        // `args` without `--json`.
+        var words: [4][]const u8 = undefined;
+        var len: usize = 0;
+        for (args) |word| if (!std.mem.eql(u8, word, "--json")) {
+            words[len] = word;
+            len += 1;
+        };
+        ReadErrorBetweenReads.arm(points);
+        var text = try runCli(words[0..len]);
+        defer text.deinit();
+        try expectContains(text.stdout, "one_moment: false (");
+        cli.common.read_hook = null;
+        var clean_text = try runCli(words[0..len]);
+        defer clean_text.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, clean_text.stdout, "one_moment") == null);
+    }
+    // While the plan is made, or during the copy.
+    for ([_]u8{ 0, 1, 0, 1, 2 }, [_]bool{ true, true, false, false, false }) |points, dry_run| {
+        errdefer std.debug.print("^ salvage, dry run: {}, points before the error: {d}\n", .{ dry_run, points });
+        tmp.dir.deleteFile(std.testing.io, "error-copy.zova") catch {};
+        ReadErrorBetweenReads.arm(points);
+        var result = try runCli(if (dry_run)
+            &.{ "zova", "salvage", "--dry-run", "--json", main_path }
+        else
+            &.{ "zova", "salvage", "--json", main_path, copy });
+        defer result.deinit();
+        try std.testing.expect(ReadErrorBetweenReads.dropped);
+        try expectSalvagedAt(&result, if (dry_run) "recoverable" else "copied", 1, false);
+    }
+}
+
+/// The numbers under `group` in a salvage report, all of them `expected`.
+fn expectSalvaged(result: *const CliResult, group: []const u8, expected: i64) !void {
+    return expectSalvagedAt(result, group, expected, true);
+}
+
+fn expectSalvagedAt(result: *const CliResult, group: []const u8, expected: i64, one_moment: bool) !void {
+    errdefer std.debug.print("{s}{s}", .{ result.stdout, result.stderr });
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.stdout, .{});
+    defer parsed.deinit();
+    const counts = (parsed.value.object.get(group) orelse return error.TestUnexpectedResult).object;
+    for ([_][]const u8{ "user_rows", "kv_entries", "objects", "vectors" }) |name| {
+        errdefer std.debug.print("{s}.{s}\n", .{ group, name });
+        try std.testing.expectEqual(expected, (counts.get(name) orelse return error.TestUnexpectedResult).integer);
+    }
+    try std.testing.expectEqual(one_moment, (parsed.value.object.get("one_moment") orelse return error.TestUnexpectedResult).bool);
+}
+
+test "cli salvage copies one moment beside a writer (#848)" {
+    defer cli.common.read_hook = null;
+    // The commit comes while the plan is made, or during the copy.
+    for ([_]bool{ false, true }) |bound| for ([_]u8{ 0, 1, 2 }) |skip| for ([_]bool{ true, false }) |dry_run| {
+        if (dry_run and skip == 2) continue;
+        errdefer std.debug.print("stores bound: {}, dry run: {}, points before the commit: {d}\n", .{ bound, dry_run, skip });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "moment.zova");
+        const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "moment-objects.zova");
+        const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moment-vectors.zova");
+        const copy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moment-copy.zova");
+        try CommitBetweenReads.create(main_path, if (bound) .{ objects, vectors } else null);
+        CommitBetweenReads.arm(main_path);
+        CommitBetweenReads.skip = skip;
+        var beside = try runCli(if (dry_run)
+            &.{ "zova", "salvage", "--dry-run", "--json", main_path }
+        else
+            &.{ "zova", "salvage", "--json", main_path, copy });
+        defer beside.deinit();
+        if (CommitBetweenReads.failure) |err| return err;
+        try std.testing.expectEqual(@as(u8, 1), CommitBetweenReads.commits);
+        try expectSalvaged(&beside, "recoverable", 1);
+        // The next one sees the commit.
+        var after = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", main_path });
+        defer after.deinit();
+        try expectSalvaged(&after, "recoverable", 2);
+        if (dry_run) continue;
+        try expectSalvaged(&beside, "copied", 1);
+        var copied = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", copy });
+        defer copied.deinit();
+        try expectSalvaged(&copied, "recoverable", 1);
+    };
 }
 
 test "cli bind suggests a split only when main holds data of the store's kind (#796)" {
@@ -6248,11 +6505,26 @@ test "cli read-write commands run beside an idle writer and report Busy only whe
         defer writer.deinit();
         var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
         defer reader.deinit();
-        try expectWriterBusy(
-            &.{ "zova", "compact", main_path, compact_path },
-            &.{ "zova", "compact", "--json", main_path, compact_path },
-            main_path,
-        );
+        // `compact` writes nothing to its source, so it is not blocked (#876).
+        // The copy has the last commit, without what the writer has not saved.
+        for ([_][]const u8{ "--no-verify", "--json" }, [_][]const u8{ "beside-text.zova", "beside-json.zova" }) |flag, name| {
+            var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const copy_path = try testingDbPath(&copy_buffer, tmp.sub_path[0..], name);
+            var result = try runCli(&.{ "zova", "compact", flag, main_path, copy_path });
+            defer result.deinit();
+            errdefer std.debug.print("compact {s}: {s}\n", .{ flag, result.stderr });
+            try expectCliCode(&result, 0);
+            var copy = try zova.Database.open(copy_path);
+            defer copy.deinit();
+            var rows = try copy.prepare("select count(*), sum(x) from t");
+            defer rows.deinit();
+            try std.testing.expect(try rows.step() == .row);
+            try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+            try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(1));
+            try std.testing.expect(try copy.hasVector("docs", "a"));
+            try std.testing.expect(!try copy.hasVector("docs", "b"));
+            try std.testing.expect(try copy.hasGraphNode("g", "n1"));
+        }
         try expectWriterBusy(
             &.{ "zova", "object-store", "bind", main_path, objects_path },
             &.{ "zova", "object-store", "bind", "--json", main_path, objects_path },

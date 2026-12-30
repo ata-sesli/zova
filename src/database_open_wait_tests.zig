@@ -131,14 +131,9 @@ const Fixture = struct {
         try testing.expectEqual(.killed, try cwal_child.outcome(&child));
     }
 
-    fn reached(self: *Fixture, point: []const u8) !void {
+    fn reached(self: *Fixture, child: *test_child.Child, point: []const u8) !void {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buffer, "{s}/{s}.reached", .{ self.dir, point });
-        for (0..60_000) |_| {
-            if (std.Io.Dir.cwd().access(testing.io, path, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
-        return error.Timeout;
+        return child.reaches(try std.fmt.bufPrint(&buffer, "{s}/{s}.reached", .{ self.dir, point }));
     }
 
     fn go(self: *Fixture, point: []const u8) !void {
@@ -184,15 +179,6 @@ fn openLater(result: *anyerror!void, operation: Operation, main: []const u8, rea
     openInThread(result, operation, main, read_only);
 }
 
-/// Wait at most `ms` for the child to end.
-fn endsWithin(child: anytype, ms: usize) !bool {
-    for (0..ms) |_| {
-        if (!child.running()) return true;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return false;
-}
-
 /// False if the open and the operation wait for each other.
 fn beside(operation: Operation, read_only: bool, one_process: bool, mutation: []const u8) !bool {
     var fixture: Fixture = undefined;
@@ -209,7 +195,7 @@ fn beside(operation: Operation, read_only: bool, one_process: bool, mutation: []
     defer if (holder_open) holder.kill();
     var name: [32]u8 = undefined;
     const paused = try std.fmt.bufPrint(&name, "o.{s}", .{operation.alonePoint()});
-    try fixture.reached(paused);
+    try fixture.reached(&holder, paused);
     var opener: ?test_child.Child = if (one_process) null else try cwal_child.spawn(openIt, .{ operation, fixture.main, read_only }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
     var opener_open = !one_process;
     defer if (opener_open) opener.?.kill();
@@ -217,12 +203,12 @@ fn beside(operation: Operation, read_only: bool, one_process: bool, mutation: []
     try testing.expect(holder.running());
     if (opener) |*child| try testing.expect(child.running());
     try fixture.go(paused);
-    const limit: usize = if (mutation.len == 0) 60_000 else 3_000;
-    if (!try endsWithin(&holder, limit)) return false;
+    const limit: i64 = if (mutation.len == 0) 60_000 else 3_000;
+    if (!try holder.endsWithin(limit)) return false;
     holder_open = false;
     try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
     if (opener) |*child| {
-        if (!try endsWithin(child, limit)) return false;
+        if (!try child.endsWithin(limit)) return false;
         opener_open = false;
         try testing.expectEqual(.finished, try cwal_child.outcome(child));
     }
@@ -267,18 +253,44 @@ fn after(operation: Operation, comptime point: []const u8, read_only: bool, held
     } });
     var opener_open = true;
     defer if (opener_open) opener.kill();
-    try fixture.reached("o." ++ point);
-    if (applier) |*handle| {
-        // It closes the handle.
-        _ = try handle.promote();
+    try fixture.reached(&opener, "o." ++ point);
+    if (applier) |handle| {
+        // `promote` closes the handle, also when it fails.
         applier = null;
+        var standby = handle;
+        if (blocksPromotion(operation, point)) {
+            try promotionBlocked(&fixture, &opener, &opener_open, &standby, point);
+            return error.PromotionBlocked;
+        }
+        _ = try standby.promote();
     } else try run(operation, fixture.main, fixture.moved);
     var handle: ?Database = if (held) try Database.openWithOptions(fixture.main, .{ .read_only = operation == .promote }) else null;
     defer if (handle) |*db| db.deinit();
     try fixture.go("o." ++ point);
-    if (!try endsWithin(&opener, 60_000)) return error.WaitsForever;
+    if (!try opener.endsWithin(60_000)) return error.WaitsForever;
     opener_open = false;
     return cwal_child.outcome(&opener);
+}
+
+/// Windows renames no directory in which another handle has a file open, and
+/// an open at "open-gate" has the stores' `-cwal-own` files in the standby's.
+fn blocksPromotion(operation: Operation, point: []const u8) bool {
+    return builtin.os.tag == .windows and operation == .promote and std.mem.eql(u8, point, "open-gate");
+}
+
+/// A promotion that `blocksPromotion` is `Busy` once its busy timeout has
+/// passed, and an interrupted one: the open fails with that, and another
+/// promotion ends it.
+fn promotionBlocked(fixture: *Fixture, opener: *test_child.Child, opener_open: *bool, standby: *replication.Standby, comptime point: []const u8) !void {
+    try testing.expectError(error.Busy, standby.promote());
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
+    try fixture.go("o." ++ point);
+    if (!try opener.endsWithin(60_000)) return error.WaitsForever;
+    opener_open.* = false;
+    try testing.expectEqual(.failed, try cwal_child.outcome(opener));
+    try run(.promote, fixture.main, fixture.moved);
+    var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+    db.deinit();
 }
 
 test "#791 an open uses nothing that it read before it had the gate" {
@@ -286,8 +298,10 @@ test "#791 an open uses nothing that it read before it had the gate" {
     for (std.enums.values(Operation)) |operation| for ([_]bool{ true, false }) |read_only| {
         if (operation == .promote and !read_only) continue;
         inline for (.{ "open-gate", "read-file" }) |point| for ([_]bool{ false, true }) |held| {
+            if (held and blocksPromotion(operation, point)) continue;
             errdefer std.debug.print("case {t} {s} read_only={} held={}\n", .{ operation, point, read_only, held });
-            try testing.expectEqual(.finished, try after(operation, point, read_only, held, ""));
+            const outcome = after(operation, point, read_only, held, "");
+            if (blocksPromotion(operation, point)) try testing.expectError(error.PromotionBlocked, outcome) else try testing.expectEqual(.finished, try outcome);
         };
     };
 }
@@ -316,19 +330,19 @@ fn gateTaken(operation: Operation, mutation: []const u8) !cwal_child.Outcome {
     defer if (holder_open) holder.kill();
     var name: [32]u8 = undefined;
     const paused = try std.fmt.bufPrint(&name, "h.{s}", .{operation.alonePoint()});
-    try fixture.reached(paused);
+    try fixture.reached(&holder, paused);
     var opener = try cwal_child.spawn(openIt, .{ operation, fixture.main, true }, .{ .env = &.{
         .{ "CWAL_PAUSE", "open-gated" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" },
     } });
     var opener_open = true;
     defer if (opener_open) opener.kill();
-    try fixture.reached("o.open-gated");
+    try fixture.reached(&opener, "o.open-gated");
     try fixture.go(paused);
     try testing.io.sleep(.fromMilliseconds(500), .awake);
     try fixture.go("o.open-gated");
-    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    if (!try holder.endsWithin(60_000)) return error.WaitsForever;
     holder_open = false;
-    if (!try endsWithin(&opener, 60_000)) return error.WaitsForever;
+    if (!try opener.endsWithin(60_000)) return error.WaitsForever;
     opener_open = false;
     const outcome = try cwal_child.outcome(&holder);
     if (outcome == .finished) try testing.expectEqual(.finished, try cwal_child.outcome(&opener));
@@ -379,17 +393,17 @@ fn everyStep(operation: Operation, read_only: bool, mutation: []const u8) !void 
         errdefer std.debug.print("step {s}\n", .{point});
         var name: [64]u8 = undefined;
         const label = try std.fmt.bufPrint(&name, "h.{s}", .{point});
-        try fixture.reached(label);
+        try fixture.reached(&holder, label);
         openers[opened] = try cwal_child.spawn(openIt, .{ operation, fixture.main, read_only }, .{});
         opened += 1;
         try testing.io.sleep(.fromMilliseconds(150), .awake);
         try fixture.go(label);
     }
-    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    if (!try holder.endsWithin(60_000)) return error.WaitsForever;
     holder_open = false;
     try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
     for (openers[0..opened], points) |*opener, point| {
-        if (!try endsWithin(opener, 60_000)) return error.WaitsForever;
+        if (!try opener.endsWithin(60_000)) return error.WaitsForever;
         waited += 1;
         errdefer std.debug.print("the open at {s}\n", .{point});
         try testing.expectEqual(.finished, try cwal_child.outcome(opener));
@@ -436,17 +450,17 @@ fn standbyBeside(promoter: []const u8, mutation: []const u8) !void {
     var renamed = false;
     inline for (points) |point| {
         errdefer std.debug.print("step {s}\n", .{point});
-        try fixture.reached("h." ++ point);
+        try fixture.reached(&holder, "h." ++ point);
         if (comptime std.mem.eql(u8, point, "promote-retire")) renamed = true;
         var other = try cwal_child.spawn(openStandby, .{ fixture.main, renamed }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
         var other_open = true;
         defer if (other_open) other.kill();
-        if (!try endsWithin(&other, if (mutation.len == 0) 60_000 else 3_000)) return error.WaitsForever;
+        if (!try other.endsWithin(if (mutation.len == 0) 60_000 else 3_000)) return error.WaitsForever;
         other_open = false;
         try testing.expectEqual(.finished, try cwal_child.outcome(&other));
         try fixture.go("h." ++ point);
     }
-    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    if (!try holder.endsWithin(60_000)) return error.WaitsForever;
     holder_open = false;
     try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
     var db = try Database.openWithOptions(fixture.main, .{ .read_only = true });
@@ -472,7 +486,7 @@ fn standbyRenamed(point: []const u8, mutation: []const u8) !void {
     } });
     var holder_open = true;
     defer if (holder_open) holder.kill();
-    try fixture.reached("h.promote-released");
+    try fixture.reached(&holder, "h.promote-released");
     var other = try cwal_child.spawn(openStandby, .{ fixture.main, false }, .{ .env = &.{
         .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" }, .{ "CWAL_MUTATE", mutation },
     } });
@@ -480,15 +494,15 @@ fn standbyRenamed(point: []const u8, mutation: []const u8) !void {
     defer if (other_open) other.kill();
     var name: [64]u8 = undefined;
     const label = try std.fmt.bufPrint(&name, "o.{s}", .{point});
-    try fixture.reached(label);
+    try fixture.reached(&other, label);
     try fixture.go("h.promote-released");
-    try fixture.reached("h.promote-retire");
+    try fixture.reached(&holder, "h.promote-retire");
     try fixture.go(label);
-    if (!try endsWithin(&other, 60_000)) return error.WaitsForever;
+    if (!try other.endsWithin(60_000)) return error.WaitsForever;
     other_open = false;
     const outcome = try cwal_child.outcome(&other);
     try fixture.go("h.promote-retire");
-    if (!try endsWithin(&holder, 60_000)) return error.WaitsForever;
+    if (!try holder.endsWithin(60_000)) return error.WaitsForever;
     holder_open = false;
     try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
     try testing.expectEqual(.finished, outcome);
@@ -551,9 +565,12 @@ test "#791 a reader of a standby that is promoted before it has the gate" {
     const no_look = "open-error-unconfirmed";
     inline for (.{ .{ "standby-found", no_look }, .{ "open-gate", no_look ++ ",open-unchecked" } }) |case| {
         errdefer std.debug.print("case {s}\n", .{case[0]});
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, ""));
-        try testing.expectEqual(.finished, try after(.promote, case[0], true, false, no_look));
-        try testing.expectEqual(.failed, try after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
+        // The test before this one has this case.
+        if (!blocksPromotion(.promote, case[0])) {
+            try testing.expectEqual(.finished, try after(.promote, case[0], true, false, ""));
+            try testing.expectEqual(.finished, try after(.promote, case[0], true, false, no_look));
+            try testing.expectEqual(.failed, try after(.promote, case[0], true, false, case[1] ++ ",standby-error-unconfirmed"));
+        }
     }
 }
 
@@ -620,7 +637,7 @@ fn fewDescriptors(operation: Operation, read_only: bool, most: u32, mutation: []
         var child = try cwal_child.spawn(openWithin, .{ operation, fixture.main, fixture.moved, read_only, limit }, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
         var child_open = true;
         defer if (child_open) child.kill();
-        if (!try endsWithin(&child, if (mutation.len == 0) 60_000 else 3_000)) return error.WaitsForever;
+        if (!try child.endsWithin(if (mutation.len == 0) 60_000 else 3_000)) return error.WaitsForever;
         child_open = false;
         if (try cwal_child.outcome(&child) != .finished) {
             refused += 1;
@@ -718,12 +735,12 @@ const Claim = struct {
             .{ "CWAL_MUTATE", mutation }, .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", self.dir }, .{ "CWAL_LABEL", "b" },
         } });
         var buffer: [64]u8 = undefined;
-        try self.reached(try std.fmt.bufPrint(&buffer, "b.{s}", .{point}));
+        try self.reached(&self.binder.?, try std.fmt.bufPrint(&buffer, "b.{s}", .{point}));
     }
 
-    fn reached(self: *Claim, point: []const u8) !void {
+    fn reached(self: *Claim, child: *test_child.Child, point: []const u8) !void {
         var fixture: Fixture = .{ .dir = self.dir };
-        return fixture.reached(point);
+        return fixture.reached(child, point);
     }
 
     fn go(self: *Claim, point: []const u8) !void {
@@ -880,11 +897,11 @@ fn openBesideVisit(mutation: []const u8) !cwal_child.Outcome {
     var opener_open = true;
     defer if (opener_open) opener.kill();
     if (mutation.len != 0) {
-        try claim.reached("o.claim-waits");
+        try claim.reached(&opener, "o.claim-waits");
         try claim.go("o.claim-waits");
     }
     try claim.go("b.bind-visits");
-    if (!try endsWithin(&opener, 60_000)) return error.WaitsForever;
+    if (!try opener.endsWithin(60_000)) return error.WaitsForever;
     opener_open = false;
     const outcome = try cwal_child.outcome(&opener);
     try testing.expectEqual(.failed, try cwal_child.outcome(&claim.binder.?));

@@ -868,7 +868,7 @@ fn sweepRecovery(fx: *Fixture, k: u64, pre: [:0]const u8, first: ?u64) !?Stats {
 /// apply record (a lagging record: redo applies k again).
 const recovery_starts = [_][:0]const u8{ "standby-before_commit", "sync-m0", "hook", "standby-after_commit" };
 
-test "a recovery killed at every event, once and twice in a row, converges" {
+test "a recovery killed at every event converges" {
     if (!cwal_set.available) return error.SkipZigTest;
     var fx: Fixture = undefined;
     try fx.init();
@@ -883,10 +883,18 @@ test "a recovery killed at every event, once and twice in a row, converges" {
             try testing.expect(stats.killed > 0);
         }
     }
-    // Twice in a row: the second recovery is killed at every event after a
-    // first one killed a quarter, half and three quarters of the way, for
-    // the bind, the shrink, and the unbind with the slot reuse after it,
-    // each from a torn commit and from a lagging record.
+}
+
+// The second recovery is killed at every event after a first one killed a
+// quarter, half and three quarters of the way, for the bind, the shrink, and
+// the unbind with the slot reuse after it, each from a torn commit and from a
+// lagging record.
+test "a recovery killed twice in a row converges" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    fx.closeSource();
     for ([_]u64{ 2, 4, 6 }) |kk| {
         for ([_][:0]const u8{ "sync-m0", "standby-after_commit" }) |pre| {
             const events = ((try sweepRecovery(&fx, kk, pre, null)) orelse return error.NotReached).runs;
@@ -1333,6 +1341,90 @@ fn readerAcrossUnbind(pause: [:0]const u8, refresh: bool) !void {
 test "a reader whose member list predates an applied unbind opens without the removed store" {
     if (!cwal_set.available) return error.SkipZigTest;
     try readerAcrossUnbind("standby-members", false);
+}
+
+/// The reader of the next test. `damaged` is another database, with a damaged
+/// prepare file, which each refusal must name.
+fn readerThenDamaged(main: [:0]const u8, damaged: [:0]const u8) !void {
+    try expectDamagedPrepare(damaged);
+    {
+        var db = try Database.openWithOptions(main, .{ .read_only = true });
+        defer db.deinit();
+        if (try boundStores(&db) != 2) return error.StoreListed;
+    }
+    try expectDamagedPrepare(damaged);
+}
+
+fn expectDamagedPrepare(path: [:0]const u8) !void {
+    try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(path, .{ .read_only = true }));
+    const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+    if (std.mem.indexOf(u8, detail, "is damaged") != null) return;
+    std.debug.print("#843: {s}\n", .{detail});
+    return error.WrongDetail;
+}
+
+/// A standby reader is refused over the file of a store that has left the
+/// set, and lists the stores again. `mutation` is the reader's.
+fn readerRefusedThenListsAgain(mutation: [:0]const u8) !Outcome {
+    const a = testing.allocator;
+    var fixture: fixtures.ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const damaged = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/damaged.zova", .{fixture.dir}, 0);
+    {
+        const xid: zova.PreparedXid = @splat(0x43);
+        var db = try Database.create(damaged);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into t values (1)");
+        _ = try db.prepareTransaction(xid);
+        var buffer: [1100]u8 = undefined;
+        const file = try cwal.Conn.sidecarPath(&buffer, damaged, &xid, false);
+        const cwd = std.Io.Dir.cwd();
+        const bytes = try cwd.readFileAlloc(testing.io, file, arena.allocator(), .limited(1 << 20));
+        bytes[300] ^= 1;
+        try cwd.writeFile(testing.io, .{ .sub_path = file, .data = bytes });
+    }
+    // Store `three` takes the slot that `two` leaves.
+    try fixture.source.unbind("two");
+    try fixture.source.bind("three");
+    const envelope = try fixture.source.cut();
+    defer a.free(envelope);
+    const reached = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/r.standby-members.reached", .{fixture.dir}, 0);
+    const go = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/r.standby-members.go", .{fixture.dir}, 0);
+    var handle = try replication.Standby.open(a, fixture.main);
+    var handle_open = true;
+    defer if (handle_open) handle.close();
+    try handle.receive(envelope);
+    var child = try cwal_child.spawn(readerThenDamaged, .{ fixture.main, damaged }, .{ .env = &.{
+        .{ "CWAL_PAUSE", "standby-members" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "r" },
+        .{ "CWAL_MUTATE", mutation },
+    } });
+    defer child.kill();
+    try waitForFile(reached);
+    {
+        // As if the removal of `two`'s file had failed.
+        cwal.fault.mutate = "standby-keeps-departed";
+        defer cwal.fault.mutate = "";
+        try testing.expectEqual(@as(usize, 1), try handle.apply(0));
+    }
+    handle.close();
+    handle_open = false;
+    touch(go);
+    return cwal_child.outcome(&child);
+}
+
+test "#843 an error after a standby's open does not name a store that an earlier attempt was refused over" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(Outcome.finished, try readerRefusedThenListsAgain(""));
+}
+
+test "#843 mutation: a name kept from an earlier attempt is in another database's error" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectEqual(Outcome.failed, try readerRefusedThenListsAgain("old-names-kept"));
 }
 
 test "a reader that lists a store before an applied unbind removes its file reads without it" {
@@ -5426,6 +5518,7 @@ test "#710 a torn unbind, its store bound to another database since: the first o
         const kept = s.checkB(end, if (live) |*db| db else null);
         if (live) |*db| db.deinit();
         const back = if (moveDatabase(s.store, s.spare, false)) |_| blk: {
+            try @import("zova_test_support.zig").testingNextFileTime();
             try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = s.store, .data = own });
             // The set died, and the copy has another modification time: it
             // counts as a replaced store until a relocation accepts it.
@@ -6608,7 +6701,8 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
     // The claim of the store forgets the stamps too, unless the other set's
     // main had this one's path. Without that (`changed-elsewhere`), the repair
     // alone has to.
-    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| {
+    for ([_][:0]const u8{ "", "changed-elsewhere", "changed-elsewhere,changed-by-repair", "changed-elsewhere,live-by-repair" }, 0..) |mutation, n| for ([_]u32{ cwal.snap_layout, 11 }) |layout| {
+        errdefer std.debug.print("#631 {s}, layout {d}\n", .{ mutation, layout });
         // Dead at each step of recording the store as this set's again, and
         // just after it.
         var refused: usize = 0;
@@ -6616,6 +6710,8 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
             var t: ResetScenario = undefined;
             try t.init(&context);
             defer t.deinit();
+            // 2.0.0-alpha.3 may have used the set last (#546).
+            try setLayout(t.s.a, layout);
             var buffer: [24]u8 = undefined;
             const j = t.job();
             _ = runChild(&.{ .{ "CWAL_MUTATE", mutation }, .{ "CWAL_CRASH_TAG", reset_tags }, try crashAtEnv(&buffer, at) }, &j);
@@ -6629,7 +6725,17 @@ test "#631 mutation changed-by-repair: a killed repair of a store's marker looks
             }
         }
         try testing.expectEqual(n >= 2, refused != 0);
-    }
+    };
+}
+
+/// Make the shared page of a set that no process has open look as if a release
+/// with this layout wrote it.
+fn setLayout(main: [:0]const u8, layout: u32) !void {
+    var buffer: [1024]u8 = undefined;
+    const fd = try cwal.os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-snap", .{main}, 0), .{ .access = .read_write });
+    defer cwal.os.close(fd);
+    const bytes = std.mem.asBytes(&layout);
+    try testing.expectEqual(@as(isize, bytes.len), @as(isize, @intCast(cwal.os.pwrite(fd, bytes, bytes.len, @offsetOf(cwal.SnapPage, "layout")))));
 }
 
 test "#716 a store's marker of 0 without another database's record: the set stays refused" {
@@ -7147,10 +7253,40 @@ test "#730 an unbound store counts as deleted only if its folder can be read and
 
 test "#730 an unbound store at a mount point comes back after another unbind took its place" {
     if (!cwal_set.available) return error.SkipZigTest;
+    // With commits in its WAL, without, and with only such frames as a
+    // prepare leaves (#555).
+    try backAtMountPoint("unbind-committed", false);
+    try backAtMountPoint("unbind-departed-checkpointed", false);
+    try backAtMountPoint("unbind-departed-checkpointed", true);
+}
+
+test "#555 mutation leftovers-as-commits: a store that came back is refused for frames that are no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "leftovers-as-commits" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    try testing.expectError(error.BoundStoreInvalid, backAtMountPoint("unbind-departed-checkpointed", true));
+}
+
+/// Make the WAL at `path` one whose frames are no commit: each has another
+/// salt than the header.
+fn writeLeftovers(s: *OwnerScenario, path: []const u8) !void {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const name = try testingDbPath(&buffer, s.cell.tmp.sub_path[0..], "frames.db");
+    var db = try @import("sqlite.zig").Database.open(name);
+    defer db.deinit();
+    try db.exec("pragma journal_mode = wal; create table t(x); insert into t values (zeroblob(9000))");
+    var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{name}), testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var at: usize = 32;
+    while (at < bytes.len) : (at += 24 + 4096) bytes[at + 8] ^= 0xff;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = bytes });
+}
+
+fn backAtMountPoint(point: [:0]const u8, leftovers: bool) !void {
     const cwd = std.Io.Dir.cwd();
-    // With commits in its WAL, and without.
-    for ([_][:0]const u8{ "unbind-committed", "unbind-departed-checkpointed" }) |point| {
-        errdefer std.debug.print("#730 back, killed at {s}\n", .{point});
+    {
+        errdefer std.debug.print("#730 back, killed at {s}, leftovers {}\n", .{ point, leftovers });
         var s: OwnerScenario = undefined;
         try s.init(true, false);
         defer s.deinit();
@@ -7169,6 +7305,10 @@ test "#730 an unbound store at a mount point comes back after another unbind too
         }
         try cwd.deleteDir(testing.io, drive);
         try cwd.rename(away, cwd, drive, testing.io);
+        if (leftovers) {
+            var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try writeLeftovers(&s, try std.fmt.bufPrint(&wal_buffer, "{s}" ++ cwal_set.hidden_wal_suffix, .{s.store}));
+        }
         const before = try storeFiles(testing.allocator, s.store);
         defer testing.allocator.free(before);
         const commits = std.mem.eql(u8, point, "unbind-committed");
@@ -7191,7 +7331,7 @@ test "#730 an unbound store at a mount point comes back after another unbind too
                 const after = try storeFiles(testing.allocator, s.store);
                 defer testing.allocator.free(after);
                 try testing.expectEqualStrings(before, after);
-                continue;
+                return;
             }
             // The way back: bind it here, and unbind it again.
             try bound;

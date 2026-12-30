@@ -230,7 +230,9 @@ func (db *DB) TrackingConsumerExpiry(table, consumer string) (TrackingExpiry, er
 
 // ReadTrackingPage reads the changes after cursor (nil: after the consumer's
 // acknowledged revision) in one snapshot: the open transaction's, or a read
-// transaction of its own.
+// transaction of its own. In an open transaction that changed tracked rows, a
+// failure such as a disk error can end that transaction: then every call
+// returns StatusConflict until Rollback.
 func (db *DB) ReadTrackingPage(table, consumer string, cursor []byte, options TrackingReadOptions) (TrackingPage, error) {
 	var page TrackingPage
 	var cCursor *C.uint8_t

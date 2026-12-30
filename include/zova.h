@@ -129,7 +129,11 @@
  *   delivered only to subscription queues, each holding at most 1024
  *   notifications. They are transaction-aware when callers use Zova
  *   transaction/savepoint helpers; raw SQL transaction scopes that Zova
- *   cannot track are rejected for zova_notify(). zova_database_has_changed
+ *   cannot track are rejected for zova_notify() and zova_database_notify
+ *   (ZOVA_INVALID_ARGUMENT). Outside a transaction,
+ *   zova_notify() inside a statement that writes delivers when that statement
+ *   succeeds, and nothing if it fails; with rows left (RETURNING), when it is
+ *   stepped to its end, reset or finalized. zova_database_has_changed
  *   detects commits from other handles and processes without notifications.
  */
 
@@ -196,8 +200,10 @@ typedef enum zova_status {
      * died after part of it had published, and recovery could not clear the
      * fence for this call. Recovery applies that commit whole or not at all.
      * Roll back and retry the transaction: the next transaction that needs
-     * the member recovers it while other handles stay open. If the status
-     * persists, close every handle of the set, then reopen. */
+     * the member recovers it while other handles stay open. A single
+     * statement outside a transaction is rolled back already, even if it has
+     * returned rows: run it again. If the status persists, close every handle
+     * of the set, then reopen. */
     ZOVA_COMMIT_SET_BROKEN = 39,
     /* CWAL found a state it cannot resolve alone. Retrying the same call does
      * not help; the case decides what does:
@@ -228,8 +234,11 @@ typedef enum zova_status {
      * local filesystem. FUSE and 9P mounts are not detected. */
     ZOVA_UNSUPPORTED_FILESYSTEM = 42,
     /* A multi-writer CWAL transaction was aborted because it conflicted with
-     * another writer. Later statements return ZOVA_CONFLICT until rollback,
+     * another writer: one that committed to a member it used, or changed a
+     * table in any member. Later statements return ZOVA_CONFLICT until rollback,
      * which succeeds. Retry the whole transaction: Zova never replays it.
+     * On database files also after a call that failed, as when it is
+     * interrupted or has no memory, and took the open transaction with it.
      * Distinct from ZOVA_BUSY and ZOVA_BUSY_SNAPSHOT. */
     ZOVA_CONFLICT = 43,
     ZOVA_OBJECT_NOT_FOUND = 50,
@@ -1130,6 +1139,11 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * RETURNING rows are not all read. Backup returns ZOVA_BUSY as well inside a
  * transaction with uncommitted changes in any file of the set; one that only
  * read does not stop it.
+ *
+ * Neither needs a lock that a prepared transaction or a write of another
+ * handle holds. Both work while the handle has a query open; compact into one
+ * file then needs the disk space of a second copy of main for a while, and
+ * fails if an index of main uses an SQL function that the program registered.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;
@@ -1371,8 +1385,8 @@ typedef struct zova_database_checkpoint_request {
  * the new history and must bootstrap again. It is the way out of
  * ZOVA_REPLICATION_HISTORY_DISCONTINUITY and of an invalidation. It needs a
  * read-write handle outside a transaction, and no other handle or producer
- * may have the set open (ZOVA_BUSY). Outstanding prepared transactions stay
- * prepared and held, and resolve in the new history; one whose members no
+ * may have the set open (ZOVA_BUSY).
+ * Outstanding prepared transactions stay prepared and held, and resolve in the new history; one whose members no
  * longer match fails it with ZOVA_PREPARED_MEMBER_CHANGED before anything
  * changes.
  *
@@ -1698,8 +1712,17 @@ typedef struct zova_replication_token {
  *
  * zova_database_prepare_transaction prepares it as xid, chosen by the
  * coordinator, unique and never all zero. The transaction ends whatever
- * the result. On ZOVA_OK its changes are durable but invisible, and every
- * member it declared, for reading or writing, is held until
+ * the result, with one exception: ZOVA_OBJECT_TRANSACTION_ACTIVE means that
+ * a query is open on this handle. Nothing was prepared and nothing changed:
+ * the transaction is still open. Step the statement to its end, reset or
+ * finalize it, or destroy the object reader, and prepare again, or roll
+ * back. It does not matter what the query reads; a statement with RETURNING
+ * rows that are not all read counts too, and so does the query that runs the
+ * SQL function which makes this call. In a function that a write runs, the
+ * call returns ZOVA_MISUSE and the transaction stays open as well.
+ *
+ * On ZOVA_OK its changes are durable but invisible, and every member it
+ * declared, for reading or writing, is held until
  * zova_database_resolve_prepared commits or aborts it from any writer
  * handle, in any process, also after a crash.
  * Its notifications are discarded: a prepared transaction's commit
@@ -1710,7 +1733,7 @@ typedef struct zova_replication_token {
  * other open transaction stays open: also one that SQL text began after SQL
  * text had ended the preparable one.
  *
- * A failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
+ * Any other failed prepare was rolled back. ZOVA_INVALID_ARGUMENT, ZOVA_MISUSE,
  * ZOVA_READ_ONLY, ZOVA_BUSY, ZOVA_CONFLICT, ZOVA_PREPARED_ID_IN_USE and
  * ZOVA_REPLICATION_STANDBY mean nothing was prepared: vote no. ZOVA_BUSY
  * here is a prepare-time read-hold refusal (a member it read is write-held
@@ -1816,8 +1839,8 @@ typedef struct zova_replication_token {
  * Every call but prepared_outcome and prepared_list needs a writer handle.
  * Inside an open transaction begin_preparable, resolve_prepared,
  * prepared_outcome and forget_prepared return
- * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns ZOVA_MISUSE
- * without an open preparable one. The calls return ZOVA_INVALID_ARGUMENT
+ * ZOVA_OBJECT_TRANSACTION_ACTIVE; prepare_transaction returns it beside an
+ * open query, and ZOVA_MISUSE without an open preparable transaction. The calls return ZOVA_INVALID_ARGUMENT
  * for a NULL or all-zero xid, ZOVA_MISUSE on a set without CWAL and
  * ZOVA_REPLICATION_STANDBY on a standby. Prepared transactions need a CWAL
  * set and are not available in the browser build. On a store view (zova_database_store_view),
@@ -2011,7 +2034,8 @@ typedef struct zova_tracking_page {
 /* Read the changes after cursor (NULL: after the consumer's acknowledged
  * revision). In an open transaction the page reads its snapshot; otherwise a
  * read transaction of its own. limit: entries, 0: 1000. keys_only: 1 reads
- * no rows. */
+ * no rows. In an open transaction that changed tracked rows, a failure such
+ * as a disk error can end that transaction: see ZOVA_CONFLICT. */
 typedef struct zova_database_read_tracking_page_request {
     zova_database *db;
     const char *table;
@@ -2617,6 +2641,13 @@ typedef struct zova_database_in_transaction_request {
     uint8_t *out_open;
 } zova_database_in_transaction_request;
 
+/*
+ * Publish a notification. After ZOVA_CONFLICT ended the transaction, it fails
+ * with ZOVA_CONFLICT until zova_database_rollback and delivers nothing. So does
+ * the next step of an open statement that calls zova_notify(). In a transaction
+ * that SQL text began, it fails with ZOVA_INVALID_ARGUMENT, except inside a
+ * savepoint from zova_database_savepoint.
+ */
 typedef struct zova_database_notify_request {
     zova_database *db;
     const char *channel;
@@ -2658,8 +2689,9 @@ typedef struct zova_subscription_try_receive_request {
  * handle and then returns BUSY; timeout_ms = 0 does not wait and
  * ZOVA_POOL_WAIT_FOREVER waits until one is free.
  * zova_database_begin on a writer is an ordinary optimistic begin, as on any
- * handle: writers on disjoint members commit at once, and a transaction that conflicts with another
- * writer fails with ZOVA_CONFLICT; roll it back and run it again.
+ * handle: writers on disjoint members commit at once. A transaction fails with
+ * ZOVA_CONFLICT if another writer has committed to a member that it used, or
+ * changed a table in any member, since the begin; roll it back and run it again.
  * zova_database_begin_immediate reserves every member, never returns
  * ZOVA_CONFLICT, and makes other writers wait (BUSY at their timeout).
  *

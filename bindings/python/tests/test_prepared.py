@@ -115,3 +115,39 @@ def test_prepared_transaction_round_trip_and_busy_points(tmp_path):
         resolved = db.resolve_prepared(replicated, "abort")
         assert (resolved.outcome, resolved.recorded) == ("aborted", True)
         assert resolved.token.state == "available"
+
+
+def test_a_prepare_beside_an_open_query_changes_nothing(tmp_path):
+    with zova.Database.create(str(tmp_path / "open-query.zova")) as db:
+        db.exec("create table t(x)")
+        object_id = db.put_object(bytes([7]) * 100)
+        xid = bytes([0x57]) * 16
+
+        def refused():
+            error = _expect_status(lambda: db.prepare_transaction(xid), "ZOVA_OBJECT_TRANSACTION_ACTIVE")
+            assert zova.is_definitely_not_prepared(error)
+            assert db.prepared_transactions() == []
+
+        db.begin_preparable(["main"])
+        db.exec("insert into t values (1), (2)")
+        for sql in ("select x from t", "insert into t values (3), (4) returning x"):
+            with db.prepare(sql) as query:
+                query.step()
+                refused()
+        with db.object_reader(object_id):
+            refused()
+        # The transaction went on, and is prepared now.
+        assert _count(db) == 4
+        db.prepare_transaction(xid)
+        assert _count(db) == 0
+        db.resolve_prepared(xid, "commit")
+        assert _count(db) == 4
+
+        # Or it is rolled back.
+        db.begin_preparable(["main"])
+        db.exec("delete from t")
+        with db.prepare("select 1") as query:
+            query.step()
+            refused()
+            db.rollback()
+        assert _count(db) == 4

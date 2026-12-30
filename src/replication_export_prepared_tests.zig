@@ -559,6 +559,37 @@ test "standby create: refuses a bootstrap without its prepared file, with a dama
     try checkImport();
 }
 
+// A file that cannot be read does not show that the standby needs another
+// bootstrap.
+test "#890 standby create: a bootstrap file that cannot be read is a read error, not ReplicationNeedsBootstrap" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows has no such permission.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var db = try fx.open(set.main);
+    defer db.deinit();
+    var other = try fx.open(set.main);
+    defer other.deinit();
+    const xid = xidOf(21);
+    try src_fx.prepare(&other, .vec, xid, 701);
+    _ = try db.exportBootstrap(set.bootstrap, null);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var store_buffer: [16]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buffer, "{d}.zova", .{(try db.storeView(.vector, "vec")).slot});
+    for ([_][]const u8{ sidecar_module.bootstrap_position_name, store }) |name| {
+        const path = try pathIn(&buffer, set.bootstrap, name);
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(path.ptr, 0));
+        try testing.expectError(error.SqliteError, replication.Standby.create(set.standby, set.bootstrap));
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(path.ptr, 0o644));
+    }
+    try replication.Standby.create(set.standby, set.bootstrap);
+    try expectStandbyOpen(set.standby, &.{xid});
+    try src_fx.resolve(&other, xid, true);
+}
+
 // -- Kills ------------------------------------------------------------------
 
 /// The points of an export a process is killed at: before `prepared` is

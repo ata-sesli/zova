@@ -1,0 +1,457 @@
+//! A read that failed, on a disk error or for lack of memory, says nothing
+//! about what a file holds: recovery must not take the file for one that lacks
+//! a commit (#900), nor a prepared transaction it for another store (#890).
+//! And a call on a prepared transaction that failed can be repeated on the
+//! same handle (#889). Built with CWAL's test hooks (build.zig:
+//! test-cwal-membership).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const membership = @import("database_cwal_membership_tests.zig");
+const test_child = @import("test_child.zig");
+const c = @import("sqlite.zig").c;
+
+const testing = std.testing;
+const Database = zova.Database;
+
+// ---- an allocator of SQLite's that fails
+var real: c.sqlite3_mem_methods = undefined;
+var installed = false;
+var mem_on = false;
+var mem_seen: usize = 0;
+var mem_at: usize = 0;
+
+fn refuse() bool {
+    if (!mem_on) return false;
+    mem_seen += 1;
+    return mem_seen == mem_at;
+}
+
+fn xMalloc(n: c_int) callconv(.c) ?*anyopaque {
+    return if (refuse()) null else real.xMalloc.?(n);
+}
+
+fn xRealloc(p: ?*anyopaque, n: c_int) callconv(.c) ?*anyopaque {
+    return if (refuse()) null else real.xRealloc.?(p, n);
+}
+
+/// While no connection is open: SQLite takes its allocator when it starts.
+fn install() !void {
+    if (installed) return;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_shutdown());
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_GETMALLOC, &real));
+    var wrapped = real;
+    wrapped.xMalloc = xMalloc;
+    wrapped.xRealloc = xRealloc;
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_MALLOC, &wrapped));
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_LOOKASIDE, @as(c_int, 0), @as(c_int, 0)));
+    installed = true;
+}
+
+/// Child: commits a row in main and in the store, and dies with the set open.
+fn commitAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    try db.exec("begin; insert into main.t values (1); insert into vector_store.x values (1); commit");
+    cwal.fault.crash();
+}
+
+fn count(db: *Database, comptime table: []const u8) !i64 {
+    var stmt = try db.sqlite_db.prepare("select count(*) from " ++ table);
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+/// Not on Windows, which has no such permissions.
+fn setMode(path: [:0]const u8, mode: u16) !void {
+    if (builtin.os.tag == .windows) unreachable;
+    if (std.c.chmod(path.ptr, mode) != 0) return error.ChmodFailed;
+}
+
+fn counts(db: *Database) ![2]i64 {
+    return .{ try count(db, "main.t"), try count(db, "vector_store.x") };
+}
+
+/// A set as the death of its only handle left it, with one commit in main and
+/// in the store.
+const Crashed = struct {
+    d: membership.Dir,
+    main: [:0]const u8,
+    store: [:0]const u8,
+    files: std.ArrayList(File),
+
+    const File = struct { name: []const u8, bytes: []const u8 };
+
+    fn init(set: *Crashed) !void {
+        set.* = .{ .d = .{ .tmp = testing.tmpDir(.{ .iterate = true }), .arena = .init(testing.allocator) }, .main = undefined, .store = undefined, .files = .empty };
+        errdefer set.d.deinit();
+        set.main = try set.d.path("main.zova");
+        set.store = try set.d.path("store.zova");
+        try membership.createSet(set.main, set.store);
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            try db.exec("create table t(x); create table vector_store.x(a)");
+        }
+        var child = try test_child.spawn(commitAndDie, .{set.main}, .{});
+        try testing.expectEqual(test_child.Result.killed, try child.wait());
+        const arena = set.d.arena.allocator();
+        var it = set.d.tmp.dir.iterate();
+        while (try it.next(testing.io)) |entry| if (entry.kind == .file)
+            try set.files.append(arena, .{ .name = try arena.dupe(u8, entry.name), .bytes = try set.d.tmp.dir.readFileAlloc(testing.io, entry.name, arena, .unlimited) });
+    }
+
+    fn deinit(set: *Crashed) void {
+        set.d.deinit();
+    }
+
+    /// The files as the death left them.
+    fn restore(set: *Crashed) !void {
+        const dir = set.d.tmp.dir;
+        var it = dir.iterate();
+        while (try it.next(testing.io)) |entry| if (entry.kind == .file) try dir.deleteFile(testing.io, entry.name);
+        for (set.files.items) |file| try dir.writeFile(testing.io, .{ .sub_path = file.name, .data = file.bytes });
+    }
+};
+
+/// What fails during a call: the operations with these tags, or SQLite's
+/// allocations.
+const Kind = union(enum) { disk: [:0]const u8, memory };
+
+fn failAt(kind: Kind, at: usize) void {
+    switch (kind) {
+        .disk => |tags| {
+            cwal.fault.fail_seen = 0;
+            cwal.fault.fail_at = at;
+            cwal.fault.fail_tag = tags;
+        },
+        .memory => {
+            mem_seen = 0;
+            mem_at = at;
+            mem_on = true;
+        },
+    }
+}
+
+/// Whether the call reached the operation that was to fail.
+fn ended(kind: Kind) bool {
+    defer {
+        cwal.fault.fail_tag = null;
+        mem_on = false;
+    }
+    return switch (kind) {
+        .disk => cwal.fault.fail_seen >= cwal.fault.fail_at,
+        .memory => mem_seen >= mem_at,
+    };
+}
+
+const any_read: Kind = .{ .disk = "read-db,read-wal" };
+
+/// Every so many allocations one is made to fail; 1 for all of them, which
+/// takes minutes.
+const memory_step = 41;
+
+/// Of the operations of the first open after such a death, fail number
+/// `part`, `part + parts` and so on, one for each open.
+fn sweep(failure: Kind, read_only: bool, part: usize, parts: usize) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (failure == .memory) try install();
+    var set: Crashed = undefined;
+    try set.init();
+    defer set.deinit();
+    const main = set.main;
+    const store = set.store;
+    var at: usize = part;
+    var lost: usize = 0;
+    var failed: usize = 0;
+    while (at < 100_000) : (at += parts) {
+        try set.restore();
+        if (read_only) try setMode(store, 0o444);
+        failAt(failure, at);
+        const opened = Database.open(main);
+        const reached = ended(failure);
+        var told: ?anyerror = null;
+        if (opened) |handle| {
+            var db = handle;
+            db.deinit();
+        } else |err| told = err;
+        failed += @intFromBool(told != null);
+        if (read_only) try setMode(store, 0o644);
+        if (Database.open(main)) |handle| {
+            var db = handle;
+            defer db.deinit();
+            const has = try counts(&db);
+            if (has[0] != 1 or has[1] != 1) {
+                std.debug.print("{t} {d}: {any}, then main {d}, store {d}\n", .{ failure, at, told, has[0], has[1] });
+                lost += 1;
+            }
+        } else |err| {
+            std.debug.print("{t} {d}: {any}, then {t}\n", .{ failure, at, told, err });
+            lost += 1;
+        }
+        if (!reached) break;
+    } else return error.SweepTooLong;
+    if (lost != 0) std.debug.print("{t}, read-only {}: up to {d} in steps of {d}, {d} opens failed, {d} bad\n", .{ failure, read_only, at, parts, failed, lost });
+    try testing.expectEqual(@as(usize, 0), lost);
+}
+
+test "#900 a failed read in recovery loses no commit" {
+    try sweep(any_read, false, 1, 1);
+}
+
+test "#900 a failed read in recovery loses no commit: a store that may only be read" {
+    // Windows has no such permission.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try sweep(any_read, true, 1, 1);
+}
+
+/// How another connection comes to hold a store's file for itself.
+const Hold = enum {
+    /// `locking_mode=exclusive`.
+    exclusive,
+    /// As the last one that closes, for its checkpoint.
+    last_close,
+
+    /// Child: hold the store at `store` for `ms`, and say so.
+    fn run(how: Hold, store: [:0]const u8, ms: u32) !void {
+        cwal_set.ensureRegistered();
+        var db: ?*c.sqlite3 = null;
+        try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(store.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal"));
+        if (how == .exclusive) try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "pragma locking_mode=exclusive", null, null, null));
+        try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "select * from x", null, null, null));
+        if (how == .last_close) cwal.test_delay.db_sync_delay_us = ms * 1000;
+        try test_child.parent.send("held");
+        if (how == .exclusive) try testing.io.sleep(.fromMilliseconds(ms), .awake);
+        try testing.expectEqual(c.SQLITE_OK, c.sqlite3_close(db));
+    }
+};
+
+/// The bytes of main, the store and their WALs.
+fn filesOf(set: *const Crashed, a: std.mem.Allocator) ![4][]const u8 {
+    var out: [4][]const u8 = undefined;
+    for (&out, [_][]const u8{ "main.zova", "main.zova-wal", "store.zova", "store.zova-wal" }) |*bytes, name|
+        bytes.* = set.d.tmp.dir.readFileAlloc(testing.io, name, a, .unlimited) catch |err| if (err == error.FileNotFound) "" else return err;
+    return out;
+}
+
+// Recovery cannot take a store for itself that this process may only read:
+// another connection may hold it at that moment.
+test "#900 a store that another connection holds while recovery reads it loses no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows has no such permission.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Crashed = undefined;
+    try set.init();
+    defer set.deinit();
+    const arena = set.d.arena.allocator();
+    var bad: usize = 0;
+    for (std.enums.values(Hold)) |how| for ([_]bool{ true, false }) |longer| {
+        try set.restore();
+        var child = try test_child.spawn(Hold.run, .{ how, set.store, if (longer) 60_000 else 300 }, .{});
+        var running = true;
+        defer if (running) child.kill();
+        var buffer: [4]u8 = undefined;
+        try child.receive(&buffer);
+        // The last close takes the lock a moment later.
+        try testing.io.sleep(.fromMilliseconds(100), .awake);
+        const before = try filesOf(&set, arena);
+        try setMode(set.store, 0o444);
+        var told: ?anyerror = null;
+        if (Database.openWithOptions(set.main, .{ .busy_timeout_ms = if (longer) 100 else 20_000 })) |handle| {
+            var db = handle;
+            defer db.deinit();
+            if (!std.mem.eql(i64, &try counts(&db), &.{ 1, 1 })) told = error.Lost;
+        } else |err| told = err;
+        const after = try filesOf(&set, arena);
+        if (longer) child.kill() else _ = try child.wait();
+        running = false;
+        // An open that made them gave them the store's permissions.
+        for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+            var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            setMode(try std.fmt.bufPrintSentinel(&name, "{s}{s}", .{ set.store, suffix }, 0), 0o644) catch |err| if (suffix.len == 0) return err;
+        }
+        const has: anyerror![2]i64 = has: {
+            var db = Database.open(set.main) catch |err| break :has err;
+            defer db.deinit();
+            break :has counts(&db);
+        };
+        var same = true;
+        for (before, after) |a, b| same = same and std.mem.eql(u8, a, b);
+        const right = if (has) |n| n[0] == 1 and n[1] == 1 else |_| false;
+        const good = right and if (longer) told != null and told.? == error.Busy and same else told == null;
+        bad += @intFromBool(!good);
+        if (!good) std.debug.print("held {t}, longer {}: {any}, files unchanged {}, then {any}\n", .{ how, longer, told, same, has });
+    };
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+// Without the fix, runs of 88 and more allocations in a row lose the commit.
+test "#900 low memory in recovery loses no commit" {
+    try sweep(.memory, false, 1, memory_step);
+}
+
+// ---- calls on a prepared transaction
+const vectors: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = zova.default_store_name } };
+
+fn xidOf(byte: u8) zova.PreparedXid {
+    return @splat(byte);
+}
+
+fn prepare(db: *Database, xid: zova.PreparedXid, members: []const zova.PreparedMember) !void {
+    try db.beginPreparable(.{ .writes = members });
+    for (members) |member| try db.exec(if (member == .main) "insert into main.t values (1)" else "insert into vector_store.x values (1)");
+    _ = try db.prepareTransaction(xid);
+}
+
+fn rows(db: *Database, member: zova.PreparedMember) !i64 {
+    var stmt = try db.sqlite_db.prepare(if (member == .main) "select count(*) from main.t" else "select count(*) from vector_store.x");
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    return stmt.columnInt64(0);
+}
+
+const Found = struct {
+    /// How many operations were made to fail, and how many calls did.
+    points: usize = 0,
+    failed: usize = 0,
+    /// What the repeated call returned, if it failed.
+    repeat: ?anyerror = null,
+    /// A call answered that a member was changed.
+    changed: bool = false,
+};
+
+fn stepOf(kind: Kind) usize {
+    return if (kind == .memory) 7 else 1;
+}
+
+fn newSet(d: *membership.Dir) ![:0]const u8 {
+    const main = try d.path("main.zova");
+    try membership.createSet(main, try d.path("store.zova"));
+    var db = try Database.open(main);
+    defer db.deinit();
+    try db.exec("create table main.t(x); create table vector_store.x(a)");
+    return main;
+}
+
+/// Fail each such operation in turn while a handle that has resolved nothing
+/// yet resolves a prepared transaction; then repeat the call on it, and
+/// prepare and resolve another one.
+fn sweepResolve(kind: Kind, members: []const zova.PreparedMember, decision: zova.PreparedDecision) !Found {
+    if (kind == .memory) try install();
+    var found: Found = .{};
+    var d = membership.Dir.init();
+    defer d.deinit();
+    const main = try newSet(&d);
+    var expected: i64 = 0;
+    var at: usize = 1;
+    while (at < 20_000) : (at += stepOf(kind)) {
+        const first = xidOf(1);
+        {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try prepare(&db, first, members);
+        }
+        var db = try Database.open(main);
+        defer db.deinit();
+        failAt(kind, at);
+        const told: ?anyerror = if (db.resolvePrepared(first, decision)) |_| null else |err| err;
+        const reached = ended(kind);
+        errdefer std.debug.print("{any} at {d}, {t}: {any}\n", .{ kind, at, decision, told });
+        if (told) |err| {
+            found.failed += 1;
+            if (err == error.PreparedMemberChanged) found.changed = true;
+        }
+        const again = db.resolvePrepared(first, decision) catch |err| {
+            found.repeat = err;
+            return found;
+        };
+        try testing.expectEqual(if (decision == .commit) zova.PreparedOutcome.committed else .aborted, again.outcome);
+        try testing.expect(try db.forgetPrepared(first));
+        try prepare(&db, xidOf(2), members);
+        _ = try db.resolvePrepared(xidOf(2), .commit);
+        try testing.expect(try db.forgetPrepared(xidOf(2)));
+        expected += if (decision == .commit) 2 else 1;
+        for (members) |member| try testing.expectEqual(expected, try rows(&db, member));
+        if (!reached) break;
+        found.points += 1;
+    } else return error.SweepTooLong;
+    return found;
+}
+
+const scopes = [_][]const zova.PreparedMember{ &.{.main}, &.{vectors}, &.{ .main, vectors } };
+
+test "#889 a prepared transaction whose resolution failed on a disk error can be resolved on the same handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (scopes) |members| for ([_]zova.PreparedDecision{ .commit, .abort }) |decision| for ([_][:0]const u8{ "write-wal", "sync-wal" }) |tag| {
+        const found = try sweepResolve(.{ .disk = tag }, members, decision);
+        errdefer std.debug.print("#889 {d} files, {t}, {s}: {d} points, {d} calls failed, repeat {any}\n", .{ members.len, decision, tag, found.points, found.failed, found.repeat });
+        try testing.expectEqual(@as(?anyerror, null), found.repeat);
+        try testing.expect(found.failed > 0);
+    };
+}
+
+fn unreadIdentity(kind: Kind) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var failed: usize = 0;
+    for (scopes) |members| for ([_]zova.PreparedDecision{ .commit, .abort }) |decision| {
+        const found = try sweepResolve(kind, members, decision);
+        errdefer std.debug.print("#890 {t}, {d} files, {t}: {d} points, {d} calls failed, changed {}, repeat {any}\n", .{ kind, members.len, decision, found.points, found.failed, found.changed, found.repeat });
+        try testing.expect(!found.changed);
+        try testing.expectEqual(@as(?anyerror, null), found.repeat);
+        failed += found.failed;
+    };
+    try testing.expect(failed > 0);
+}
+
+test "#890 a read error while resolving is not reported as a changed member" {
+    try unreadIdentity(any_read);
+}
+
+test "#890 low memory while resolving is not reported as a changed member" {
+    try unreadIdentity(.memory);
+}
+
+fn unreadPrepare(kind: Kind) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (kind == .memory) try install();
+    var d = membership.Dir.init();
+    defer d.deinit();
+    const main = try newSet(&d);
+    const xid = xidOf(3);
+    var failed: usize = 0;
+    var at: usize = 1;
+    while (at < 20_000) : (at += stepOf(kind)) {
+        var told: ?anyerror = null;
+        const reached = blk: {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.beginPreparable(.{ .writes = &.{vectors} });
+            try db.exec("insert into vector_store.x values (1)");
+            failAt(kind, at);
+            if (db.prepareTransaction(xid)) |_| {} else |err| told = err;
+            break :blk ended(kind);
+        };
+        errdefer std.debug.print("{any} at {d}: {any}\n", .{ kind, at, told });
+        failed += @intFromBool(told != null);
+        try testing.expect(told == null or told.? != error.Misuse);
+        var db = try Database.open(main);
+        defer db.deinit();
+        const outcome = (try db.resolvePrepared(xid, .abort)).outcome;
+        // Without an error it was prepared.
+        try testing.expect(outcome == .aborted or told != null and outcome == .unknown);
+        if (outcome == .aborted) try testing.expect(try db.forgetPrepared(xid));
+        if (!reached) break;
+    } else return error.SweepTooLong;
+    try testing.expect(failed > 0);
+}
+
+test "#890 a read error while preparing is not reported as misuse" {
+    try unreadPrepare(any_read);
+}
+
+test "#890 low memory while preparing is not reported as misuse" {
+    try unreadPrepare(.memory);
+}

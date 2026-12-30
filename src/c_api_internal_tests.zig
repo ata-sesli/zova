@@ -4938,6 +4938,20 @@ test "c api prepared transactions (#410)" {
 
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_begin_preparable(&.{ .db = db, .writes = &main_member, .write_count = 1 }));
     try std.testing.expectEqual(zova_status.OK, zova_database_exec(&.{ .db = db, .sql = "insert into rows values(2)" }));
+    // Refused beside an open query, and the transaction stays open (#887).
+    var query: ?*zova_statement = null;
+    try std.testing.expectEqual(zova_status.OK, zova_database_prepare(&.{ .db = db, .sql = "select x from rows", .out_statement = &query }));
+    var step_result: zova_step_result = undefined;
+    try std.testing.expectEqual(zova_status.OK, zova_statement_step(&.{ .statement = query, .out_result = &step_result }));
+    try std.testing.expectEqual(zova_step_result.ROW, step_result);
+    for ([_]*const c_api_internal.zova_prepared_xid{ &xid, &zero }) |id| {
+        try std.testing.expectEqual(zova_status.OBJECT_TRANSACTION_ACTIVE, c_api_internal.zova_database_prepare_transaction(db, id, &token, &token_state));
+        try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_UNAVAILABLE, token_state);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.span(zova_database_last_error_message(db)), "while a query is open") != null);
+        try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepared_list(db, null, 0, &count));
+        try std.testing.expectEqual(@as(usize, 0), count);
+    }
+    try std.testing.expectEqual(zova_status.OK, zova_statement_finalize(query));
     try std.testing.expectEqual(zova_status.OK, c_api_internal.zova_database_prepare_transaction(db, &xid, &token, &token_state));
     // No history: nothing to wait for.
     try std.testing.expectEqual(c_api_internal.ZOVA_PREPARED_TOKEN_NOT_REPLICATED, token_state);

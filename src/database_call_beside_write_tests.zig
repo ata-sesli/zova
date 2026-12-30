@@ -92,6 +92,13 @@ const Fixture = struct {
         self.build, self.writer, self.reader = .{ null, null, null };
     }
 
+    /// A new database in the place of this one.
+    fn remake(self: *Fixture) !void {
+        const new = try init(self.mode);
+        self.deinit();
+        self.* = new;
+    }
+
     /// Put back what an earlier call may have removed.
     fn restore(self: *Fixture) !void {
         self.drop();
@@ -670,6 +677,120 @@ test "a call beside a running insert never undoes it silently" {
             }
         }
     }
+}
+
+/// A hash of every table in every file, without the outer write's `r`.
+fn tables(db: *Database) !u64 {
+    var hash: std.hash.Wyhash = .init(0);
+    var schemas = try db.prepare("select name from pragma_database_list where name <> 'temp' order by name");
+    defer schemas.finalize() catch {};
+    var buffer: [300]u8 = undefined;
+    while (try schemas.step() == .row) {
+        const schema = schemas.columnText(0);
+        var list = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select name, sql from \"{s}\".sqlite_schema where type in ('table', 'index') and name <> 'r' order by name", .{schema}, 0));
+        defer list.finalize() catch {};
+        while (try list.step() == .row) {
+            const text = list.columnText(1);
+            hash.update(list.columnText(0));
+            hash.update(text);
+            if (!std.ascii.startsWithIgnoreCase(text, "create table")) continue;
+            var rows = try db.sqlite_db.prepare(try std.fmt.bufPrintSentinel(&buffer, "select * from \"{s}\".\"{s}\"", .{ schema, list.columnText(0) }, 0));
+            defer rows.finalize() catch {};
+            while (try rows.step() == .row) {
+                for (0..@intCast(rows.columnCount())) |i| {
+                    hash.update(&.{@backingInt(rows.columnType(@intCast(i)))});
+                    hash.update(rows.columnBlob(@intCast(i)));
+                }
+            }
+        }
+    }
+    return hash.final();
+}
+
+const inside = struct {
+    var fixture: *Fixture = undefined;
+    var call: *const fn (*Fixture) anyerror!void = undefined;
+    var called: ?anyerror = null;
+
+    fn run(context: ?*sqlite.c.sqlite3_context, _: c_int, _: [*c]?*sqlite.c.sqlite3_value) callconv(.c) void {
+        called = if (call(fixture)) |_| null else |err| err;
+        sqlite.c.sqlite3_result_int(context, 1);
+    }
+};
+
+/// The names in the fixture's folder, in any order.
+fn files(f: *Fixture) !u64 {
+    var dir = try f.tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var hash: u64 = 0;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| hash +%= std.hash.Wyhash.hash(0, entry.name);
+    return hash;
+}
+
+fn callsInAFunction(mode: Mode) !void {
+    if (!cwal_set.available and mode != .memory) return error.SkipZigTest;
+    var wrong: usize = 0;
+    var all: usize = 0;
+    var f = try Fixture.init(mode);
+    defer f.deinit();
+    // A database is used again as long as the calls change nothing in it: a
+    // new one takes longer than the call.
+    inline for (names) |name| {
+        errdefer std.debug.print("{t}: {s}\n", .{ mode, name });
+        // Whether the call writes: made alone.
+        try f.restore();
+        var before = try tables(&f.db);
+        var there = try files(&f);
+        const alone = @field(calls, name)(&f);
+        const begins = sqlite.c.sqlite3_get_autocommit(f.db.sqlite_db.handle) == 0;
+        if (begins) try f.db.rollback();
+        const differs = try tables(&f.db) != before;
+        const writes = begins or !std.meta.isError(alone) and differs;
+        if (begins or differs or remakes(name) or try files(&f) != there) try f.remake();
+
+        for ([_]bool{ false, true }) |transaction| {
+            errdefer std.debug.print("in a transaction {}\n", .{transaction});
+            try f.restore();
+            there = try files(&f);
+            inside.fixture = &f;
+            inside.call = @field(calls, name);
+            if (sqlite.c.sqlite3_create_function_v2(f.db.sqlite_db.handle, "inside", 0, sqlite.c.SQLITE_UTF8, null, inside.run, null, null, null) != sqlite.c.SQLITE_OK) return error.SqliteError;
+            before = try tables(&f.db);
+            if (transaction) try f.db.begin();
+            var buffer: [100]u8 = undefined;
+            const outer: anyerror!void = f.db.exec(try std.fmt.bufPrintSentinel(&buffer, "insert into {s} values (20), (20 + inside())", .{mode.table()}, 0));
+            all += 1;
+            const open = sqlite.c.sqlite3_get_autocommit(f.db.sqlite_db.handle) == 0;
+            const committed: anyerror!void = if (open) f.db.commit() else {};
+            const rows = try test_support.testingCount(&f.db, try std.fmt.bufPrintSentinel(&buffer, "select count(*) from {s} where n >= 20", .{mode.table()}, 0));
+            const changed = try tables(&f.db) != before;
+            const right = !changed and open == transaction and rows == 2 and !std.meta.isError(outer) and !std.meta.isError(committed) and (!writes or std.meta.eql(inside.called, @as(?anyerror, error.Misuse)) or
+                // These refuse every transaction, before they look further.
+                (transaction and std.meta.eql(inside.called, @as(?anyerror, error.ObjectTransactionActive))));
+            if (!right) wrong += 1;
+            if (!right) std.debug.print("{t}, in a transaction {}, {s}: {any}; writes {}, changed something {}, the outer write {any} with {d} of 2 rows, left a transaction {}\n", .{ mode, transaction, name, inside.called, writes, changed, outer, rows, open });
+            if (!right or remakes(name) or try files(&f) != there) try f.remake();
+        }
+    }
+    std.debug.print("{t}: {d} of {d} are wrong\n", .{ mode, wrong, all });
+    try testing.expectEqual(0, wrong);
+}
+
+test "a call in a function of a running write only reads, or fails and changes nothing: in memory" {
+    try callsInAFunction(.memory);
+}
+
+test "a call in a function of a running write only reads, or fails and changes nothing: one file" {
+    try callsInAFunction(.cwal);
+}
+
+test "a call in a function of a running write only reads, or fails and changes nothing: with stores" {
+    try callsInAFunction(.stores);
+}
+
+test "a call in a function of a running write only reads, or fails and changes nothing: with replication" {
+    try callsInAFunction(.replicated);
 }
 
 test "tracking and reclaim calls run beside an open query in memory" {

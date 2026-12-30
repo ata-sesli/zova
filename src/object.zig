@@ -2225,6 +2225,7 @@ fn hasActiveTransaction(db: *sqlite.Database) bool {
 }
 
 fn rejectActiveTransaction(db: *sqlite.Database, allow_active_transactions: bool) Error!void {
+    try db.refuseInFunction();
     if (!allow_active_transactions and hasActiveTransaction(db)) return error.ObjectTransactionActive;
 }
 
@@ -2253,12 +2254,11 @@ fn finishObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) Error!
     }
 }
 
-/// Undo one failed object mutation. Savepoint cleanup is best effort because
-/// the caller's transaction is still open and owns the remaining cleanup.
+/// Undo one failed object mutation.
 fn rollbackObjectMutation(db: *sqlite.Database, scope: ObjectMutationScope) void {
     switch (scope) {
         .transaction => db.rollback() catch {},
-        .savepoint => |started| db.undoSavepoint(object_mutation_savepoint, started),
+        .savepoint => |owner| db.undoSavepoint(object_mutation_savepoint, owner),
     }
 }
 

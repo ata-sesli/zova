@@ -1176,10 +1176,12 @@ fn killSolo(set: *const Set, step: SoloStep, point: []const u8) !*cwal.Conn {
     return keeper;
 }
 
-/// A lookup reads a durable resolution whose resolver died, and the next
-/// writer's open releases its hold. Until then the hold keeps refusing
-/// writes and a forget.
-fn scenarioSoloResolved(commit: bool) !void {
+const Release = enum { open, write, forget };
+
+/// A lookup reads a durable resolution whose resolver died. A forget and the
+/// next writer's open release its hold, and so does a write, which goes on
+/// (#833).
+fn scenarioSoloResolved(commit: bool, release: Release) !void {
     var set: Set = undefined;
     try set.init(base_rows);
     defer set.deinit();
@@ -1189,26 +1191,165 @@ fn scenarioSoloResolved(commit: bool) !void {
     try std.testing.expectEqual(want, try k.lookupOutcome(xidOf(9)));
     try std.testing.expectEqual([2]i64{ base_rows, base_rows + @as(i64, @intFromBool(commit)) }, try rows(k));
     try std.testing.expectEqual(@as(usize, 1), holdCount(k));
-    try std.testing.expectError(error.Busy, k.autocommit("insert into m1.t(v) values (2)"));
-    try std.testing.expectError(error.Busy, k.forgetOutcome(xidOf(9)));
+    if (release == .write) try k.autocommit("insert into m1.t(v) values (2)");
+    if (release == .forget) try std.testing.expect(try k.forgetOutcome(xidOf(9)));
+    try std.testing.expectEqual(@as(u64, @intFromBool(release != .open)), k.stats.swept);
 
     const w = try cwal.Conn.open(set.slice(), writer);
     defer w.close();
-    try std.testing.expectEqual(@as(u64, 1), w.stats.swept);
+    try std.testing.expectEqual(@as(u64, @intFromBool(release == .open)), w.stats.swept);
     try std.testing.expectEqual(@as(usize, 0), holdCount(k));
     try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
-    try k.autocommit("insert into m1.t(v) values (2)");
-    try std.testing.expect(try k.forgetOutcome(xidOf(9)));
+    if (release != .write) try k.autocommit("insert into m1.t(v) values (2)");
+    try std.testing.expectEqual(release != .forget, try k.forgetOutcome(xidOf(9)));
     try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try w.lookupOutcome(xidOf(9)));
     try std.testing.expect(try integrityOk(w));
 }
 
 fn scenarioSoloCommitted() anyerror!void {
-    try scenarioSoloResolved(true);
+    for (std.enums.values(Release)) |release| try scenarioSoloResolved(true, release);
 }
 
 fn scenarioSoloAborted() anyerror!void {
-    try scenarioSoloResolved(false);
+    for (std.enums.values(Release)) |release| try scenarioSoloResolved(false, release);
+}
+
+/// A child: a prepare that reads main and writes m1, killed as its
+/// resolution has published m1.
+fn deadDecision(paths: []const []const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try w.beginDeclared(0b01, 0b10);
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.prepare(xidOf(9));
+    kill_point = "phase2";
+    cwal.test_delay.point_hook = killAt;
+    _ = try w.resolveOutcome(xidOf(9), true);
+    return error.PointNotReached;
+}
+
+/// A write of a member the decided transaction only read finds no trace of
+/// the dead commit on it, and still learns that it was recorded (#833).
+fn scenarioDeadDecision() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try cwal.Conn.open(set.slice(), writer);
+    defer k.close();
+    var child = try cwal_child.spawn(deadDecision, .{set.slice()}, .{});
+    try child.finish();
+    try std.testing.expectEqual(@as(usize, 1), holdCount(k));
+    try k.beginDeclared(0, 0b01);
+    try k.exec("insert into main.t(v) values (1)");
+    try k.commit();
+    try std.testing.expectEqual(@as(u64, 1), k.stats.swept);
+    try std.testing.expectEqual(@as(usize, 0), holdCount(k));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+    try std.testing.expectEqual([2]i64{ base_rows + 1, base_rows + 1 }, try rows(k));
+    try std.testing.expect(try integrityOk(k));
+}
+
+test "prepare: a write finds the outcome of a resolver that died in its commit, on a member it only read (#833)" {
+    registerOnce();
+    try scenarioDeadDecision();
+}
+
+/// A member declared as a write and not written is held, also by a set that
+/// opens again with only the sidecar to tell it (#884).
+fn scenarioUnwritten() anyerror!void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    for ([_]bool{ false, true }) |commit| {
+        {
+            const w = try cwal.Conn.open(set.slice(), writer);
+            defer w.close();
+            try w.beginDeclared(0b11, 0b11);
+            try w.exec("insert into m1.t(v) values (1)");
+            try w.prepare(xidOf(7));
+            try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
+        }
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try std.testing.expectError(error.Busy, w.autocommit("insert into main.t(v) values (1)"));
+        var sc = try cwal.Conn.readSidecar(set.paths[0], &xidOf(7)) orelse return error.TestUnexpectedResult;
+        defer sc.deinit();
+        try std.testing.expectEqual([2]u32{ 0b10, 0b01 }, [2]u32{ sc.wmask, sc.rmask });
+        try std.testing.expect((try w.resolveOutcome(xidOf(7), commit)).recorded);
+        try std.testing.expectEqual(@as(usize, 0), holdCount(w));
+        try w.autocommit("insert into main.t(v) values (1)");
+        try std.testing.expect(try w.forgetOutcome(xidOf(7)));
+        try std.testing.expect(try integrityOk(w));
+    }
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expectEqual([2]i64{ base_rows + 2, base_rows + 1 }, try rows(w));
+}
+
+test "prepare: a member declared as a write and not written is held (#884)" {
+    registerOnce();
+    try scenarioUnwritten();
+}
+
+/// A handle prepares with a query open: what it reads has the row of its own
+/// commit. No lookup of it may take that for the outcome (#858).
+fn scenarioOwnPrepare(commit: bool, by_other: bool) !void {
+    errdefer std.debug.print("^ commit: {}, decided by another handle: {}\n", .{ commit, by_other });
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const k = try cwal.Conn.open(set.slice(), writer);
+    defer k.close();
+    const other = try cwal.Conn.open(set.slice(), writer);
+    defer other.close();
+    // An earlier one, whose row is true.
+    try prepareOne(k, xidOf(8));
+    _ = try k.resolveOutcome(xidOf(8), true);
+    const x = xidOf(9);
+    var query: ?*c.sqlite3_stmt = null;
+    {
+        defer _ = c.sqlite3_finalize(query);
+        try k.beginDeclared(0b11, 0b11);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(k.db, "select k from m1.t", -1, &query, null));
+        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(query));
+        try k.exec("insert into main.t(v) values (1); insert into m1.t(v) values (1)");
+        try k.prepare(x);
+        for ([_]bool{ false, true }) |decided| {
+            if (decided) {
+                if (!by_other) break;
+                try std.testing.expect((try other.resolveOutcome(x, commit)).recorded);
+            }
+            const held: usize = @intFromBool(!decided);
+            try std.testing.expectEqual(.unknown, try k.recordedOutcome(x));
+            try std.testing.expectEqual(.committed, try k.recordedOutcome(xidOf(8)));
+            try std.testing.expectError(error.Busy, k.lookupOutcome(x));
+            try std.testing.expectError(error.Busy, k.forgetOutcome(x));
+            if (k.resolveOutcome(x, commit)) |_| return error.ResolvedBesideQuery else |err| {
+                try std.testing.expect(err == error.Busy or err == error.Conflict);
+            }
+            k.sweepResolved();
+            try std.testing.expect(!k.releaseDecided(std.math.maxInt(u32)));
+            try std.testing.expectEqual(held, holdCount(other));
+            try std.testing.expectEqual(held, try set.sidecars());
+            try std.testing.expectEqual(@as(u64, 0), k.stats.swept);
+        }
+    }
+    const want: cwal.Conn.Outcome = if (commit) .committed else .aborted;
+    if (!by_other) {
+        try std.testing.expectEqual(.prepared, try k.lookupOutcome(x));
+        try std.testing.expect((try k.resolveOutcome(x, commit)).recorded);
+    }
+    try std.testing.expectEqual(want, try k.lookupOutcome(x));
+    try std.testing.expectEqual(want, try other.lookupOutcome(x));
+    const more: i64 = @intFromBool(commit);
+    try std.testing.expectEqual([2]i64{ base_rows + more, base_rows + 1 + more }, try rows(k));
+    try std.testing.expectEqual([2]i64{ base_rows + more, base_rows + 1 + more }, try rows(other));
+    try std.testing.expect(try k.forgetOutcome(x));
+    try std.testing.expect(try integrityOk(other));
+}
+
+test "prepare: a handle with a query open never takes its own prepare for the outcome (#858)" {
+    registerOnce();
+    for ([_]bool{ true, false }) |commit| for ([_]bool{ false, true }) |by_other| try scenarioOwnPrepare(commit, by_other);
 }
 
 /// The same with no lookup first: the open's own read finds the outcome.
@@ -1794,7 +1935,7 @@ test "prepare: a prepare in a directory another process left unsynced survives a
 /// The store ids a managed test set reports, per slot (`Options.store_id`);
 /// null: missing.
 var test_store_ids: [2]?[32]u8 = .{ null, null };
-fn testStoreId(conn: *cwal.Conn, s: usize, out: *[32]u8) bool {
+fn testStoreId(conn: *cwal.Conn, s: usize, out: *[32]u8) cwal.Error!bool {
     _ = conn;
     out.* = test_store_ids[s] orelse return false;
     return true;
@@ -1956,11 +2097,704 @@ test "prepare: ZPREP v1 store identity test vectors" {
     }
 }
 
+// -- Frames that a prepare leaves in the WAL (#555) -------------------------------
+
+fn walPathOf(set: *const Set, m: usize, buf: []u8) ![:0]u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}-wal", .{set.paths[m]}, 0);
+}
+
+fn walSize(set: *const Set, m: usize) !i64 {
+    var buf: [300]u8 = undefined;
+    const fd = os.open(try walPathOf(set, m, &buf), .{}) catch |err| return if (err == error.NotFound) 0 else err;
+    defer os.close(fd);
+    return os.fileSize(fd) orelse error.Io;
+}
+
+/// Cut member m's WAL to `size` bytes, as something outside Zova could.
+fn cutWal(set: *const Set, m: usize, size: u64) !void {
+    var buf: [300]u8 = undefined;
+    const fd = try os.open(try walPathOf(set, m, &buf), .{ .access = .read_write });
+    defer os.close(fd);
+    try os.truncate(fd, size);
+}
+
+/// Remove both members' -shm and the shared page, as a restart of the
+/// machine does with files in memory: the next opener reads the WALs.
+fn loseShm(set: *const Set) !void {
+    var buf: [300]u8 = undefined;
+    for (0..2) |m| os.unlink(try std.fmt.bufPrintSentinel(&buf, "{s}-shm", .{set.paths[m]}, 0)) catch {};
+    os.unlink(try std.fmt.bufPrintSentinel(&buf, "{s}-cwal-snap", .{set.paths[0]}, 0)) catch {};
+}
+
+fn emptyWals(conn: *cwal.Conn) !void {
+    for (0..2) |m| try std.testing.expect((try conn.checkpointMemberMode(m, c.SQLITE_CHECKPOINT_TRUNCATE)).ran);
+}
+
+/// A prepare does not cut its frames: no truncation and no sync for it, and
+/// the file keeps them, after a restart of the WAL and without one.
+fn scenarioKeepsFrames() anyerror!void {
+    for ([_]bool{ true, false }) |restarted| for ([_]bool{ true, false }) |commit_it| {
+        errdefer std.debug.print("keeps frames: restarted={} commit={}\n", .{ restarted, commit_it });
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try emptyWals(w);
+        if (!restarted) {
+            try w.beginDeclared(0b11, 0b11);
+            try w.exec("update main.t set v = randomblob(300) where k = 50");
+            try w.exec("update m1.t set v = randomblob(300) where k = 50");
+            try w.commit();
+        }
+        const before = [2]i64{ try walSize(&set, 0), try walSize(&set, 1) };
+        failFrom("fence-truncate,fence-fsync", 0, false);
+        defer failNone();
+        const cut = w.stats.discarded_bytes;
+        try prepareRows(w, xidOf(20));
+        try std.testing.expectEqual(@as(u64, 0), cwal.fault.fail_seen);
+        try std.testing.expectEqual(cut, w.stats.discarded_bytes);
+        for (0..2) |m| try std.testing.expect(try walSize(&set, m) > before[m] + 10 * 4096);
+        try expectRows(w, .aborted);
+        const want: cwal.Conn.Outcome = if (commit_it) .committed else .aborted;
+        try std.testing.expectEqual(want, (try w.resolveOutcome(xidOf(20), commit_it)).outcome);
+        try expectRows(w, want);
+        try std.testing.expect(try integrityOk(w));
+    };
+}
+
+test "#555 a prepare leaves its frames in the WAL: no truncation, no sync, the right rows after it" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioKeepsFrames();
+}
+
+/// A prepare with one frame more than the limit is cut, one at the limit is
+/// not. The limit is `auto_truncate_factor` (4) times the size of an
+/// automatic checkpoint, also for the first write after the set was opened,
+/// when no wal-index header has the page size yet.
+fn scenarioLargePrepare() anyerror!void {
+    var frames: u32 = 0;
+    for (0..5) |step| {
+        const first = step > 2;
+        errdefer std.debug.print("large prepare, step {d}\n", .{step});
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        var options = writer;
+        options.autocheckpoint = switch (step) {
+            0 => 1000,
+            1, 3 => std.math.divCeil(u32, frames, 4) catch unreachable,
+            else => (frames - 1) / 4,
+        };
+        // The first open of a new set writes its marker tables.
+        if (first) (try cwal.Conn.open(set.slice(), options)).close();
+        const w = try cwal.Conn.open(set.slice(), options);
+        defer w.close();
+        if (!first) try emptyWals(w);
+        if (first) try std.testing.expect(try walSize(&set, 1) <= 0);
+        try prepareRows(w, xidOf(21));
+        const sizes = [2]i64{ try walSize(&set, 0), try walSize(&set, 1) };
+        switch (step) {
+            0 => {
+                const per = @divExact(sizes[1] - 32, 4096 + 24);
+                try std.testing.expect(per > 12);
+                frames = @intCast(per);
+            },
+            1, 3 => try std.testing.expectEqual(@as(i64, 32) + frames * (4096 + 24), sizes[1]),
+            else => try std.testing.expectEqual(@as(i64, 32), sizes[1]),
+        }
+        try std.testing.expectEqual(cwal.Conn.Outcome.committed, (try w.resolveOutcome(xidOf(21), true)).outcome);
+        try expectRows(w, .committed);
+        // The frames go with the next checkpoint that empties the WAL.
+        try emptyWals(w);
+        try std.testing.expectEqual(@as(i64, 0), try walSize(&set, 1));
+        try std.testing.expect(try integrityOk(w));
+    }
+}
+
+test "#555 a prepare of more frames than an automatic checkpoint leaves is cut from the WAL" {
+    registerOnce();
+    try scenarioLargePrepare();
+}
+
+const LeftKill = struct { point: []const u8, restarted: bool, fail: ?ChildFail = null };
+
+/// A child's body, as `resolveUntil`.
+fn prepareLeftUntil(paths: []const []const u8, kill: LeftKill) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    if (kill.restarted) try emptyWals(w);
+    kill_point = kill.point;
+    cwal.test_delay.point_hook = killAt;
+    try prepareRows(w, xidOf(22));
+    return error.PointNotReached;
+}
+
+/// A child's body: a second handle meets a dead prepare, and dies at `point`
+/// of its recovery. After an earlier recovery that died there, it may have
+/// nothing left to do at that point (`must`).
+fn recoverUntil(paths: []const []const u8, point: []const u8, must: bool) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    kill_point = point;
+    cwal.test_delay.point_hook = killAt;
+    _ = w.lookupOutcome(xidOf(22)) catch {};
+    if (must) return error.PointNotReached;
+    cwal.test_delay.exitAt("left-recovered");
+}
+
+/// What a prepare left that died, is settled by `w`: held if its sidecar was
+/// durable, else gone.
+fn settleLeft(set: *const Set, w: *cwal.Conn, durable: bool, commit_it: bool) !void {
+    try std.testing.expectEqual(if (durable) cwal.Conn.Outcome.prepared else .unknown, try w.lookupOutcome(xidOf(22)));
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+    var want: cwal.Conn.Outcome = .unknown;
+    if (durable) want = if (commit_it) .committed else .aborted;
+    if (durable or commit_it) try std.testing.expectEqual(want, (try w.resolveOutcome(xidOf(22), commit_it)).outcome);
+    try expectRows(w, want);
+    try w.beginDeclared(0b11, 0b11);
+    try w.exec("insert into main.t(v) values (1)");
+    try w.exec("insert into m1.t(v) values (1)");
+    try w.commit();
+    const more: i64 = if (want == .committed) added else 0;
+    try std.testing.expectEqual([2]i64{ base_rows + more + 1, base_rows + more + 1 }, try rows(w));
+    try std.testing.expect(try integrityOk(w));
+    try std.testing.expectEqual(@as(usize, 0), try set.sidecars());
+}
+
+const left_points = prepare_points ++ [_][]const u8{ "fence-publish-m0", "fence-header-m0", "fence-published-m0", "fence-publish-m1", "fence-header-m1", "fence-published-m1" };
+
+fn scenarioLeftKills() anyerror!void {
+    for (left_points) |point| for ([_]bool{ true, false }) |online| for ([_]bool{ true, false }) |commit_it| {
+        errdefer std.debug.print("left kill {s} online={} commit={}\n", .{ point, online, commit_it });
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const keeper: ?*cwal.Conn = if (online) try cwal.Conn.open(set.slice(), writer) else null;
+        defer if (keeper) |k| k.close();
+        var child = try cwal_child.spawn(prepareLeftUntil, .{ set.slice(), LeftKill{ .point = point, .restarted = true } }, .{});
+        try child.finish();
+        if (!online) try loseShm(&set);
+        const w = keeper orelse try cwal.Conn.open(set.slice(), writer);
+        defer if (keeper == null) w.close();
+        try settleLeft(&set, w, !std.mem.eql(u8, point, "prep-before-rename"), commit_it);
+    };
+}
+
+test "#555 a prepare after a restart of the WAL, killed at any step of its rollback: held or gone (44 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftKills();
+}
+
+const recovery_points = [_][]const u8{ "fence-begin", "fence-reserved", "fence-publish-m0", "fence-header-m0", "fence-published-m0", "fence-truncated-m0", "fence-member-m0", "fence-publish-m1", "fence-header-m1", "fence-published-m1", "fence-truncated-m1", "fence-member-m1" };
+
+/// The recovery of a dead prepare cuts its frames, and can die at any point,
+/// twice.
+fn scenarioLeftRecovery() anyerror!void {
+    for (recovery_points) |point| for ([_]bool{ true, false }) |durable| for ([_]bool{ false, true }) |twice| {
+        errdefer std.debug.print("left recovery {s} durable={} twice={}\n", .{ point, durable, twice });
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const keeper = try cwal.Conn.open(set.slice(), writer);
+        defer keeper.close();
+        var child = try cwal_child.spawn(prepareLeftUntil, .{ set.slice(), LeftKill{ .point = if (durable) "prep-before-rollback" else "prep-before-rename", .restarted = true } }, .{});
+        try child.finish();
+        try std.testing.expect(try walSize(&set, 1) > 10 * 4096);
+        for (0..if (twice) 2 else 1) |n| {
+            var recoverer = try cwal_child.spawn(recoverUntil, .{ set.slice(), point, n == 0 }, .{});
+            try recoverer.finish();
+        }
+        try std.testing.expectEqual(if (durable) cwal.Conn.Outcome.prepared else .unknown, try keeper.lookupOutcome(xidOf(22)));
+        for (0..2) |m| try std.testing.expectEqual(@as(i64, 32), try walSize(&set, m));
+        try settleLeft(&set, keeper, durable, true);
+    };
+}
+
+test "#555 the recovery of a dead prepare cuts its frames, killed at any point, once or twice (48 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftRecovery();
+}
+
+/// How a child leaves the frames of an aborted prepare behind.
+const Left = struct {
+    /// Commits of one row after the abort.
+    commits: u32 = 0,
+    /// A second, shorter prepare, aborted too.
+    again: bool = false,
+    /// The prepare spills pages before its commit.
+    spill: bool = false,
+};
+
+/// A child's body; it ends without closing, so its frames stay.
+fn leaveFrames(paths: []const []const u8, left: Left) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try emptyWals(w);
+    if (left.spill) try w.exec("pragma main.cache_size = 5; pragma m1.cache_size = 5; pragma cache_spill = 1");
+    try prepareRows(w, xidOf(23));
+    _ = try w.resolveOutcome(xidOf(23), false);
+    if (left.again) {
+        try prepareOne(w, xidOf(24));
+        _ = try w.resolveOutcome(xidOf(24), false);
+    }
+    for (0..left.commits) |_| {
+        try w.beginDeclared(0b11, 0b11);
+        try w.exec("insert into main.t(v) values (1)");
+        try w.exec("insert into m1.t(v) values (1)");
+        try w.commit();
+    }
+    cwal.test_delay.exitAt("left-frames");
+}
+
+fn scenarioLeftOver() anyerror!void {
+    const cases = [_]Left{ .{}, .{ .commits = 1 }, .{ .commits = 2 }, .{ .commits = 5 }, .{ .commits = 40 }, .{ .again = true }, .{ .again = true, .commits = 1 }, .{ .spill = true }, .{ .spill = true, .commits = 2 } };
+    for (cases) |left| for ([_]bool{ true, false }) |shm| {
+        errdefer std.debug.print("leftover {any} shm lost={}\n", .{ left, shm });
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        var child = try cwal_child.spawn(leaveFrames, .{ set.slice(), left }, .{});
+        try child.finish();
+        if (left.commits < 5) try std.testing.expect(try walSize(&set, 1) > 10 * 4096);
+        if (shm) try loseShm(&set);
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        const want: i64 = base_rows + left.commits;
+        try std.testing.expectEqual([2]i64{ want, want }, try rows(w));
+        try std.testing.expect(try integrityOk(w));
+        try std.testing.expectEqual(cwal.Conn.Outcome.aborted, try w.lookupOutcome(xidOf(23)));
+        try w.autocommit("insert into m1.t(v) values (1)");
+        try std.testing.expect(try integrityOk(w));
+    };
+}
+
+test "#555 what follows the frames of an aborted prepare: every commit and no row of the prepare (18 cases)" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftOver();
+}
+
+/// Two pages, so that the first frame is the same in a commit and a prepare.
+const torn_change = "update m1.t set v = zeroblob(300) where k in (700, 1500)";
+const torn_rows = "select count(*) from m1.t where v = zeroblob(300)";
+
+/// A child's body: a commit whose first frame a power loss then loses.
+fn commitTorn(paths: []const []const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try emptyWals(w);
+    try w.autocommit(torn_change);
+    cwal.test_delay.exitAt("left-torn");
+}
+
+/// Wait until another process made the file at `path`.
+fn awaitFile(path: [:0]const u8) !void {
+    for (0..30_000) |_| {
+        if (os.exists(path)) return;
+        os.sleepUs(1000);
+    }
+    return error.NotReached;
+}
+
+/// A child's body: the same change as a prepare, which dies at its `at`th
+/// write to a WAL. It opens the set first: only the handle that read the WAL
+/// writes its next header with the same salts.
+fn prepareTorn(paths: []const []const u8, opened: [:0]const u8, go: [:0]const u8, at: [:0]const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try report(opened, "1");
+    try awaitFile(go);
+    try w.beginDeclared(0, 0b10);
+    try w.exec(torn_change);
+    cwal_child.setHooks(&.{ .{ "CWAL_CRASH_TAG", "write-wal" }, .{ "CWAL_CRASH_AT", at } });
+    try w.prepare(xidOf(25));
+    cwal.test_delay.exitAt("left-prepared");
+}
+
+/// The frames of a torn commit can follow those of a dead prepare that wrote
+/// the same first pages, and make that commit whole again. The recovery then
+/// refuses it as a commit from outside, and the next open after every handle
+/// died takes it, as before #555. In every other case it is absent; it is
+/// never there in part.
+fn scenarioLeftTorn() anyerror!void {
+    for (1..40) |at| {
+        errdefer std.debug.print("left torn at write {d}\n", .{at});
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        var first = try cwal_child.spawn(commitTorn, .{set.slice()}, .{});
+        try first.finish();
+        var buf: [300]u8 = undefined;
+        const wal = try walPathOf(&set, 1, &buf);
+        {
+            const fd = try os.open(wal, .{ .access = .read_write });
+            defer os.close(fd);
+            const zeros: [24]u8 = @splat(0);
+            try std.testing.expectEqual(@as(isize, 24), os.pwrite(fd, &zeros, zeros.len, 32));
+        }
+        try loseShm(&set);
+        var whole = false;
+        const left = blk: {
+            var names: [2][300]u8 = undefined;
+            const opened = try std.fmt.bufPrintSentinel(&names[0], ".zig-cache/tmp/{s}/opened", .{&set.tmp.sub_path}, 0);
+            const go = try std.fmt.bufPrintSentinel(&names[1], ".zig-cache/tmp/{s}/go", .{&set.tmp.sub_path}, 0);
+            var number: [8]u8 = undefined;
+            var second = try cwal_child.spawn(prepareTorn, .{ set.slice(), opened, go, try std.fmt.bufPrintSentinel(&number, "{d}", .{at}, 0) }, .{});
+            try awaitFile(opened);
+            const keeper = try cwal.Conn.open(set.slice(), writer);
+            defer keeper.close();
+            try std.testing.expectEqual(@as(i64, 0), try count(keeper, torn_rows));
+            // The open leaves the torn commit: two frames.
+            try std.testing.expectEqual(@as(i64, 32 + 2 * 4120), try walSize(&set, 1));
+            try report(go, "1");
+            if (try cwal_child.outcome(&second) == .finished) {
+                try std.testing.expect(at > 2);
+                return;
+            }
+            try std.testing.expectEqual(cwal.Conn.Outcome.unknown, try keeper.lookupOutcome(xidOf(25)));
+            // A write settles what the dead handle left on every member.
+            if (keeper.autocommit("insert into main.t(v) values (1)")) |_| {} else |err| {
+                try std.testing.expectEqual(error.ProtocolViolation, err);
+                whole = true;
+            }
+            break :blk try std.Io.Dir.cwd().readFileAlloc(std.testing.io, wal, std.testing.allocator, .unlimited);
+        };
+        defer std.testing.allocator.free(left);
+        // The last close removed the WAL. Every handle dies instead.
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = wal, .data = left });
+        try loseShm(&set);
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        // Only while its first frame is there again and its last one still is.
+        try std.testing.expectEqual(at == 3 or at == 4, whole);
+        try std.testing.expectEqual(@as(i64, if (whole) 2 else 0), try count(w, torn_rows));
+        try std.testing.expect(try integrityOk(w));
+    }
+    return error.TooManyWrites;
+}
+
+test "#555 a dead prepare over a torn commit with the same first pages: that commit is refused whole or absent" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftTorn();
+    // The same with the frames cut, as they were before #555.
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "prep-cut-kept";
+    try scenarioLeftTorn();
+}
+
+/// A connection from outside the protocol that begins to read when a prepare's
+/// frames are published, and ends that read a while later.
+const OutsideReader = struct {
+    var db: ?*c.sqlite3 = null;
+    var stmt: ?*c.sqlite3_stmt = null;
+    var seen: i64 = 0;
+    var ended: std.atomic.Value(bool) = .init(false);
+    var thread: ?std.Thread = null;
+
+    fn atStep(name: []const u8) void {
+        if (!std.mem.eql(u8, name, "prep-before-rollback") or thread != null) return;
+        if (c.sqlite3_step(stmt) == c.SQLITE_ROW) seen = c.sqlite3_column_int64(stmt, 0);
+        thread = std.Thread.spawn(.{}, end, .{}) catch null;
+    }
+
+    fn end() void {
+        os.sleepUs(150_000);
+        ended.store(true, .seq_cst);
+        _ = c.sqlite3_reset(stmt);
+    }
+};
+
+test "#555 a prepare waits for an outside reader of its frames, as before, and then leaves them" {
+    registerOnce();
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    var options = writer;
+    options.busy_timeout_ms = 10_000;
+    const w = try cwal.Conn.open(set.slice(), options);
+    defer w.close();
+    try emptyWals(w);
+    const O = OutsideReader;
+    O.ended.store(false, .seq_cst);
+    O.thread = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(set.paths[1].ptr, &O.db, c.SQLITE_OPEN_READWRITE, null));
+    defer _ = c.sqlite3_close(O.db);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(O.db, "select count(*) from t", -1, &O.stmt, null));
+    defer _ = c.sqlite3_finalize(O.stmt);
+    {
+        cwal.test_delay.point_hook = O.atStep;
+        defer cwal.test_delay.point_hook = null;
+        defer if (O.thread) |t| t.join();
+        try prepareRows(w, xidOf(27));
+        try std.testing.expect(O.ended.load(.seq_cst));
+    }
+    // It saw the undecided rows; its next read does not.
+    try std.testing.expectEqual(@as(i64, base_rows + added), O.seen);
+    try std.testing.expect(try walSize(&set, 1) > 10 * 4096);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(O.stmt));
+    try std.testing.expectEqual(@as(i64, base_rows), c.sqlite3_column_int64(O.stmt, 0));
+    _ = c.sqlite3_reset(O.stmt);
+    try std.testing.expectEqual(cwal.Conn.Outcome.aborted, (try w.resolveOutcome(xidOf(27), false)).outcome);
+    try expectRows(w, .aborted);
+    try std.testing.expect(try integrityOk(w));
+}
+
+/// Something outside Zova emptied a WAL beside a dead prepare: refused, and
+/// nothing is changed.
+fn scenarioLeftEmptied() anyerror!void {
+    for ([_]u64{ 0, 16 }) |size| {
+        errdefer std.debug.print("left emptied to {d}\n", .{size});
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        const keeper = try cwal.Conn.open(set.slice(), writer);
+        defer keeper.close();
+        var child = try cwal_child.spawn(prepareLeftUntil, .{ set.slice(), LeftKill{ .point = "prep-before-rollback", .restarted = true } }, .{});
+        try child.finish();
+        try cutWal(&set, 1, size);
+        try std.testing.expectError(error.ProtocolViolation, keeper.lookupOutcome(xidOf(22)));
+        try std.testing.expectEqual(@as(i64, @intCast(size)), try walSize(&set, 1));
+    }
+}
+
+test "#555 a WAL emptied or shortened from outside beside a dead prepare is refused" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftEmptied();
+}
+
+/// While every handle is dead, a plain connection commits over the frames of
+/// an aborted prepare, as before #555: with its commit in the WAL the open
+/// takes its row; once that is in the database file, the open refuses the
+/// store (#466). Neither shows a row of the prepare.
+///
+/// A file's time can stand still for 15.6 ms on Windows, and a change of the
+/// same size in that time goes unseen (`cwal.FileStamp`), so the commit comes
+/// later than that. SQLite leaves out the checkpoint of its last close without
+/// a word if something still holds a lock on the file; the commit is then in
+/// the WAL and the open rightly takes it, so the test makes the checkpoint.
+fn scenarioLeftPlain() anyerror!void {
+    for ([_]bool{ true, false }) |checkpointed| {
+        errdefer std.debug.print("plain over leftovers, checkpointed={}\n", .{checkpointed});
+        var set: Set = undefined;
+        try set.init(base_rows);
+        defer set.deinit();
+        var child = try cwal_child.spawn(leaveFrames, .{ set.slice(), Left{} }, .{});
+        try child.finish();
+        const left = [2]?cwal.FileStamp{ os.fileStamp(set.paths[0]), os.fileStamp(set.paths[1]) };
+        os.sleepUs(50 * std.time.us_per_ms);
+        {
+            var db: ?*c.sqlite3 = null;
+            defer _ = c.sqlite3_close(db);
+            try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(set.paths[1].ptr, &db, c.SQLITE_OPEN_READWRITE, null));
+            if (!checkpointed) try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null)));
+            try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db, "insert into t(v) values (1)", null, null, null));
+            if (checkpointed) {
+                _ = c.sqlite3_busy_timeout(db, 10_000);
+                try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_wal_checkpoint_v2(db, null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null));
+            }
+        }
+        if (checkpointed) {
+            // Main and the store: as the dead process left them, and now.
+            const now = [2]?cwal.FileStamp{ os.fileStamp(set.paths[0]), os.fileStamp(set.paths[1]) };
+            errdefer std.debug.print("left {any}\nnow {any}\nthe store's WAL: {any} bytes\n", .{ left, now, walSize(&set, 1) });
+            // Not `expectError`, which panics as it prints a connection.
+            if (cwal.Conn.open(set.slice(), writer)) |w| {
+                std.debug.print("the open took the store with {any} rows\n", .{rows(w)});
+                w.close();
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.ProtocolViolation, err);
+            // Taken, so that no later refusal on this thread names this file.
+            const named = cwal.store_changed.take() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(std.fs.path.basename(set.paths[1]), std.fs.path.basename(named));
+            continue;
+        }
+        const w = try cwal.Conn.open(set.slice(), writer);
+        defer w.close();
+        try std.testing.expectEqual([2]i64{ base_rows, base_rows + 1 }, try rows(w));
+        try std.testing.expect(try integrityOk(w));
+    }
+}
+
+test "#555 a plain connection commits over the frames of an aborted prepare: the open answers as before, and never with a row of the prepare" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    try scenarioLeftPlain();
+    // The same answers with the frames cut, as they were before #555.
+    cwal.fault.mutate = "prep-cut-kept";
+    try scenarioLeftPlain();
+}
+
+// Readers that start at a step of a prepare, one after the other.
+var left_readers: []const *cwal.Conn = &.{};
+var left_reader: usize = 0;
+var left_reader_wrong = false;
+
+fn readAtStep(name: []const u8) void {
+    if (!std.mem.startsWith(u8, name, "prep-") and !std.mem.startsWith(u8, name, "fence-") and !std.mem.startsWith(u8, name, "sync-m")) return;
+    if (left_reader == left_readers.len) return;
+    const r = left_readers[left_reader];
+    // Its own read runs the hook too.
+    cwal.test_delay.point_hook = null;
+    defer cwal.test_delay.point_hook = readAtStep;
+    r.beginRead(0) catch return;
+    left_reader += 1;
+    const seen = rows(r) catch return;
+    if (seen[1] != base_rows + 4) left_reader_wrong = true;
+}
+
+fn scenarioLeftReaders(marks: bool) !void {
+    var set: Set = undefined;
+    try set.init(base_rows);
+    defer set.deinit();
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    var options = writer;
+    options.role = .reader;
+    var old: [4]*cwal.Conn = undefined;
+    var opened: usize = 0;
+    defer for (old[0..opened]) |r| r.close();
+    try emptyWals(w);
+    for (&old) |*r| {
+        try w.autocommit("insert into m1.t(v) values (1)");
+        r.* = try cwal.Conn.open(set.slice(), options);
+        opened += 1;
+        // With `marks`, each holds a read mark of its own.
+        if (marks) try r.*.beginRead(0);
+        if (marks) _ = try count(r.*, "select count(*) from m1.t");
+    }
+    if (!marks) try emptyWals(w);
+    var new: [12]*cwal.Conn = undefined;
+    var started: usize = 0;
+    defer for (new[0..started]) |r| r.close();
+    for (&new) |*r| {
+        r.* = try cwal.Conn.open(set.slice(), options);
+        started += 1;
+    }
+    left_readers = &new;
+    left_reader = 0;
+    left_reader_wrong = false;
+    cwal.test_delay.point_hook = readAtStep;
+    {
+        defer cwal.test_delay.point_hook = null;
+        try prepareRows(w, xidOf(26));
+    }
+    try std.testing.expect(!left_reader_wrong);
+    try std.testing.expect(left_reader >= 6);
+    // The next writes overwrite the frames, under the readers.
+    try std.testing.expectEqual(cwal.Conn.Outcome.aborted, (try w.resolveOutcome(xidOf(26), false)).outcome);
+    for (0..30) |_| try w.autocommit("update m1.t set v = randomblob(301) where k % 20 = 0");
+    for (new[0..left_reader]) |r| {
+        try std.testing.expectEqual(@as(i64, base_rows + 4), try count(r, "select count(*) from m1.t"));
+        try std.testing.expectEqual(@as(i64, 0), try count(r, "select count(*) from m1.t where length(v) = 301"));
+        r.rollbackOpen();
+    }
+    if (marks) for (old, 1..) |r, n| {
+        try std.testing.expectEqual(@as(i64, @intCast(base_rows + n)), try count(r, "select count(*) from m1.t"));
+        r.rollbackOpen();
+    };
+    try std.testing.expect(try integrityOk(w));
+}
+
+test "#555 readers that start at each step of a prepare never see its rows, also once its frames are overwritten" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    for ([_]bool{ false, true }) |marks| {
+        errdefer std.debug.print("readers, marks taken={}\n", .{marks});
+        try scenarioLeftReaders(marks);
+    }
+}
+
+// A power loss at each write, sync and truncation of a prepare, its
+// resolution and one shorter commit, with a restarted WAL.
+
+/// The steps a child finished, in a file that the power loss keeps.
+fn report(path: []const u8, done: []const u8) !void {
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = done });
+}
+
+fn powerLossBody(paths: []const []const u8, progress: []const u8, commit_it: bool, at: [:0]const u8) !void {
+    const w = try cwal.Conn.open(paths, writer);
+    try emptyWals(w);
+    cwal_child.setHooks(&.{ .{ "CWAL_POWERLOSS", "1" }, .{ "CWAL_CRASH_AT", at } });
+    try prepareRows(w, xidOf(27));
+    try report(progress, "p");
+    _ = try w.resolveOutcome(xidOf(27), commit_it);
+    try report(progress, "r");
+    try w.autocommit("insert into m1.t(v) values (1)");
+    try report(progress, "c");
+    cwal.fault.crash();
+}
+
+/// Whether the child finished before event `at`.
+fn powerLossAt(at: usize, commit_it: bool) !bool {
+    var set: Set = undefined;
+    try set.init(300);
+    defer set.deinit();
+    var buf: [300]u8 = undefined;
+    const progress = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/progress", .{&set.tmp.sub_path});
+    try report(progress, "0");
+    var number: [8]u8 = undefined;
+    var child = try cwal_child.spawn(powerLossBody, .{ set.slice(), progress, commit_it, try std.fmt.bufPrintSentinel(&number, "{d}", .{at}, 0) }, .{});
+    try std.testing.expectEqual(.killed, try cwal_child.outcome(&child));
+    const done = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, progress, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(done);
+    try loseShm(&set);
+    const w = try cwal.Conn.open(set.slice(), writer);
+    defer w.close();
+    try std.testing.expect(try integrityOk(w));
+    const got = try w.lookupOutcome(xidOf(27));
+    const resolved: cwal.Conn.Outcome = if (commit_it) .committed else .aborted;
+    switch (done[0]) {
+        '0' => try std.testing.expect(got == .unknown or got == .prepared),
+        'p' => try std.testing.expect(got == .prepared or got == resolved),
+        else => try std.testing.expectEqual(resolved, got),
+    }
+    const seen = try rows(w);
+    const more: i64 = if (got == .committed) added else 0;
+    try std.testing.expectEqual(300 + more, seen[0]);
+    // The last commit is there if it was reported, and can be before.
+    const last = seen[1] - 300 - more;
+    try std.testing.expect(last == 1 or (last == 0 and done[0] != 'c'));
+    try std.testing.expect(last == 0 or done[0] == 'r' or done[0] == 'c');
+    if (got == .prepared) {
+        try std.testing.expectEqual(resolved, (try w.resolveOutcome(xidOf(27), commit_it)).outcome);
+        try std.testing.expectEqual(300 + @as(i64, if (commit_it) added else 0), (try rows(w))[0]);
+        try std.testing.expect(try integrityOk(w));
+    }
+    return done[0] == 'c';
+}
+
+fn scenarioLeftPowerLoss(commit_it: bool) !void {
+    for (1..3000) |at| {
+        errdefer std.debug.print("power loss at event {d}, commit={}\n", .{ at, commit_it });
+        if (try powerLossAt(at, commit_it)) return std.testing.expect(at > 20);
+    }
+    return error.TooManyEvents;
+}
+
+test "#555 a power loss at each event of a prepare after a restart of the WAL, its commit and the next write" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftPowerLoss(true);
+}
+
+test "#555 a power loss at each event of a prepare after a restart of the WAL, its abort and the next write" {
+    if (!cwal.hooks) return error.SkipZigTest;
+    registerOnce();
+    try scenarioLeftPowerLoss(false);
+}
+
 // -- Mutations ----------------------------------------------------------------
 
 /// Each mutation breaks one rule; a scenario that checks the rule must fail.
 const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!void }{
     .{ .name = "prep-valid-commit-frame", .scenario = prepareKills },
+    .{ .name = "prep-unwritten-free", .scenario = scenarioUnwritten },
     .{ .name = "prep-no-flag", .scenario = prepareKills },
     .{ .name = "prep-no-rollback", .scenario = scenarioCommit },
     .{ .name = "prep-no-ctr", .scenario = scenarioReopen },
@@ -1995,13 +2829,23 @@ const mutations = [_]struct { name: []const u8, scenario: *const fn () anyerror!
     .{ .name = "prep-no-install-check", .scenario = scenarioCopied },
     .{ .name = "prep-install-no-btime", .scenario = scenarioBirthTime },
     .{ .name = "prep-no-sweep", .scenario = sweepCases },
+    .{ .name = "prep-write-no-release", .scenario = scenarioSoloCommitted },
+    .{ .name = "prep-write-no-release", .scenario = scenarioSoloAborted },
+    .{ .name = "prep-release-undecided", .scenario = scenarioCommit },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloCommitted },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloAborted },
-    .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloSwept },
+    // Either one settles a one-member resolution whose resolver died.
+    .{ .name = "solo-cut-unsettled,prep-dead-decision-kept", .scenario = scenarioSoloSwept },
+    .{ .name = "solo-cut-unsettled,prep-dead-decision-kept", .scenario = scenarioDeadDecision },
     .{ .name = "solo-cut-unsettled", .scenario = scenarioSoloForgotten },
     .{ .name = "prep-no-flag", .scenario = scenarioSoloPrepare },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreCommit },
     .{ .name = "prep-no-store-check", .scenario = scenarioStoreAbort },
+    .{ .name = "prep-cut-kept", .scenario = scenarioKeepsFrames },
+    .{ .name = "prep-large-uncut", .scenario = scenarioLargePrepare },
+    .{ .name = "fence-prep-uncut", .scenario = scenarioLeftRecovery },
+    .{ .name = "emptied-wal-trusted", .scenario = scenarioLeftEmptied },
+    .{ .name = "prep-valid-commit-frame", .scenario = scenarioLeftKills },
 };
 
 test "prepare: every prepared-transaction mutation is caught" {

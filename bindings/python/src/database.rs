@@ -329,7 +329,8 @@ impl PyDatabase {
         }
     }
 
-    /// `progress` and `store_files` work as in `backup_to`.
+    /// `progress` and `store_files` work as in `backup_to`. Neither a prepared
+    /// transaction nor another handle's write stops it.
     #[pyo3(signature = (destination, *, verify = true, progress = None, store_files = false))]
     pub(crate) fn compact_to(
         &mut self,
@@ -576,7 +577,9 @@ impl PyDatabase {
     /// Read the changes after `cursor` (None: after the consumer's
     /// acknowledged revision) as a `TrackingPage`, in one snapshot: the open
     /// transaction's, or a read transaction of its own. `limit` 0 selects
-    /// 1000 entries; `keys_only` reads no rows.
+    /// 1000 entries; `keys_only` reads no rows. In an open transaction that
+    /// changed tracked rows, a failure such as a disk error can end that
+    /// transaction: then every call raises `ZOVA_CONFLICT` until `rollback`.
     #[pyo3(signature = (table, consumer, cursor = None, *, limit = 0, keys_only = false))]
     pub(crate) fn read_tracking_page(
         &mut self,
@@ -760,7 +763,8 @@ impl PyDatabase {
     /// history id. The way out of `ZOVA_REPLICATION_HISTORY_DISCONTINUITY`
     /// and of an invalidation. Existing standbys must be created again from
     /// a bootstrap. Needs no other handle or producer on the set
-    /// (`ZOVA_BUSY`). Outstanding prepared transactions stay prepared and
+    /// (`ZOVA_BUSY`).
+    /// Outstanding prepared transactions stay prepared and
     /// held, and resolve in the new history; one whose members no longer
     /// match fails it with `ZOVA_PREPARED_MEMBER_CHANGED` before anything
     /// changes.
@@ -834,10 +838,14 @@ impl PyDatabase {
 
     /// Alpha (#410): prepare the open preparable transaction as `xid` (16
     /// bytes, chosen by the coordinator, never all zero, never reused). The
-    /// transaction ends whatever the result, with one exception: an `xid`
-    /// that is not 16 bytes raises `ValueError` before the native call.
-    /// Nothing was prepared and the transaction is still open: roll it back.
-    /// `is_definitely_not_prepared` returns False for that `ValueError`.
+    /// transaction ends whatever the result, with two exceptions, after which
+    /// nothing was prepared and the transaction is still open:
+    ///
+    /// - `ZOVA_OBJECT_TRANSACTION_ACTIVE`: a query is open on this handle, such
+    ///   as a statement whose rows are not all read, or an object reader. End
+    ///   it and prepare again, or roll back.
+    /// - An `xid` that is not 16 bytes raises `ValueError` before the native
+    ///   call. Roll back. `is_definitely_not_prepared` returns False for it.
     ///
     /// On success its changes are durable but invisible, and every member it
     /// declared, for reading or writing, is held until `resolve_prepared`,

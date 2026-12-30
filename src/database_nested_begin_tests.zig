@@ -415,8 +415,7 @@ test "a prepare takes only the transaction beginPreparable started" {
     // A conflict rolled it back: the prepare reports it and ends it.
     try db.beginPreparable(main_write);
     try db.exec(insert);
-    const coordinator = db.sqlite_db.coordinator().?;
-    coordinator.conflict(coordinator.context, true);
+    sqlite.loseAll(db.sqlite_db.handle, .caller);
     try testing.expectError(error.Conflict, db.prepareTransaction(xid));
     try testing.expectEqual(rows, try test_support.testingCount(&db, "select count(*) from t"));
 
@@ -424,7 +423,7 @@ test "a prepare takes only the transaction beginPreparable started" {
     try db.beginPreparable(main_write);
     try db.exec("rollback");
     try db.exec("begin");
-    coordinator.conflict(coordinator.context, true);
+    sqlite.loseAll(db.sqlite_db.handle, .caller);
     try testing.expectError(error.Misuse, db.prepareTransaction(xid));
     try testing.expectError(error.Conflict, db.exec(insert));
     try db.rollback();

@@ -22,6 +22,8 @@ const isExtensionHealthError = @import("common.zig").isExtensionHealthError;
 const loadDatabaseSummary = @import("inspect.zig").loadDatabaseSummary;
 const openInspectionDatabase = @import("common.zig").openInspectionDatabase;
 const beginInspectionRead = @import("common.zig").beginInspectionRead;
+const holdsRead = @import("common.zig").holdsRead;
+const writeOneMomentText = @import("common.zig").writeOneMomentText;
 const endInspectionRead = @import("common.zig").endInspectionRead;
 const openErrorFormat = @import("render.zig").openErrorFormat;
 const openReportedDatabase = @import("common.zig").openReportedDatabase;
@@ -103,6 +105,7 @@ pub fn checkCommand(
         }
         var report = runDiagnosticsWithOptions(allocator, &db, 10, .{ .check_constraints = true }) catch |err| return deepCheckErrorFormat(stderr, format, err);
         defer report.deinit(allocator);
+        report.one_moment = holdsRead(&db);
         report.index_warnings = try integrity.warnings.toOwnedSlice(allocator);
         report.severity_counts.warning += report.index_warnings.len;
         // A CHECK constraint not verified leaves the check incomplete: it
@@ -183,6 +186,7 @@ pub fn doctorCommand(
 
     var report = runDiagnosticsWithOptions(allocator, &db, parsed.limit, .{ .check_constraints = true }) catch |err| return doctorCheckErrorFormat(stderr, parsed.format, parsed.path, "diagnostic check failed", err);
     defer report.deinit(allocator);
+    report.one_moment = holdsRead(&db);
 
     if (needsAttention(summary, report)) {
         switch (parsed.format) {
@@ -303,6 +307,7 @@ fn writeCheckText(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
             deep_report.issue_counts.graph,
             deep_report.severity_counts.errors,
         });
+        try writeOneMomentText(stdout, "check", deep_report.one_moment);
         try writeCheckConstraintCountsText(stdout, deep_report);
         try writeCommitProtocolText(stdout, deep_report);
         try writeWarningsText(stdout, deep_report);
@@ -370,6 +375,7 @@ fn writeCheckJson(stdout: *std.Io.Writer, report: ?DiagnosticReport) !void {
         try writeDiagnosticSeverityCountsJson(stdout, deep_report.severity_counts);
         try stdout.writeAll(",\n  \"issues_truncated\": false,\n  \"issues\": [],\n  \"suggested_actions\": ");
         try writeSuggestedActionsJson(stdout, "", false);
+        try stdout.print(",\n  \"one_moment\": {}", .{deep_report.one_moment});
         try writeCheckConstraintCountsJson(stdout, deep_report);
         try writeCommitProtocolJson(stdout, deep_report);
         try writeWarningsJson(stdout, deep_report);
@@ -456,6 +462,7 @@ fn writeDeepCheckFailureText(stderr: *std.Io.Writer, report: DiagnosticReport) !
         report.severity_counts.errors,
         report.issues_truncated,
     });
+    try writeOneMomentText(stderr, "check", report.one_moment);
     try writeCheckConstraintCountsText(stderr, report);
     try writeNotVerifiedText(stderr, report);
     if (report.issue_counts.object != 0 or report.issue_counts.chunk != 0) {
@@ -490,6 +497,7 @@ fn writeDeepCheckFailureJson(stderr: *std.Io.Writer, report: DiagnosticReport) !
         try stderr.writeAll("  \"deep_check\": \"incomplete\",\n  \"error\": \"check constraints not verified\",\n");
     }
     try writeIssuesJson(stderr, report);
+    try stderr.print(",\n  \"one_moment\": {}", .{report.one_moment});
     try writeCheckConstraintCountsJson(stderr, report);
     try writeNotVerifiedJson(stderr, report);
     try stderr.writeAll("\n}\n");
@@ -570,6 +578,7 @@ fn writeDoctorText(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         report.severity_counts.errors,
         report.issues_truncated,
     });
+    try writeOneMomentText(writer, "doctor", report.one_moment);
     try writeCheckConstraintCountsText(writer, report);
     try writeCommitProtocolText(writer, report);
     try writeWarningsText(writer, report);
@@ -706,6 +715,7 @@ fn writeDoctorJson(writer: *std.Io.Writer, source_path: []const u8, summary: Dat
         try writeJsonString(writer, migrate_action);
         try writer.writeByte(']');
     } else try writeSuggestedActionsJsonForIssues(writer, source_path, has_issues, report.issue_counts);
+    try writer.print(",\n  \"one_moment\": {}", .{report.one_moment});
     try writeCheckConstraintCountsJson(writer, report);
     try writeCommitProtocolJson(writer, report);
     try writeWarningsJson(writer, report);

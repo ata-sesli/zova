@@ -48,6 +48,7 @@ const commit_protocol = @import("database/commit_protocol.zig");
 const replication_identity = @import("database/replication_identity.zig");
 const node_state = @import("cwal/node_state.zig");
 const filesystem = @import("database/filesystem.zig");
+const isMissingPath = @import("database/paths.zig").isMissingPath;
 
 const Sidecar = sidecar_module.Sidecar;
 pub const Cut = sidecar_module.Cut;
@@ -243,7 +244,7 @@ const BootstrapPrepared = struct {
             while (members.next()) |m| {
                 var member_buffer: [max_path_bytes]u8 = undefined;
                 const member_path = std.fmt.bufPrintSentinel(&member_buffer, "{s}/{d}.zova", .{ bootstrap_dir, m.slot }, 0) catch return error.Io;
-                try checkStore(m, record.cut.find(m.slot).?.incarnation, if (m.slot == 0) null else fileStoreId(member_path));
+                try checkStore(m, record.cut.find(m.slot).?.incarnation, if (m.slot == 0) null else try fileStoreId(member_path));
             }
         }
         out.open = .ofBootstrap(view);
@@ -257,8 +258,8 @@ const BootstrapPrepared = struct {
 };
 
 /// A `prepared` record's member is of the store the standby has in its
-/// slot: the record's identity (#407) is the one of `store_id` (null:
-/// unreadable) at the cut's incarnation, and main's is zero.
+/// slot: the record's identity (#407) is the one of `store_id` (null: the
+/// file has none) at the cut's incarnation, and main's is zero.
 /// `ReplicationNeedsBootstrap` if not: the record could never be resolved
 /// here, and dropping it would drop a vote.
 fn checkStore(m: format.PreparedMemberView, incarnation: u64, store_id: ?[32]u8) Error!void {
@@ -270,21 +271,28 @@ fn checkStore(m: format.PreparedMemberView, incarnation: u64, store_id: ?[32]u8)
 }
 
 /// The store id in the member file at `path`, which no connection has open
-/// (closing a file drops this process's locks on it); null if unreadable.
-fn fileStoreId(path: [:0]const u8) ?[32]u8 {
-    var db = filesystem.openImmutable(path) catch return null;
+/// (closing a file drops this process's locks on it); null if there is no
+/// file or it holds none. A read that failed is an error: it does not show
+/// another store (#890).
+fn fileStoreId(path: [:0]const u8) Error!?[32]u8 {
+    var db = filesystem.openImmutable(path) catch |err| return if (err == error.NotZovaDatabase or isMissingPath(path)) null else error.Sqlite;
     defer db.deinit();
     return storeIdIn(db.handle, "main");
 }
 
-fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) ?[32]u8 {
+fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     var sql_buffer: [96]u8 = undefined;
-    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return null;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return null;
-    if (c.sqlite3_step(statement) != c.SQLITE_ROW) return null;
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db)) null else error.Sqlite;
+    switch (c.sqlite3_step(statement)) {
+        c.SQLITE_ROW => {},
+        c.SQLITE_DONE => return null,
+        else => return error.Sqlite,
+    }
     const text = columnText(statement, 0);
+    if (text.len == 0 and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOMEM) return error.Sqlite;
     var id: [32]u8 = undefined;
     if (text.len != 2 * id.len) return null;
     _ = std.fmt.hexToBytes(&id, text) catch return null;
@@ -292,7 +300,7 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) ?[32]u8 {
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
-    const fd = os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
+    const fd = os.open(path, .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
     defer os.close(fd);
     if (sidecar_module.fileSize(fd) != sidecar_module.record_slot_len) return error.ReplicationNeedsBootstrap;
     var bytes: [sidecar_module.record_slot_len]u8 = undefined;
@@ -607,7 +615,7 @@ pub const Applier = struct {
         };
         if (!cwal.fault.mutated("promote-store-unchecked")) try checkStore(m, o.incarnation, o.store_id);
         var schema_buffer: [16]u8 = undefined;
-        const file_id = storeIdIn(self.conn.?.db, schemaName(&schema_buffer, m.slot));
+        const file_id = try storeIdIn(self.conn.?.db, schemaName(&schema_buffer, m.slot));
         if ((file_id == null or !std.mem.eql(u8, &file_id.?, &o.store_id)) and !cwal.fault.mutated("promote-occupant-unchecked")) {
             filesystem.setDetail(error.ReplicationNeedsBootstrap, "the standby's file in slot {d}, which a prepared transaction writes, is not the store main's bindings name", .{m.slot});
             return error.ReplicationNeedsBootstrap;
@@ -862,7 +870,7 @@ pub const Applier = struct {
                 const bit = @as(u32, 1) << @intCast(m.slot);
                 const store_id: ?[32]u8 = if (m.slot == 0) null else if (written & bit != 0) from_file: {
                     var buffer: [max_path_bytes]u8 = undefined;
-                    break :from_file fileStoreId(try memberPath(&buffer, self.main_path, m.slot, incarnation));
+                    break :from_file try fileStoreId(try memberPath(&buffer, self.main_path, m.slot, incarnation));
                 } else if (self.applied.cut.find(m.slot)) |have| attached: {
                     // A file the map lists already for this envelope: an
                     // interrupted attempt checked the same record before
@@ -873,7 +881,7 @@ pub const Applier = struct {
                     const was_internal = conn.internal;
                     conn.internal = true;
                     defer conn.internal = was_internal;
-                    break :attached storeIdIn(conn.db, schemaName(&schema_buffer, m.slot));
+                    break :attached try storeIdIn(conn.db, schemaName(&schema_buffer, m.slot));
                 } else continue;
                 try checkStore(m, incarnation, store_id);
             }

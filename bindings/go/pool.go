@@ -41,9 +41,10 @@ type PoolOptions struct {
 // run in parallel with each other and with the writers.
 //
 // A pool may have up to 64 writers. A writer's Begin is
-// optimistic: it waits for nothing, and when another writer committed a
-// change the transaction read or wrote first, a statement or Commit fails
-// with StatusConflict until the transaction is rolled back. BeginImmediate
+// optimistic: it waits for nothing. When another writer has since committed to
+// a member that the transaction used, or changed a table in any member, a
+// statement or Commit fails with StatusConflict until the transaction is rolled
+// back. BeginImmediate
 // reserves every member instead. Zova calls such as KVPut or PutVector
 // reserve only the members they write, so writers on different members
 // commit in parallel.

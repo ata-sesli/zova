@@ -4,7 +4,7 @@
 //! open query is saved when the write itself ends. A write that reported
 //! success is there on a fresh handle, after a reopen without the `-shm`,
 //! and in a copy of the files made at any moment, as a kill would leave
-//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership-2).
+//! them. Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -158,6 +158,23 @@ pub const Pair = struct {
             _ = try h.putObject("some bytes");
         } else if (is(what, "checkpoint")) {
             _ = try h.checkpoint(.passive);
+        } else if (is(what, "full")) {
+            _ = try h.checkpoint(.full);
+        } else if (is(what, "truncate")) {
+            _ = try h.checkpoint(.truncate);
+        } else if (is(what, "interrupt")) {
+            sqlite.c.sqlite3_interrupt(h.sqlite_db.handle);
+        } else if (is(what, "lose")) {
+            // Like a Zova call that fails, and an interrupt that keeps it
+            // from being undone. It lasts beside an open statement.
+            const owner = try h.sqlite_db.startSavepoint("zova_call");
+            try h.exec("insert into r values (5, 'half')");
+            sqlite.c.sqlite3_interrupt(h.sqlite_db.handle);
+            h.sqlite_db.undoSavepoint("zova_call", owner);
+        } else if (is(what, "abandon")) {
+            h.sqlite_db.abandonTransaction(.caller);
+        } else if (is(what, "auto")) {
+            return if (sqlite.c.sqlite3_get_autocommit(h.sqlite_db.handle) == 0) "open" else "closed";
         } else if (is(what, "reclaim")) {
             _ = try h.reclaimSpace(.{});
         } else if (is(what, "vacuum")) {
@@ -206,7 +223,7 @@ pub const Pair = struct {
 
     /// Everything closed: a fresh handle, and one without the `-shm`, both
     /// see `want` and pass SQLite's check.
-    fn finish(self: *Pair, sql: [:0]const u8, want: []const u8) !void {
+    pub fn finish(self: *Pair, sql: [:0]const u8, want: []const u8) !void {
         {
             var f = try Database.open(self.main);
             defer f.deinit();
@@ -477,6 +494,60 @@ const query_cases = [_]Case{
         },
         .want = "1- 2- 3- 20b",
     },
+    // SQLite takes the write lock of every file before it refuses this (#861).
+    .{ .name = "a refused begin immediate beside a query keeps no file", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "begin exclusive", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 20b 21b" },
+    .{ .name = "a savepoint after a refused begin immediate", .steps = &.{
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 9a" },
+    .{ .name = "a function's begin immediate in a query keeps no file", .steps = &.{
+        .{ 'a', "open1", "select n from r", "row" },
+        .{ 'a', "open2", "select call('a begin immediate') from r", "SqliteError" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "done1", "", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{
+        .name = "a refused begin immediate inside a transaction keeps no file",
+        .steps = &.{
+            .{ 'a', "begin", "", ok },
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'a', "exec", "begin immediate", "SqliteError" },
+            .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+            .{ 'a', "exec", "; /* x */ BEGIN exclusive transaction", "SqliteError" },
+            .{ 'b', "exec", "insert into r values (21, 'b')", ok },
+            // The transaction goes on.
+            .{ 'a', "one", "select count(*) from r", "3" },
+            .{ 'a', "commit", "", ok },
+        },
+        .want = "1- 2- 3- 20b 21b",
+    },
+    .{ .name = "a refused begin immediate inside a savepoint, beside another handle's write", .steps = &.{
+        .{ 'b', "immediate", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'a', "exec", "savepoint x", ok },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "one", "select count(*) from r", "3" },
+        .{ 'a', "exec", "release x", ok },
+        .{ 'b', "commit", "", ok },
+    }, .want = "1- 2- 3- 20b" },
+    .{ .name = "a refused begin immediate after a write keeps the write", .steps = &.{
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", "insert into r values (9, 'a')", ok },
+        .{ 'a', "exec", "begin immediate", "SqliteError" },
+        .{ 'a', "exec", "insert into r values (10, 'a')", ok },
+        .{ 'a', "commit", "", ok },
+    }, .want = "1- 2- 3- 9a 10a" },
     .{ .name = "begin immediate waits for a query's files, then gives up", .steps = &.{
         .{ 'a', "open", "select n from r", "row" },
         .{ 'a', "exec", "insert into r values (9, 'a')", ok },
@@ -734,10 +805,10 @@ const write_cases = [_]Case{
         .{ 'a', "open", returning, "row" },
         .{ 'a', "done", "", ok },
     }, .want = "1- 2- 3- 9a 11a 12a 13a 19a" },
-    .{ .name = "a function's writes inside a write", .steps = &.{
-        .{ 'a', "exec", "insert into r select call('a insert into r values (9, ''f''); a select 1; b insert into r values (19, ''b'')'), 'a'", ok },
+    .{ .name = "a function's write inside a write is refused", .steps = &.{
+        .{ 'a', "exec", "insert into r select call('a insert into r values (9, ''f'')'), 'a'", "SqliteError" },
         .{ 'b', "exec", "insert into r values (20, 'b')", ok },
-    }, .want = "1- 1a 2- 3- 9f 20b" },
+    }, .want = "1- 2- 3- 20b" },
 };
 
 /// A rollback while a write is open (`RETURNING`): SQLite commits nothing
@@ -1004,6 +1075,44 @@ const old_view_cases = [_]Case{
         .{ 'a', "exec", copy_store, "Conflict" },
         .{ 'a', "done2", "", ok },
     } ++ again), .want = "1- 2- 3- 103a" },
+    // A query outside a transaction runs on the older view, and a `begin`
+    // beside it would take that view over (#893).
+    .{
+        .name = "begin beside a second query",
+        .where = .set,
+        .steps = &(left_open ++ .{
+            other_commit,
+            .{ 'a', "open2", store_count, "row" },
+            .{ 'a', "begin", "", "Conflict" },
+            .{ 'a', "exec", "begin", "Conflict" },
+            .{ 'a', "done2", "", ok },
+            // Nothing has started.
+            .{ 'a', "auto", "", "closed" },
+        } ++ again),
+        .want = "1- 2- 3- 103a",
+    },
+    .{ .name = "BEGIN as SQL text beside a second query", .where = .set, .steps = &(left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "exec", "begin", "Conflict" },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
+    .{ .name = "SAVEPOINT as SQL text beside a second query", .where = .set, .steps = &(left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "exec", "savepoint x", "Conflict" },
+        .{ 'a', "exec", "release x", "SqliteError" },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
+    .{ .name = "BEGIN beside a write to TEMP that reads the files", .where = .set, .steps = &(.{
+        Pair.Step{ 'a', "exec", "create temp table seen(x)", ok },
+    } ++ left_open ++ .{
+        other_commit,
+        .{ 'a', "open2", "insert into temp.seen select a from vector_store.v returning x", "row" },
+        .{ 'a', "exec", "begin", "Conflict" },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "one", "select count(*) from temp.seen", "2" },
+    } ++ again), .want = "1- 2- 3- 103a" },
     .{ .name = "a query, while an older one has read only one of the files", .where = .set, .steps = &.{
         .{ 'a', "open", returning, "row" },
         .{ 'a', "open1", "select n from r", "row" },
@@ -1112,6 +1221,25 @@ const own_view_cases = [_]Case{
         .{ 'a', "commit", "", ok },
         .{ 'a', "done1", "", ok },
     }), .want = "1- 2- 3- 103a" },
+    // The second query's view is current when it starts (#893).
+    .{ .name = "begin beside a second query", .where = .set, .steps = &(left_open ++ .{
+        .{ 'a', "open2", store_count, "row" },
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", copy_store, ok },
+        .{ 'a', "commit", "", ok },
+        .{ 'a', "done2", "", ok },
+        .{ 'a', "done1", "", ok },
+    }), .want = "1- 2- 3- 102a" },
+    // Its transaction starts, as one before the other commit would.
+    .{ .name = "a second query from before the other commit", .where = .set, .steps = &(left_open ++ .{
+        .{ 'a', "open2", store_count, "row" },
+        other_commit,
+        .{ 'a', "begin", "", ok },
+        .{ 'a', "exec", copy_store, ok },
+        .{ 'a', "commit", "", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+        .{ 'a', "done2", "", ok },
+    } ++ again), .want = "1- 2- 3- 103a" },
     .{ .name = "a rollback and a failed write change nothing", .where = .set, .steps = &(left_open ++ .{
         .{ 'a', "begin", "", ok },
         .{ 'a', "exec", "insert into vector_store.v values (3)", ok },
@@ -1133,9 +1261,9 @@ test "#679: a transaction or a write over an older view than Zova checks fails w
     }
 }
 
-/// A query stays open over a prepare that another handle aborts: SQLite goes
-/// on reading the aborted row. Whether a write can still be based on it.
-fn abortedRowUsed() !bool {
+// A query left open over a prepare went on reading the prepared rows after
+// another handle aborted them. Since #887 no query is open over a prepare.
+test "#679: nothing is based on an aborted prepare that an open query still reads" {
     var pair: Pair = undefined;
     try pair.init(false);
     defer pair.d.deinit();
@@ -1147,22 +1275,34 @@ fn abortedRowUsed() !bool {
     try pair.a.beginPreparable(.{ .writes = &.{.main} });
     _ = try pair.run(&pair.a, "open1", "select n from r");
     try pair.a.exec("insert into r values (7, 'a')");
+    try std.testing.expectError(error.ObjectTransactionActive, pair.a.prepareTransaction(xid));
+    _ = try pair.run(&pair.a, "done1", "");
     _ = try pair.a.prepareTransaction(xid);
     try std.testing.expect((try pair.b.resolvePrepared(xid, .abort)).recorded);
-    if (pair.a.begin()) |_| return true else |err| try std.testing.expectEqual(error.Conflict, err);
-    try std.testing.expectError(error.Conflict, pair.a.exec(copy));
-    _ = try pair.run(&pair.a, "done1", "");
     try pair.a.exec(copy);
     closed = true;
     try pair.finish(all_rows, "1- 2- 3- 103a");
-    return false;
 }
 
-test "#679: nothing is based on an aborted prepare that an open query still reads" {
-    try std.testing.expect(!try abortedRowUsed());
+test "#893 #861: the tests see an outdated read taken over, and a begin immediate refused too late" {
     defer setMutation("");
-    setMutation("held-view-unchecked");
-    try std.testing.expect(try abortedRowUsed());
+    var seen = [2]usize{ 0, 0 };
+    setMutation("old-read-adopted");
+    for (old_view_cases) |case| {
+        if (std.mem.indexOf(u8, case.name, "eside a") == null or std.mem.startsWith(u8, case.name, "a write")) continue;
+        try std.testing.expect(!try play(true, case.steps, all_rows, case.want, true));
+        seen[0] += 1;
+    }
+    setMutation("begin-immediate-refused-late");
+    for (query_cases) |case| {
+        if (std.mem.indexOf(u8, case.name, "begin immediate") == null or std.mem.indexOf(u8, case.name, "keeps no file") == null) continue;
+        if (try play(true, case.steps, all_rows, case.want, true)) {
+            std.debug.print("not caught: {s}\n", .{case.name});
+            return error.NotCaught;
+        }
+        seen[1] += 1;
+    }
+    try std.testing.expectEqual([2]usize{ 4, 3 }, seen);
 }
 
 test "#658: the files written beside two queries stay reserved until the second one ends" {
@@ -1179,8 +1319,7 @@ test "#658: maintenance calls beside an open query lose nothing and take nothing
     const calls = [_]Call{
         .{ .what = "vacuum" },
         .{ .what = "backup", .file = ok, .set = ok },
-        // `VACUUM INTO` runs alone; a set with files of its own copies pages.
-        .{ .what = "compact", .set = ok },
+        .{ .what = "compact", .file = ok, .set = ok },
         .{ .what = "reclaim", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
         .{ .what = "checkpoint", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
         .{ .what = "changed", .file = "yes", .set = "yes" },
@@ -1239,18 +1378,17 @@ test "#657: a write statement that raw SQLite calls end is forgotten" {
     try p.a.exec("insert into r values (9, 'i')");
     try std.testing.expectError(error.Busy, p.b.exec("insert into r values (19, 'b')"));
     const conn = p.a.cwal_conn.?;
-    try std.testing.expect(conn.writer != null);
+    try std.testing.expect(conn.openWriter() != null);
     var fails: ?*c.sqlite3_stmt = null;
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_prepare_v2(db, "insert into r select 20, 'x' union all select abs(-9223372036854775807 - 1), 'x'", -1, &fails, null));
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_blob_close(blob));
     // No protocol call since: a rollback must not look at the blob's
-    // statement. This one was prepared before, so it is not at its address.
+    // statement.
     try std.testing.expect(c.sqlite3_step(fails) != c.SQLITE_DONE);
     _ = c.sqlite3_finalize(fails);
-    try std.testing.expectEqual(-1, conn.writer_rolled_back);
     // The handle keeps its files until its next call.
     try std.testing.expectEqualStrings("1- 2- 3- 9i", try Pair.value(&p.a, all_rows));
-    try std.testing.expectEqual(null, conn.writer);
+    try std.testing.expectEqual(null, conn.openWriter());
     try p.b.exec("insert into r values (19, 'b')");
     try p.a.begin();
     try std.testing.expectEqualStrings("5", try Pair.value(&p.a, "select count(*) from r"));
@@ -1546,30 +1684,14 @@ fn unowned() !bool {
     return if (end) |_| false else |_| true;
 }
 
-/// The transaction ends on the raw SQLite handle, where Zova does not see
-/// how, while a write in it is open: its last step must not say done.
-fn rolledBack() !bool {
-    var pair: Pair = undefined;
-    try pair.init(false);
-    defer pair.d.deinit();
-    defer pair.seen.deinit(std.testing.allocator);
-    defer pair.closeHandles();
-    _ = try pair.run(&pair.a, "open", returning);
-    try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_exec(pair.a.sqlite_db.handle, "begin; rollback", null, null, null));
-    const end = pair.run(&pair.a, "done", "");
-    try std.testing.expectEqualStrings("3", try Pair.value(&pair.a, "select count(*) from r"));
-    try pair.a.exec("insert into r values (9, 'a')");
-    return if (end) |_| false else |_| true;
-}
-
-test "#657: the last checks: no page of a file another handle may write, no lost write that ends as done" {
+test "#657: the last checks: no page of a file another handle may write" {
     defer setMutation("");
-    try std.testing.expect(try rolledBack());
-    setMutation("lost-write-is-done");
-    try std.testing.expect(!try rolledBack());
     setMutation("open-write-released");
     try std.testing.expect(try unowned());
+    // The commit has a guard of its own.
     setMutation("open-write-released,no-owner-guard");
+    try std.testing.expect(try unowned());
+    setMutation("open-write-released,no-owner-guard,unreserved-commits,unreserved-truncated,unreserved-restart");
     try std.testing.expect(!try unowned());
 }
 

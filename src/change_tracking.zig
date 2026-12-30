@@ -171,6 +171,9 @@ pub const Mutation = enum {
     /// `window-allows-orphaned`: the online index builder's window reads
     /// the history of a dropped table.
     window_allows_orphaned,
+    /// `name-freed-twice`: a status that fails after it copied the table's
+    /// name frees the original again (#867).
+    name_freed_twice,
 };
 
 pub const Id = i64;
@@ -419,6 +422,8 @@ pub const Tracker = struct {
     /// Write the open transaction's buffered keys to the log, so reads in
     /// it see them. Same revision, same allowances.
     fn flushPending(self: *Tracker) Error!void {
+        const before = self.db.beforeRaw();
+        errdefer self.db.afterRaw(before);
         self.acc.flushPending() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Corrupt => error.Corrupt,
@@ -1043,6 +1048,7 @@ pub const Tracker = struct {
     /// Read a page of consumer `name`'s changes, and the rows they name, in
     /// one snapshot: the caller's transaction when one is open (after its
     /// buffered keys are flushed), else a read transaction of its own.
+    // badbox-ignore zig/swallowed-commit-error: a read transaction, nothing was written
     pub fn read(self: *Tracker, allocator: std.mem.Allocator, id: Id, name: []const u8, cursor: ?[]const u8, options: ReadOptions) Error!ReadPage {
         if (options.limit == 0) return error.InvalidArgument;
         var decoded: ?CursorToken = null;
@@ -1053,7 +1059,7 @@ pub const Tracker = struct {
         } else {
             try self.flushPending();
         }
-        defer if (own) self.db.commit() catch {};
+        defer if (own) self.db.commit() catch self.db.rollback() catch {};
         errdefer if (own) self.db.rollback() catch {};
         return self.readIn(allocator, id, name, if (decoded) |*d| d else null, options);
     }
@@ -1346,10 +1352,11 @@ pub const Tracker = struct {
     }
 
     /// The table's tracking status, read in one transaction.
+    // badbox-ignore zig/swallowed-commit-error: a read transaction, nothing was written
     pub fn status(self: *Tracker, allocator: std.mem.Allocator, id: Id) Error!Status {
         try self.flushPending();
         try self.db.beginDeclared(Footprint.readOf(0));
-        defer self.db.commit() catch {};
+        defer self.db.commit() catch self.db.rollback() catch {};
         try self.requireState(id);
         var st: Status = undefined;
         {
@@ -1389,7 +1396,7 @@ pub const Tracker = struct {
         var tag_buf: [24]u8 = undefined;
         st.refused = self.capture.refused("main", tagOf(&tag_buf, id));
         const name = try self.currentName(id);
-        errdefer if (name) |n| self.allocator.free(n);
+        errdefer if (self.mutation == .name_freed_twice) if (name) |n| self.allocator.free(n);
         st.name = if (name) |n| blk: {
             defer self.allocator.free(n);
             break :blk try allocator.dupe(u8, n);

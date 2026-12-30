@@ -11,10 +11,12 @@ const cwal_set = @import("database/cwal_set.zig");
 const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const support = @import("zova_test_support.zig");
+const test_child = @import("test_child.zig");
 const Set = @import("database_moved_store_tests.zig").Set;
 const replication = @import("replication.zig");
 const standby_tests = if (cwal_set.available) @import("replication_standby_tests.zig") else struct {};
 const relocate_tests = @import("database_relocate_tests.zig");
+const export_tests = if (cwal_set.available) @import("replication_export_tests.zig") else struct {};
 
 const Database = zova.Database;
 const StoreMove = zova.StoreMove;
@@ -1381,8 +1383,9 @@ test "#631 a changed store is refused after opens by a relative path, a symlink 
     const own = set.main;
     set.tmp.dir.symLink(testing.io, "main.zova", "link.zova", .{}) catch |err| if (@import("builtin").os.tag != .windows) return err;
     const relative = try std.fmt.allocPrintSentinel(set.arena.allocator(), ".zig-cache/tmp/{s}/main.zova", .{set.tmp.sub_path}, 0);
-    for ([_][:0]const u8{ relative, try set.path("link.zova"), try set.path("MAIN.ZOVA") }) |spelling| {
-        // Not every system has the last two names.
+    for ([_][:0]const u8{ relative, try set.path("link.zova"), try set.path("MAIN.zova") }) |spelling| {
+        // Not every system has the last two names. An extension in other
+        // letter cases names no database.
         std.Io.Dir.cwd().access(testing.io, spelling, .{}) catch continue;
         errdefer std.debug.print("#631 opened as {s}\n", .{spelling});
         // The other spelling last, then main's own, and the other way round.
@@ -2710,13 +2713,33 @@ test "#631 a set that a release with layout 10 used keeps its check after a clea
     }
 }
 
-test "#631 a set that a release with layout 10 has open is refused, and the other way round" {
+/// 2.0.0-alpha.3 writes layout 11. What its page says of the files counts,
+/// also after a crash, which sets `clean` to 2.
+fn layout11Used(clean: u32) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try olderAfterKill(&set, .{});
+    try patchPage(&set, layout_field, @as(u32, 11));
+    if (clean == 1) try patchPage(&set, @offsetOf(cwal.SnapPage, "clean"), clean);
+    try expectChanged(&set);
+}
+
+test "#546 a set that a release with layout 11 used keeps its check, also after a crash" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try layout11Used(2);
+    try layout11Used(1);
+    setMutation("layout-11-unknown");
+    defer setMutation("");
+    try testing.expectError(error.ChangedStoreOpened, layout11Used(2));
+}
+
+test "#631 a set that a release with an earlier layout has open is refused, and the other way round" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set = try Set.init();
     defer set.deinit();
     var db = try Database.open(set.main);
     defer db.deinit();
-    for ([_]u32{ 10, cwal.snap_layout }) |layout| {
+    for ([_]u32{ 10, 11, cwal.snap_layout }) |layout| {
         try patchPage(&set, @offsetOf(cwal.SnapPage, "layout"), layout);
         if (Database.open(set.main)) |opened| {
             var other = opened;
@@ -2724,7 +2747,7 @@ test "#631 a set that a release with layout 10 has open is refused, and the othe
             try testing.expectEqual(cwal.snap_layout, layout);
         } else |err| {
             try testing.expectEqual(error.CommitSetNeedsRepair, err);
-            try testing.expectEqual(@as(u32, 10), layout);
+            try testing.expect(layout != cwal.snap_layout);
         }
     }
 }
@@ -2783,20 +2806,12 @@ test "#631 a replication source that accepts a changed store after a kill has it
     try testing.expect(try historyInvalidated(&set));
 }
 
-/// Child: a standby applies `envelope`, and dies.
-fn applyAndDie(main: [:0]const u8, envelope: []const u8) !void {
+/// Child: a standby applies the envelopes in these files, and dies. (An
+/// envelope is longer than a command line of Windows can be.)
+fn applyAndDie(main: [:0]const u8, envelopes: []const []const u8) !void {
     var handle = try replication.Standby.open(a, main);
     defer handle.close();
-    try handle.receive(envelope);
-    try testing.expectEqual(@as(usize, 1), try handle.apply(0));
-    return die();
-}
-
-/// Child: a standby applies the envelopes in two files, and dies.
-fn applyTwoAndDie(main: [:0]const u8, first: []const u8, second: []const u8) !void {
-    var handle = try replication.Standby.open(a, main);
-    defer handle.close();
-    for ([_][]const u8{ first, second }) |path| {
+    for (envelopes) |path| {
         const envelope = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .unlimited);
         defer a.free(envelope);
         try handle.receive(envelope);
@@ -2826,7 +2841,7 @@ test "#631 mutation live-incarnation-kept: a standby's slot got another store, a
             file.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ std.fs.path.dirname(fixture.main).?, name });
         }
         defer for (files) |f| a.free(f);
-        try killed(applyTwoAndDie, .{ fixture.main, files[0], files[1] }, &.{.{ "CWAL_MUTATE", mutation }});
+        try killed(applyAndDie, .{ fixture.main, &.{ files[0], files[1] } }, &.{.{ "CWAL_MUTATE", mutation }});
         if (mutation.len != 0) {
             try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
             continue;
@@ -2858,7 +2873,10 @@ test "#631 a standby whose store file was replaced after a kill is refused, and 
     try standby_tests.sourcePut(&fixture, "one", "b");
     const envelope = try fixture.source.cut();
     defer a.free(envelope);
-    try killed(applyAndDie, .{ fixture.main, envelope }, &.{});
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "envelope", .data = envelope });
+    const envelope_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(fixture.main).?, "envelope" });
+    defer a.free(envelope_path);
+    try killed(applyAndDie, .{ fixture.main, &.{envelope_path} }, &.{});
     try swapStandbyStore(&fixture, file, "older", "newest");
     try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(fixture.main, .{ .read_only = true }));
     try expectDetail(error.CommitSetNeedsRepair, &.{ std.fs.path.basename(file), "create this standby again" });
@@ -2949,7 +2967,7 @@ fn loseObjects(set: *Set, case: Case) !void {
     }
     switch (case.absent) {
         .no_rights => return objectsMode(set, 0),
-        .hard_link => return testing.expectEqual(@as(c_int, 0), std.c.link(set.objects, try set.path("second.zova"))),
+        .hard_link => return @import("database/migration_publication.zig").hardLink(set.objects, try set.path("second.zova")),
         else => {},
     }
     try set.rename("objects.zova", "newest.zova");
@@ -3269,7 +3287,11 @@ test "#631 mutation live-departed-early: a torn unbind lets an older copy in" {
 
 test "#631 mutation live-leaving-passed: a torn unbind hides the older copy until a commit is lost" {
     if (!cwal_set.available) return error.SkipZigTest;
-    if (olderAfterUnbind(false, "live-leaving-passed")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
+    // Each of the two rules is enough alone: the pass that ends after the torn
+    // unbind, and that a store which main no longer lists is no member (#895).
+    _ = try olderAfterUnbind(false, "live-leaving-passed");
+    _ = try olderAfterUnbind(false, "unlisted-counted");
+    if (olderAfterUnbind(false, "live-leaving-passed,unlisted-counted")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
 }
 
 /// The older copy is accepted after an open without the store.
@@ -3558,8 +3580,10 @@ test "#788 relocating stores and changing replication wait for every other handl
 }
 
 /// A standby applies an unbind and a bind into the same slot, or a bind into
-/// an empty one, beside a reader that closes last.
-fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
+/// an empty one, beside a reader that closes last. With `keep`, the file of the
+/// store that it takes out stays, as it does on Windows while the reader has it
+/// open; without, the apply deletes it where the system lets it.
+fn staleStandbyReader(reuse: bool, keep: bool, mutation: []const u8) !void {
     var fixture: standby_tests.ZovaStandby = undefined;
     try fixture.init(true);
     defer fixture.deinit();
@@ -3567,6 +3591,8 @@ fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
     var idle_open = true;
     defer if (idle_open) idle.deinit();
     {
+        setMutation(if (keep) "standby-keeps-departed" else "");
+        defer setMutation("");
         var handle = try replication.Standby.open(a, fixture.main);
         defer handle.close();
         for ([_]bool{ true, false }) |unbind| {
@@ -3595,13 +3621,15 @@ fn staleStandbyReader(reuse: bool, mutation: []const u8) !void {
 
 test "#788 a standby's reader that saw no change of the stores and closes last" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ true, false }) |reuse| for ([_][]const u8{ "", "close-list-fails" }) |mutation| {
-        errdefer std.debug.print("case reuse={} \"{s}\"\n", .{ reuse, mutation });
-        try staleStandbyReader(reuse, mutation);
+    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |case| for ([_][]const u8{ "", "close-list-fails" }) |mutation| {
+        errdefer std.debug.print("case reuse={} keep={} \"{s}\"\n", .{ case[0], case[1], mutation });
+        try staleStandbyReader(case[0], case[1], mutation);
     };
-    // The apply deletes the file of the store that it takes out, so the reader
-    // had no stamp for the slot before the fix either.
-    try staleStandbyReader(true, "stale-list-stamped");
+    // The reader records the file of the store that is gone for the slot's new
+    // one.
+    try testing.expectError(error.CommitSetNeedsRepair, staleStandbyReader(true, true, "stale-list-stamped"));
+    // Once the file is deleted, the reader has no stamp for the slot.
+    if (builtin.os.tag != .windows) try staleStandbyReader(true, false, "stale-list-stamped");
 }
 
 /// What another handle does while an open of the set waits for it (#791).
@@ -3677,23 +3705,20 @@ fn openBehind(main: [:0]const u8, read_only: bool, later: bool) !void {
     if (!read_only) _ = try db.putObject("beside");
 }
 
-fn pausedAt(set: *Set, label: []const u8, point: []const u8, go: bool) !void {
-    var buffer: [128]u8 = undefined;
-    const name = try std.fmt.bufPrint(&buffer, "{s}.{s}.{s}", .{ label, point, if (go) "go" else "reached" });
-    if (go) return (try set.tmp.dir.createFile(testing.io, name, .{})).close(testing.io);
-    for (0..60_000) |_| {
-        if (set.tmp.dir.access(testing.io, name, .{})) |_| return else |err| if (err != error.FileNotFound) return err;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return error.Timeout;
+/// Wait until `child` is at `point`.
+fn pausedAt(set: *Set, child: *test_child.Child, label: []const u8, point: []const u8) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    return child.reaches(try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/{s}.{s}.reached", .{ set.tmp.sub_path[0..], label, point }));
 }
 
-fn endsSoon(child: anytype) !cwal_child.Outcome {
-    for (0..60_000) |_| {
-        if (!child.running()) return cwal_child.outcome(child);
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    return error.WaitsForever;
+fn goOn(set: *Set, label: []const u8, point: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "{s}.{s}.go", .{ label, point });
+    (try set.tmp.dir.createFile(testing.io, name, .{})).close(testing.io);
+}
+
+fn endsSoon(child: *test_child.Child) !cwal_child.Outcome {
+    return if (try child.endsWithin(60_000)) cwal_child.outcome(child) else error.WaitsForever;
 }
 
 /// Another file in the object store's place is refused, also after a further
@@ -3730,9 +3755,9 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
         var opener = try cwal_child.spawn(openBehind, behind, .{ .env = &.{ .{ "CWAL_PAUSE", "open-gate" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "o" } } });
         var open = true;
         defer if (open) opener.kill();
-        try pausedAt(&set, "o", "open-gate", false);
+        try pausedAt(&set, &opener, "o", "open-gate");
         try runOther(what, set.main, objects);
-        try pausedAt(&set, "o", "open-gate", true);
+        try goOn(&set, "o", "open-gate");
         const outcome = try endsSoon(&opener);
         open = false;
         try testing.expectEqual(.finished, outcome);
@@ -3740,7 +3765,7 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
         var other = try cwal_child.spawn(runOther, .{ what, set.main, objects }, .{ .env = &.{ .{ "CWAL_PAUSE", point }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" } } });
         var other_open = true;
         defer if (other_open) other.kill();
-        try pausedAt(&set, "h", point, false);
+        try pausedAt(&set, &other, "h", point);
         var opener = try cwal_child.spawn(openBehind, behind, .{});
         var open = true;
         defer if (open) opener.kill();
@@ -3749,7 +3774,7 @@ fn openBehindOther(what: Other, point: []const u8, read_only: bool, how: enum { 
             other_open = false;
             other.kill();
         } else {
-            try pausedAt(&set, "h", point, true);
+            try goOn(&set, "h", point);
             const outcome = try endsSoon(&other);
             other_open = false;
             try testing.expectEqual(.finished, outcome);
@@ -3799,13 +3824,230 @@ test "#631 #791 mutation relocation-shares-set: an open uses a changed store bef
         var other = try cwal_child.spawn(runOther, .{ what, set.main, set.objects }, .{ .env = &.{ .{ "CWAL_PAUSE", "relocate-opened" }, .{ "CWAL_PAUSE_DIR", dir }, .{ "CWAL_LABEL", "h" }, .{ "CWAL_MUTATE", "relocation-shares-set" } } });
         var other_open = true;
         defer if (other_open) other.kill();
-        try pausedAt(&set, "h", "relocate-opened", false);
+        try pausedAt(&set, &other, "h", "relocate-opened");
         var db = try Database.openWithOptions(set.main, .{ .read_only = true });
         defer db.deinit();
         try testing.expect(!try db.hasObject(zova.objectId("later")));
-        try pausedAt(&set, "h", "relocate-opened", true);
+        try goOn(&set, "h", "relocate-opened");
         const outcome = try endsSoon(&other);
         other_open = false;
         try testing.expectEqual(.failed, outcome);
     }
+}
+
+const leftover_xid: zova.PreparedXid = @splat(0x55);
+
+/// A child's body: an aborted prepare over main and the object store leaves
+/// its frames as all that the store's WAL has (#555), then every handle dies.
+fn leaveFramesAndDie(main: [:0]const u8, source: bool) !void {
+    var db = try Database.open(main);
+    defer db.deinit();
+    if (source) try db.enableReplication(.{});
+    try putLarge(&db, 40);
+    _ = try db.checkpoint(.truncate);
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .object, .name = "default" } } } });
+    try db.exec("insert into t values (99)");
+    try putLarge(&db, 41);
+    _ = try db.putObject("undecided");
+    _ = try db.prepareTransaction(leftover_xid);
+    if ((try db.resolvePrepared(leftover_xid, .abort)).outcome != .aborted) return error.TestUnexpectedResult;
+    return die();
+}
+
+/// The store's WAL has frames.
+fn expectLeftovers(set: *Set) !void {
+    const stat = try set.tmp.dir.statFile(testing.io, try hiddenOrPlainWal(set), .{});
+    try testing.expect(stat.size > 40 * 4096);
+}
+
+/// Nothing of the prepare is there, all else is, and both files take writes.
+fn expectWithoutPrepare(path: [:0]const u8) !void {
+    var db = try Database.open(path);
+    defer db.deinit();
+    try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+    try testing.expect(try db.hasObject(zova.objectId("payload")));
+    {
+        var stmt = try db.prepare("select count(*) from t where x = 99");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        try testing.expectEqual(@as(i64, 0), stmt.columnInt64(0));
+        var check = try db.prepare("pragma integrity_check");
+        defer check.deinit();
+        try testing.expect(try check.step() == .row);
+        try testing.expectEqualStrings("ok", check.columnText(0));
+    }
+    _ = try db.putObject("after");
+    try testing.expect(try db.hasObject(zova.objectId("after")));
+}
+
+fn relocateLeftovers(source: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(leaveFramesAndDie, .{ set.main, source }, &.{});
+    try expectLeftovers(&set);
+    try touch(&set, "objects.zova");
+    try testing.expectEqual(@as(u32, 1), try acceptObjects(&set));
+    try expectWithoutPrepare(set.main);
+}
+
+test "#555 a changed store whose WAL has only the frames of an aborted prepare is accepted" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| {
+        errdefer std.debug.print("#555 relocate, replication {}\n", .{source});
+        try relocateLeftovers(source);
+    }
+    // A WAL that cannot be read is taken for one with commits.
+    cwal.fault.fail_tag = "scan-wal";
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = 1;
+    cwal.fault.fail_sticky = true;
+    defer {
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        cwal.fault.fail_sticky = false;
+    }
+    try testing.expectError(error.CommitSetNeedsRepair, relocateLeftovers(false));
+}
+
+test "#555 mutation leftovers-as-commits: the store is refused for frames that are no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    setMutation("leftovers-as-commits");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, relocateLeftovers(false));
+}
+
+const AfterLeftovers = enum { open, read_only, checkpoint, unbind, backup, compact, enable, disable, drop_lost, moved, bound_elsewhere, salvage };
+
+fn afterLeftovers(what: AfterLeftovers, source: bool) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(leaveFramesAndDie, .{ set.main, source }, &.{});
+    try expectLeftovers(&set);
+    var path = set.main;
+    switch (what) {
+        .open => {},
+        .read_only => {
+            var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+            defer db.deinit();
+            try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+        },
+        .moved => {
+            const moved = try moveObjects(&set);
+            _ = try Database.relocateStores(set.main, &.{.{ .kind = .object, .path = moved }}, .{});
+        },
+        .drop_lost => {
+            // The other store is the lost one.
+            try set.tmp.dir.deleteFile(testing.io, "stores/images.zova");
+            var result = try Database.dropLostStores(a, set.main, &.{.{ .kind = .vector, .name = "images" }}, .{ .confirm_data_loss = true });
+            result.deinit(a);
+        },
+        .salvage => {
+            var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry());
+            defer db.deinit();
+            try testing.expect(!try db.hasObject(zova.objectId("undecided")));
+            try testing.expect(try db.hasObject(zova.objectId("payload")));
+        },
+        .bound_elsewhere => {
+            // Another database is refused: the store is this one's.
+            const other = try set.path("other.zova");
+            var db = try Database.create(other);
+            defer db.deinit();
+            if (db.bindNamedStore(.object, "taken", set.objects)) |_| return error.TestUnexpectedResult else |_| {}
+        },
+        else => {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            switch (what) {
+                .checkpoint => _ = try db.checkpoint(.truncate),
+                .unbind => {
+                    try db.unbindNamedStore(.object, "default");
+                    // The slot is free only after a cut without the store.
+                    if (source) _ = try export_tests.cut(&db);
+                    try db.bindNamedStore(.object, "default", set.objects);
+                },
+                .backup, .compact => {
+                    path = try set.path("copy.zova");
+                    if (what == .backup) try db.backupTo(path, .{}) else try db.compactTo(path, .{});
+                },
+                .enable => try db.enableReplication(.{}),
+                .disable => try db.disableReplication(),
+                else => unreachable,
+            }
+        },
+    }
+    try expectWithoutPrepare(path);
+}
+
+test "#555 what works on a database works the same beside the frames of an aborted prepare" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(AfterLeftovers)) |what| for ([_]bool{ false, true }) |source| {
+        if (what == .enable and source or what == .disable and !source) continue;
+        // A replicating set is never read outside the protocol.
+        if (what == .salvage and source) continue;
+        afterLeftovers(what, source) catch |err| {
+            std.debug.print("#555 {t}, replication {}: {t}\n", .{ what, source, err });
+            return err;
+        };
+    };
+}
+
+/// A second database that binds two stores of the first at each step of a
+/// prepare there: one that the first lists, and one that it gave up.
+const Binder = struct {
+    var other: *Database = undefined;
+    var listed: [:0]const u8 = undefined;
+    var given_up: [:0]const u8 = undefined;
+    var steps: usize = 0;
+    var wrong: ?anyerror = null;
+
+    fn atStep(name: []const u8) void {
+        if (!std.mem.startsWith(u8, name, "prep-") and !std.mem.startsWith(u8, name, "fence-")) return;
+        // Its own bind runs the hook too.
+        cwal.test_delay.point_hook = null;
+        defer cwal.test_delay.point_hook = atStep;
+        bind() catch |err| {
+            std.debug.print("#555 bind at {s}: {t}\n", .{ name, err });
+            if (wrong == null) wrong = err;
+        };
+        steps += 1;
+    }
+
+    fn bind() !void {
+        if (other.bindNamedStore(.object, "listed", listed)) |_| return error.ListedStoreBound else |err| {
+            if (err != error.MemberOwned) return err;
+        }
+        try other.bindNamedStore(.object, "given_up", given_up);
+        try other.unbindNamedStore(.object, "given_up");
+    }
+};
+
+test "#555 a bind's look into a database that prepares finds which stores it lists" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    Binder.listed = set.objects;
+    Binder.given_up = try set.path("given-up.zova");
+    try zova.createObjectStore(Binder.given_up);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try db.bindNamedStore(.object, "given_up", Binder.given_up);
+    try db.unbindNamedStore(.object, "given_up");
+    var other = try Database.create(try set.path("other.zova"));
+    defer other.deinit();
+    Binder.other = &other;
+    Binder.steps = 0;
+    Binder.wrong = null;
+    _ = try db.checkpoint(.truncate);
+    try db.beginPreparable(.{ .writes = &.{ .main, .{ .store = .{ .kind = .object, .name = "default" } } } });
+    try db.exec("insert into t values (99)");
+    _ = try db.putObject("undecided");
+    {
+        cwal.test_delay.point_hook = Binder.atStep;
+        defer cwal.test_delay.point_hook = null;
+        _ = try db.prepareTransaction(leftover_xid);
+    }
+    if (Binder.wrong) |err| return err;
+    try testing.expect(Binder.steps >= 4);
+    try testing.expectEqual(zova.PreparedOutcome.committed, (try db.resolvePrepared(leftover_xid, .commit)).outcome);
+    try testing.expect(try db.hasObject(zova.objectId("undecided")));
 }

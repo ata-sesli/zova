@@ -3,7 +3,7 @@
 //! commit checks what was read, so the TEMP table kept rows of two moments,
 //! or of a commit whose writer died and that recovery rolled back. Such a
 //! statement reads as a query does. Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership-2).
+//! test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -139,7 +139,9 @@ fn afterDeath(form: Form, at: usize) !Dead {
 
 test "#654: a TEMP table never keeps a row of a dead writer's commit that is rolled back" {
     defer setMutation("");
-    for (forms[0..3]) |form| for ([_][:0]const u8{ "", "temp-write-uncut" }) |mutation| {
+    // A write with `returning` also settles the dead commit at its first row.
+    const both = "temp-write-uncut,returning-unsettled";
+    for (forms[0..3], [_][:0]const u8{ "temp-write-uncut", "temp-write-uncut", both }) |form, uncut| for ([_][:0]const u8{ "", uncut }) |mutation| {
         setMutation(mutation);
         var wrong: usize = 0;
         var at: usize = 1;
@@ -266,7 +268,7 @@ test "#654: what runs beside a TEMP write that still has rows to return" {
         .{ "a reset ends it", &.{ .{ 'a', "reset", "", ok }, three }, "1- 2- 3-" },
         .{ "it holds no file", &.{ .{ 'b', "exec", "insert into r values (4, 'b')", ok }, .{ 'a', "done", "", ok }, three }, "1- 2- 3- 4b" },
         .{ "a write is saved with it", &.{ .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, three, .{ 'b', "one", "select count(*) from r", "4" } }, "1- 2- 3- 4a" },
-        .{ "a function's write is saved with it", &.{ .{ 'a', "exec", "insert into temp.t select call('a insert into r values (4, ''a'')') is null", ok }, .{ 'a', "done", "", ok }, .{ 'a', "one", "select count(*) from temp.t", "4" }, .{ 'b', "one", "select count(*) from r", "4" } }, "1- 2- 3- 4a" },
+        .{ "a function's write in a write is refused", &.{ .{ 'a', "exec", "insert into temp.t select call('a insert into r values (4, ''a'')') is null", "SqliteError" }, .{ 'a', "done", "", ok }, three }, "1- 2- 3-" },
         .{ "begin", &.{ .{ 'a', "exec", "begin", ok }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "exec", "rollback", ok }, none }, "1- 2- 3-" },
         .{ "begin, by a call", &.{ .{ 'a', "begin", "", ok }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "commit", "", ok }, three }, "1- 2- 3- 4a" },
         .{ "begin immediate", &.{ .{ 'a', "exec", "begin immediate", ok }, .{ 'b', "exec", "insert into r values (4, 'b')", "Busy" }, .{ 'a', "exec", "insert into r values (4, 'a')", ok }, .{ 'a', "done", "", ok }, .{ 'a', "commit", "", ok }, three }, "1- 2- 3- 4a" },
@@ -314,10 +316,13 @@ test "#654: a TEMP write with rows left holds one moment of the set, as a SELECT
         try std.testing.expectEqualStrings("row", try pair.run(&pair.a, "open", temp));
         try std.testing.expectEqualStrings("ok", try pair.run(&pair.b, "exec", theirs));
         for (after) |step| try std.testing.expectEqualStrings(step[3], pair.run(&pair.a, step[1], step[2]) catch |err| @errorName(err));
-        // The TEMP write itself goes on, and once it has ended the same
-        // write works.
-        try std.testing.expectEqualStrings("ok", try pair.run(&pair.a, "done", ""));
+        // The TEMP write itself goes on, unless its rows went with the
+        // transaction. Once it has ended the same write works.
+        const ends: []const u8 = if (after.len == 2) "Conflict" else "ok";
+        try std.testing.expectEqualStrings(ends, pair.run(&pair.a, "done", "") catch |err| @errorName(err));
+        const rows = if (after.len == 2) "0" else "3";
         if (after.len == 2) try pair.a.exec("rollback");
+        try std.testing.expectEqualStrings(rows, try Pair.value(&pair.a, "select count(*) from temp.t"));
         try pair.a.sqlite_db.exec(ours);
     };
 }

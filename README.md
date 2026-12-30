@@ -915,9 +915,13 @@ open database handle, or shared by every handle of one pool. They are delivered
 to subscription queues after commit. Rollback discards pending notifications.
 Savepoint rollback discards inner pending notifications; savepoint release
 preserves them for the outer scope.
-SQL `zova_notify(...)` participates in this model when transactions/savepoints
-are opened through Zova helpers; raw SQL transaction scopes that Zova cannot
-track are rejected instead of guessed.
+Outside a transaction, SQL `zova_notify(...)` inside a statement that writes is
+delivered when that statement succeeds and dropped when it fails; in a query it
+is delivered at once.
+`notify` and SQL `zova_notify(...)` participate in this model when
+transactions/savepoints are opened through Zova helpers; in raw SQL transaction
+scopes, which Zova cannot track, both are rejected instead of guessed. After a
+`Conflict` ended the transaction, both fail with `Conflict` until the rollback.
 
 In-memory databases support the full event model with no changes:
 
@@ -1237,6 +1241,12 @@ they report its error and exit with code 3. What each command verifies:
 - `doctor` runs the same checks as `check --deep`, but with `quick_check`, and
   adds a summary of the database and suggested actions.
 
+`check --deep` and `doctor` read the whole set at one moment. If they cannot,
+because an error while reading a file ended that read, or because the database
+was not written with the cross-file commit protocol, they go on without it and
+say so with a line `one_moment: false`; a commit made meanwhile can then look
+like damage. Their JSON reports always have the field `one_moment`.
+
 What they find in a file that a disk or a copy damaged:
 
 | Damage | `check` | `doctor` | `check --deep` |
@@ -1356,6 +1366,16 @@ after `compact`, `auto_vacuum` is `incremental` in the copy. Since v1.0.0, salva
 graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
+
+Salvage reads the source at one moment, also in a dry run, so other programs may
+keep writing to it. (Before 2.0.0-alpha.4 the copy could hold a part of a commit
+that another program made meanwhile.) If it cannot hold such a read, it goes on
+without one and says so with a line `one_moment: false`; the copy may then mix
+the states before and after a commit made during the salvage. That happens to a
+set that Zova refuses to open, to a set of several files without CWAL, and after
+an error while reading a file. The JSON output always has the field
+`one_moment`. While salvage runs, the source's WAL
+[can grow](docs/concurrency.md#operating-notes-for-wal).
 
 A split, a backup, a compact and a restore keep the keys of graph nodes and
 edges too.

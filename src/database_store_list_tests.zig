@@ -144,7 +144,6 @@ test "a copy opens without the original files whenever another handle changes th
     if (!cwal_set.available) return error.SkipZigTest;
     for (std.enums.values(Change)) |change| for (std.enums.values(Copy)) |copy| {
         var changed: usize = 0;
-        var copies: usize = 0;
         var at: usize = 0;
         while (true) : (at += 1) {
             errdefer std.debug.print("{t} with {t} at step {d}\n", .{ copy, change, at });
@@ -152,7 +151,6 @@ test "a copy opens without the original files whenever another handle changes th
             try set.init(change);
             defer set.deinit();
             var interloper: Interloper = undefined;
-            var copied = true;
             {
                 var db = try Database.open(set.main);
                 defer db.deinit();
@@ -162,30 +160,18 @@ test "a copy opens without the original files whenever another handle changes th
                 interloper = .{ .change = change, .other = &other, .store = set.store, .at = at };
                 interloper.watch(&db);
                 defer Interloper.unwatch(&db);
-                copy.run(&db, try set.copyPath()) catch |err| {
-                    // Compacting writes to main first, and a change during
-                    // that write refuses it.
-                    const compacting = copy == .compact or copy == .compact_files;
-                    if (!compacting or err != error.Conflict) return err;
-                    copied = false;
-                };
+                // No copy writes to main, so no change refuses one (#876).
+                try copy.run(&db, try set.copyPath());
             }
             if (interloper.result) |err| return err;
             if (interloper.seen <= at) break;
             if (interloper.done) changed += 1;
-            if (!copied) {
-                try std.testing.expect(interloper.done);
-                try std.testing.expectError(error.FileNotFound, set.tmp.dir.access(std.testing.io, "copy.zova", .{}));
-                continue;
-            }
-            copies += 1;
             const holds = try set.copyHoldsSaved();
             // A split moves the object inside the set: no copy misses it.
             if (change == .split) try std.testing.expect(holds);
         }
-        errdefer std.debug.print("{t} with {t}: {d} steps, {d} copies\n", .{ copy, change, at, copies });
+        errdefer std.debug.print("{t} with {t}: {d} steps\n", .{ copy, change, at });
         try std.testing.expect(changed != 0);
-        try std.testing.expect(copies + 2 >= at);
     };
 }
 

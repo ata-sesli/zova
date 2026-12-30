@@ -162,10 +162,12 @@ pub fn metadataValueAlloc(allocator: std.mem.Allocator, db: *sqlite.Database, ke
     defer stmt.deinit();
 
     try stmt.bindText(1, key);
-    return switch (try stmt.step()) {
-        .done => null,
-        .row => try allocator.dupe(u8, stmt.columnText(0)),
-    };
+    if (try stmt.step() == .done) return null;
+    const value = stmt.columnText(0);
+    // Without memory for it the text is "" too: another value than the file's
+    // (#900).
+    if (value.len == 0 and sqlite.c.sqlite3_errcode(db.handle) & 0xff == sqlite.c.SQLITE_NOMEM) return error.NoMemory;
+    return try allocator.dupe(u8, value);
 }
 
 pub fn isValidStoreId(value: []const u8) bool {

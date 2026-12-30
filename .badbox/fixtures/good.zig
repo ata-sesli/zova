@@ -221,3 +221,95 @@ fn applyImages(conn: *Conn, images: []const Image) Error!void {
     if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
     for (images) |image| try conn.applyImage(image);
 }
+
+fn putWhole(db: *sqlite.Database) Error!void {
+    try db.beginImmediate();
+    errdefer db.rollback() catch {};
+    try db.exec("insert into t values (1)");
+}
+
+fn undoSignedLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
+    acc.rollbackTo(allocator, level);
+}
+
+fn startKept(db: *c.sqlite3) bool {
+    return zova_exec(db, "begin") == c.SQLITE_OK;
+}
+
+fn endAll(db: *c.sqlite3) void {
+    loseAll(db, .caller);
+}
+
+fn commitLooked(db: *c.sqlite3, co: *Coordinator, before: Before) Error!void {
+    co.prepare_commit(co.context, null) catch |err| return before.commitFailed(db, err);
+}
+
+fn keepOwnRead(conn: *Conn, statement: *c.sqlite3_stmt) void {
+    conn.statement_read = sqlite.openStatement(conn.db, statement);
+}
+
+fn recordedOutcomeSeen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
+    const was_open = db.sqlite_db.beforeRaw();
+    errdefer db.sqlite_db.afterRaw(was_open);
+    return cwal_set.recordedOutcome(conn, xid);
+}
+
+fn flushSeen(self: *Tracker) Error!void {
+    const was_open = self.db.beforeRaw();
+    errdefer self.db.afterRaw(was_open);
+    self.acc.flushPending() catch return error.SqliteError;
+}
+
+fn loseTold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+    if (observerOf(handle)) |observer| observer.ended(observer.context, false);
+}
+
+fn copyOpenSetDecided(self: *Database, path: [:0]const u8) Error!void {
+    try self.refuseUndecidedCopy();
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}
+
+fn heldFootprint(conn: *Conn, w: u32) u32 {
+    return (if (conn.prep_xid != null) conn.decl_r | conn.decl_w else conn.decl_r) & ~w;
+}
+
+fn prepareWithoutQuery(self: *Db, conn: *Conn, xid: Xid) !Token {
+    if (try self.queryOpen()) return error.ObjectTransactionActive;
+    return cwal_set.prepare(conn, xid);
+}
+
+fn putEntry(context: *c.sqlite3_context, db: *Db) void {
+    put(db) catch |err| {
+        sqlite.functionFailed(db.handle, err, errorMessage(err));
+        return resultError(context, errorMessage(err));
+    };
+}
+
+fn openBlob(db: *Db, table: [*:0]const u8, row: i64) Error!c_int {
+    if (db.conflicted()) return error.Conflict;
+    var blob: ?*c.sqlite3_blob = null;
+    return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);
+}
+
+fn compactSource(self: *Db, copy: *sqlite.Database) Error!void {
+    var mode = try self.prepare("pragma main.auto_vacuum = incremental");
+    try mode.finalize();
+    try copy.exec("pragma main.auto_vacuum = incremental");
+}
+
+fn stepOnce(self: *Statement) c_int {
+    return stepRaw(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = resetRaw(self.handle);
+}
+
+fn beginOverCurrentRead(conn: *Conn) Error!void {
+    try refuseOldRead(conn);
+    _ = adoptStatementRead(conn);
+    conn.declare(null);
+}

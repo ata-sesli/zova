@@ -285,6 +285,7 @@ const runMigrationsToCurrentReporting = @import("database/migration.zig").runMig
 
 const validateForeignKeys = @import("database/migration.zig").validateForeignKeys;
 
+const prepare_savepoint = "zova_prepare";
 const batch_mutation_savepoint = @import("database/types.zig").batch_mutation_savepoint;
 
 const BatchMutationScope = @import("database/types.zig").BatchMutationScope;
@@ -1082,6 +1083,7 @@ pub fn migrateDatabaseInternal(
 /// copies it, into a CWAL set with every store in a file of its own when the
 /// source has store files. Nothing of the source changes, and no other handle commits
 /// to it meanwhile.
+// badbox-ignore zig/copy-with-undecided-rows: only a CWAL set has prepared transactions
 fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions, registry: ExtensionRegistry) Error!void {
     try filesystem.requireWritableLocal(destination_path);
     try filesystem.requireCwal(destination_path, .main);
@@ -1618,10 +1620,7 @@ pub const Database = struct {
                 var rows = loaded;
                 defer rows.deinit(std.heap.c_allocator);
                 for (rows.items) |row| try members.append(std.heap.c_allocator, try std.heap.c_allocator.dupeSentinel(u8, row.path, 0));
-            } else |err| switch (err) {
-                error.Corrupt => {},
-                else => return err,
-            }
+            } else |err| if (!mayBeTorn(err)) return err;
         }
         const dir = std.fs.path.dirname(path) orelse ".";
         for (members.items, 0..) |member, index| {
@@ -1651,6 +1650,13 @@ pub const Database = struct {
         }
     }
 
+    /// Whether main's database file, read without its WAL, can give `err`
+    /// because a checkpoint copied only some of its pages (#356, #908). The
+    /// open then finds out whether the file is damaged.
+    fn mayBeTorn(err: Error) bool {
+        return err == error.Corrupt or (err == error.BoundStoreInvalid and !cwal_set.mutated("stale-rows-refused"));
+    }
+
     /// Every member of a CWAL set is in WAL mode (#292, #293), and the
     /// engine would switch one that is not as it opens the set: refuse such
     /// a set first, reading each member's file header, which converts
@@ -1664,10 +1670,7 @@ pub const Database = struct {
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         if (moves.len > 0) try store_routing.attachMoves(&db, path, moves);
-        var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| switch (err) {
-            error.Corrupt => return,
-            else => return err,
-        };
+        var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| return if (mayBeTorn(err)) {} else err;
         defer rows.deinit(std.heap.c_allocator);
         for (rows.items) |row| {
             if (!filesystem.canAccess(row.path, .{}) or try cwal_set.isProtected(row.path)) continue;
@@ -1976,6 +1979,13 @@ pub const Database = struct {
     /// without the commit protocol (`MigrationRequired`), as `open` refuses
     /// it.
     pub fn relocateStores(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
+        return relocateStoresNow(path, moves, options) catch |err| {
+            relocate.longPathDetail(err, path, moves);
+            return err;
+        };
+    }
+
+    fn relocateStoresNow(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (!isZovaPath(path)) return error.NotZovaPath;
         try ensurePathExists(path);
@@ -2060,6 +2070,13 @@ pub const Database = struct {
     ///
     /// Free the result with `deinit`.
     pub fn dropLostStores(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
+        return dropLostStoresNow(allocator, path, stores, options) catch |err| {
+            relocate.longPathDetail(err, path, options.moves);
+            return err;
+        };
+    }
+
+    fn dropLostStoresNow(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
         if (!isZovaPath(path)) return error.NotZovaPath;
         try drop_lost.checkArguments(stores, options);
@@ -2319,6 +2336,7 @@ pub const Database = struct {
         const reopen = self.reopen orelse return error.Misuse;
         if (reopen.options.read_only) return error.ReadOnly;
         const conn = self.cwal_conn orelse return error.Misuse;
+        try self.sqlite_db.refuseInFunction();
         return cwal_set.remintHistory(conn, &self.sqlite_db);
     }
 
@@ -2584,7 +2602,9 @@ pub const Database = struct {
     /// Read up to `options.limit` changes after `cursor` (null: after the
     /// consumer's acknowledged position), with the rows they name, in one
     /// snapshot: the open transaction's, or a read transaction of its own.
-    /// The caller frees the page (`deinit`).
+    /// The caller frees the page (`deinit`). In an open transaction that
+    /// changed tracked rows, a failure such as a disk error can end that
+    /// transaction: then every call returns `Conflict` until `rollback`.
     pub fn readTrackingPage(self: *Database, allocator: std.mem.Allocator, table: []const u8, consumer: []const u8, cursor: ?[]const u8, options: TrackingReadOptions) Error!TrackingPage {
         try tracking_api.checkConsumer(consumer);
         const t = try self.trackerFor();
@@ -2917,6 +2937,7 @@ pub const Database = struct {
 
     /// Commit the active transaction, then deliver pending notifications.
     pub fn commit(self: *Database) Error!void {
+        try self.sqlite_db.refuseInFunction();
         self.preparable = false;
         try self.sqlite_db.commit();
         self.notifications.commit();
@@ -2924,6 +2945,7 @@ pub const Database = struct {
 
     /// Roll back the active transaction and discard pending notifications.
     pub fn rollback(self: *Database) Error!void {
+        try self.sqlite_db.refuseInFunction();
         self.preparable = false;
         try self.sqlite_db.rollback();
         self.notifications.rollback();
@@ -2971,6 +2993,7 @@ pub const Database = struct {
     /// store that is not bound.
     pub fn beginPreparable(self: *Database, scope: PreparableScope) Error!void {
         _ = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         if (scope.writes.len == 0) return error.InvalidArgument;
         try self.refuseActiveTransaction();
         var footprint: Footprint = .{ .any_sql = true };
@@ -2980,6 +3003,7 @@ pub const Database = struct {
             footprint.write |= f.write;
         }
         for (scope.reads) |member| footprint.read |= Footprint.readOf(try self.preparedSlot(member)).read;
+        if (self.cwal_conn) |conn| cwal_set.releaseDecided(conn, footprint.read & ~footprint.write);
         try self.sqlite_db.beginDeclared(footprint);
         self.notifications.begin() catch |err| {
             self.sqlite_db.rollback() catch {};
@@ -2996,7 +3020,17 @@ pub const Database = struct {
     }
 
     /// Prepare the open preparable transaction (`beginPreparable`) as
-    /// `xid` (#410). The transaction ends whatever the result.
+    /// `xid` (#410). The transaction ends whatever the result, with two
+    /// exceptions.
+    ///
+    /// `ObjectTransactionActive`: a query is open on this handle, whatever it
+    /// reads: a statement that has started and not ended, `returning` rows
+    /// that are not all read, an object reader, a BLOB handle, or the
+    /// query whose SQL function makes this call. Nothing was prepared or
+    /// changed, and the transaction stays open: end the query and prepare
+    /// again, or roll back (#887).
+    ///
+    /// `Misuse` in an SQL function of a write: the same holds.
     ///
     /// On success its changes are durable but invisible, and every member
     /// in its `scope`, read or written, is held until `resolvePrepared`
@@ -3009,7 +3043,7 @@ pub const Database = struct {
     /// fails the prepare: once the prepare is durable the call succeeds,
     /// also where no token covers it.
     ///
-    /// On an error it was rolled back. These errors mean that nothing was
+    /// On any other error it was rolled back. These errors mean that nothing was
     /// prepared: `UnsupportedZovaVersion` (a build without CWAL),
     /// `InvalidArgument` (an all-zero id), `Misuse` (no open
     /// preparable transaction, where any other open transaction stays
@@ -3025,9 +3059,20 @@ pub const Database = struct {
     /// decides.
     pub fn prepareTransaction(self: *Database, xid: PreparedXid) Error!PreparedToken {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
+        try self.sqlite_db.refuseInFunction();
         const still_open = self.preparableOpen();
         // A conflict rolled it back, and no other transaction began since.
         const conflicted = self.preparable and cwal_set.markedPreparable(&self.sqlite_db) and self.sqlite_db.conflicted();
+        // Before anything changes: the transaction stays open.
+        const open_query = still_open and self.queryOpen() catch |err| {
+            self.preparable = false;
+            self.endPreparable();
+            return err;
+        };
+        if (open_query) {
+            filesystem.setDetail(error.ObjectTransactionActive, "a transaction cannot be prepared while a query is open on this handle; finish, reset or close it and prepare again: the transaction is still open", .{});
+            return error.ObjectTransactionActive;
+        }
         self.preparable = false;
         const conn = self.cwal_conn orelse return error.Misuse;
         if (!still_open and !conflicted) return error.Misuse;
@@ -3037,6 +3082,40 @@ pub const Database = struct {
         const token = try cwal_set.prepare(conn, xid);
         self.notifications.rollback();
         return token;
+    }
+
+    /// Whether a query is open on this handle: a statement that has started
+    /// and not ended, or a BLOB handle, whatever file it reads. After the
+    /// prepare SQLite would go on reading the prepared pages, for every query
+    /// beside it too, and a later commit replaces them (#887).
+    fn queryOpen(self: *Database) Error!bool {
+        if (cwal_set.mutated("prepare-beside-query")) return false;
+        const db = self.sqlite_db.handle;
+        var handles = false;
+        var statement = sqlite.c.sqlite3_next_stmt(db, null);
+        while (statement) |s| : (statement = sqlite.c.sqlite3_next_stmt(db, s)) {
+            if (sqlite.c.sqlite3_stmt_busy(s) == 0) continue;
+            // A BLOB handle is a statement without SQL. No savepoint starts
+            // beside one that writes.
+            if (sqlite.c.sqlite3_sql(s) != null or sqlite.c.sqlite3_stmt_readonly(s) == 0) return true;
+            handles = true;
+        }
+        if (!handles) return false;
+        // The caller's stay open.
+        try self.closeHiddenHandles();
+        statement = sqlite.c.sqlite3_next_stmt(db, null);
+        while (statement) |s| : (statement = sqlite.c.sqlite3_next_stmt(db, s)) {
+            if (sqlite.c.sqlite3_stmt_busy(s) != 0) return true;
+        }
+        return false;
+    }
+
+    /// SQLite's R-Tree and Geopoly keep a BLOB handle of their own open from a
+    /// write to the end of the transaction, or to a savepoint.
+    // badbox-ignore zig/own-savepoint-start-unseen: a preparable transaction is open, and after an error the prepare ends it
+    fn closeHiddenHandles(self: *Database) Error!void {
+        try self.sqlite_db.savepoint(prepare_savepoint);
+        try self.sqlite_db.releaseSavepoint(prepare_savepoint);
     }
 
     fn endPreparable(self: *Database) void {
@@ -3076,12 +3155,14 @@ pub const Database = struct {
     /// since the prepare file is removed after it, or the file cannot be
     /// read now and nothing is recorded. Retry with the same decision, or
     /// ask `preparedOutcome` (after reopening the set if this handle is
-    /// broken).
+    /// broken). After any failure repeat it: only that also releases holds
+    /// the first call left (#833).
     ///
     /// `ObjectTransactionActive` inside an open transaction, `ReadOnly` on a read-only
     /// handle, `InvalidArgument` for an all-zero id.
     pub fn resolvePrepared(self: *Database, xid: PreparedXid, decision: PreparedDecision) Error!PreparedResolution {
         const conn = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         const resolution = try cwal_set.resolvePrepared(conn, xid, decision == .commit);
@@ -3109,19 +3190,27 @@ pub const Database = struct {
     }
 
     /// The recorded outcome of `xid` read in the open transaction, holds
-    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`.
+    /// ignored: `committed`, `aborted` or `unknown`. For `zova info`. If a disk error
+    /// here ends the open transaction, every call returns `Conflict` until
+    /// `rollback`.
     pub fn recordedPreparedOutcome(self: *Database, xid: PreparedXid) Error!PreparedOutcome {
         const conn = self.cwal_conn orelse return .unknown;
+        if (self.sqlite_db.conflicted()) return error.Conflict;
+        const before = self.sqlite_db.beforeRaw();
+        errdefer self.sqlite_db.afterRaw(before);
         return cwal_set.recordedOutcome(conn, xid);
     }
 
     /// Delete the recorded outcome of `xid` once its coordinator needs it
     /// no more (#410); true when there was one. `Busy` while `xid` is held:
-    /// an unresolved prepared transaction is never discarded. The id must
+    /// an unresolved prepared transaction is never discarded. A hold whose
+    /// resolver died after it recorded the outcome is released first (#833).
+    /// The id must
     /// still never be reused: afterwards it reads `unknown`, so a late
     /// resolution of the old transaction could not be told apart.
     pub fn forgetPrepared(self: *Database, xid: PreparedXid) Error!bool {
         const conn = try self.preparedConn(true);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (std.mem.allEqual(u8, &xid, 0)) return error.InvalidArgument;
         return cwal_set.forgetPrepared(conn, xid);
@@ -3130,7 +3219,8 @@ pub const Database = struct {
     /// The prepared transactions outstanding on the set this handle has
     /// open (#410), from their sidecars: the ids a recovering coordinator
     /// resolves. The preparer of a listed id may still be running, or have
-    /// died before its prepare was durable; `preparedOutcome` and
+    /// died before its prepare was durable, or its resolver may have died
+    /// after it recorded the outcome; `preparedOutcome` and
     /// `resolvePrepared` tell. Free the slice with `allocator`.
     pub fn preparedTransactions(self: *Database, allocator: std.mem.Allocator) Error![]PreparedTransaction {
         _ = try self.preparedConn(false);
@@ -3144,12 +3234,20 @@ pub const Database = struct {
     /// Names use Zova's strict savepoint identifier rule: ASCII, 1-64 bytes,
     /// first byte `[A-Za-z_]`, remaining bytes `[A-Za-z0-9_]`, and no
     /// case-insensitive `_zova_` prefix.
+    ///
+    /// `Misuse` on database files in an SQL function that a query calls
+    /// outside a transaction: use `withSavepoint` there.
     pub fn savepoint(self: *Database, name: []const u8) Error!void {
+        try self.sqlite_db.refuseSavepoint();
+        try self.openSavepoint(name);
+    }
+
+    fn openSavepoint(self: *Database, name: []const u8) Error!void {
         const followed = self.notifications.following() and hasActiveTransaction(&self.sqlite_db);
-        try self.sqlite_db.savepoint(name);
+        const owner = try self.sqlite_db.startSavepoint(name);
         if (followed) return;
         self.notifications.beginAtSavepoint(name) catch |err| {
-            self.sqlite_db.releaseSavepoint(name) catch {};
+            self.sqlite_db.undoSavepoint(name, owner);
             return err;
         };
     }
@@ -3180,6 +3278,11 @@ pub const Database = struct {
     /// the same way, and its error is returned. No transaction this call
     /// started stays open or, after a `Conflict`, blocks the handle; one the
     /// caller opened does.
+    ///
+    /// If the callback ends the savepoint itself, the call fails, also when
+    /// the callback succeeded, and undoes nothing: what the callback wrote
+    /// before that is a part of the caller's transaction, or saved. A
+    /// savepoint of the caller's with the same name stays as it is.
     pub fn withSavepoint(
         self: *Database,
         name: []const u8,
@@ -3187,21 +3290,63 @@ pub const Database = struct {
         comptime callback: fn (@TypeOf(context)) Error!void,
     ) Error!void {
         const owned = !inCallerTransaction(&self.sqlite_db);
-        try self.savepoint(name);
+        const owner: sqlite.TransactionOwner = if (owned) .call else .caller;
+        try self.openSavepoint(name);
         // A write the callback left running blocks every release, so only a
         // rollback ends the transaction then. After a `Conflict` on a CWAL
         // set, only a rollback makes the handle usable again.
         defer if (owned and (inCallerTransaction(&self.sqlite_db) or self.sqlite_db.conflicted())) self.rollback() catch {};
-        callback(context) catch |callback_err| {
-            self.rollbackToSavepoint(name) catch |cleanup_err| return cleanup_err;
+        const depth = self.sqlite_db.savepointDepth(name);
+        var watch: sqlite.SavepointWatch = undefined;
+        self.sqlite_db.watchSavepoints(&watch);
+        const result = callback(context);
+        watch.end();
+        const ended = if (cwal_set.mutated("savepoint-by-name-only"))
+            self.sqlite_db.savepointDepth(name) == 0
+        else if (cwal_set.mutated("savepoint-depth-only-after-callback"))
+            self.sqlite_db.savepointDepth(name) < depth
+        else
+            watch.lowest < depth;
+        // After a loss, `Conflict` says more: the caller can try again.
+        if (ended and !self.sqlite_db.lostEverything()) return self.sqlite_db.noSavepoint(name);
+        // If the callback ended the savepoint, there is nothing to undo.
+        const undoes = !ended;
+        result catch |callback_err| {
+            self.releaseAbove(name, depth) catch |cleanup_err| {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return cleanup_err;
+            };
+            self.rollbackToSavepoint(name) catch |cleanup_err| {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return cleanup_err;
+            };
             self.releaseSavepoint(name) catch |cleanup_err| return cleanup_err;
             return callback_err;
         };
-        self.releaseSavepoint(name) catch |release_err| {
-            self.rollbackToSavepoint(name) catch return release_err;
+        self.releaseOwn(name, depth) catch |release_err| {
+            self.releaseAbove(name, depth) catch {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return release_err;
+            };
+            self.rollbackToSavepoint(name) catch {
+                if (undoes) self.sqlite_db.abandonTransaction(owner);
+                return release_err;
+            };
             self.releaseSavepoint(name) catch {};
             return release_err;
         };
+    }
+
+    /// Release the savepoints named `name` that lie above the one at `depth`:
+    /// SQL reaches only the newest of a name.
+    fn releaseAbove(self: *Database, name: []const u8, depth: usize) Error!void {
+        if (cwal_set.mutated("savepoint-by-name-only")) return;
+        while (self.sqlite_db.savepointDepth(name) > depth) try self.releaseSavepoint(name);
+    }
+
+    fn releaseOwn(self: *Database, name: []const u8, depth: usize) Error!void {
+        try self.releaseAbove(name, depth);
+        try self.releaseSavepoint(name);
     }
 
     /// Reclaim SQLite free pages with an explicit in-place `VACUUM`.
@@ -3248,7 +3393,10 @@ pub const Database = struct {
     ///
     /// Outside a Zova transaction helper this is immediately receiveable.
     /// Inside `begin`/`beginImmediate` and savepoints, delivery follows commit,
-    /// rollback, and savepoint release semantics.
+    /// rollback, and savepoint release semantics. After a `Conflict` ended the
+    /// transaction it fails with `Conflict` until the rollback. In a transaction
+    /// that SQL text began, which has no scope to hold the message, it fails
+    /// with `InvalidArgument`.
     pub fn notify(self: *Database, channel: []const u8, payload: []const u8) Error!void {
         try self.notifications.notify(channel, payload);
     }
@@ -3506,6 +3654,7 @@ pub const Database = struct {
     /// only read does not stop it.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
+        try self.refuseUndecidedCopy();
         var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
         try self.copySetPages(&files, options.store_files, options.progress);
@@ -3597,7 +3746,9 @@ pub const Database = struct {
     /// committed state of every member. When main changed while
     /// `VACUUM INTO` ran, an inline copy takes main again, page by page, and
     /// compacts that copy, which needs more time and disk space, and fails
-    /// when an index of main uses an SQL function the caller registered.
+    /// when an index of main uses an SQL function the caller registered. A
+    /// query that is open on this handle has the same effect; the copy then
+    /// holds what the query reads, as with `backupTo`.
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
@@ -3605,6 +3756,7 @@ pub const Database = struct {
     /// still runs on this handle fails the call as it fails `backupTo`.
     pub fn compactTo(self: *Database, destination_path: [:0]const u8, options: CompactOptions) Error!void {
         try self.refuseRunningWrite();
+        try self.refuseUndecidedCopy();
         try self.refreshStores();
         var files: CopyFiles = try .init(destination_path, .copy);
         defer files.deinit();
@@ -3624,24 +3776,34 @@ pub const Database = struct {
         // Format 13 copies are incremental whatever the source's mode, so
         // compaction is the conversion path for older files. SQLite keeps this
         // setting for every later `VACUUM` on this connection, which matches
-        // the format-13 creation policy.
-        try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
+        // the format-13 creation policy. Preparing the pragma sets it. Running
+        // it would write main, whose lock another write or a prepared
+        // transaction may hold (#876). A read-only handle is refused there,
+        // before any lock.
+        {
+            var mode = try self.prepare("pragma main.auto_vacuum = incremental");
+            defer mode.deinit();
+            if (self.isReadOnly() or cwal_set.mutated("compact-locks-main")) while (try mode.step() == .row) {};
+        }
         var vacuum_stmt = try self.prepare("vacuum into ?");
         defer vacuum_stmt.deinit();
 
         try files.create();
         try vacuum_stmt.bindText(1, files.main.unfinished);
+        // `VACUUM INTO` runs alone: beside a query of this handle, main is
+        // copied page by page, as when another handle changed it (#876).
+        const beside_query = !cwal_set.mutated("compact-vacuums-beside-query") and sqlite.runsStatement(self.sqlite_db.handle);
         // `VACUUM INTO` reads main outside any transaction, so another handle
         // can commit to main and a store before the stores are read (#655).
         const shares_read = self.cwal_conn != null;
         const vacuumed_version = if (shares_read) try self.dataVersion("main") else 0;
         const vacuumed_stores = self.stores_generation;
-        {
+        if (!beside_query) {
             if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
             defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
             try vacuum_stmt.expectDone();
         }
-        var main_changed = false;
+        var main_changed = beside_query;
         var needs_files = false;
         {
             // One read of every member at one commit, held through the store
@@ -3652,7 +3814,7 @@ pub const Database = struct {
             needs_files = self.copiesToFiles(options.store_files);
             // A set without stores, then and now, is main as vacuumed.
             const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
-            main_changed = shares_read and has_stores and try self.dataVersion("main") != vacuumed_version;
+            if (shares_read and has_stores and try self.dataVersion("main") != vacuumed_version) main_changed = true;
             if (main_changed and !needs_files) {
                 files.restart();
                 try files.create();
@@ -3671,7 +3833,9 @@ pub const Database = struct {
             return self.compactToFiles(&files, options);
         }
         cwal_set.hit("copy-main-copied");
-        if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
+        if (beside_query) {
+            try vacuumMainCopy(&files, self.extension_registry, "a query of this handle is open, and the copy of main made beside it", "; compact again once the query has ended");
+        } else if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
         try self.finishCopy(&files, options.verify, options.progress);
     }
 
@@ -4529,12 +4693,7 @@ pub const Database = struct {
     fn rollbackBatchMutation(self: *Database, scope: BatchMutationScope) Error!void {
         switch (scope) {
             .transaction => try self.sqlite_db.rollback(),
-            .savepoint => |started| {
-                // As `undoSavepoint`, but it never releases what it could not undo.
-                if (started and self.sqlite_db.conflicted()) return self.sqlite_db.rollback();
-                try self.sqlite_db.rollbackToSavepoint(batch_mutation_savepoint);
-                try self.sqlite_db.releaseSavepoint(batch_mutation_savepoint);
-            },
+            .savepoint => |owner| self.sqlite_db.undoSavepoint(batch_mutation_savepoint, owner),
         }
     }
 
@@ -4557,6 +4716,14 @@ pub const Database = struct {
     fn refuseRunningWrite(self: *Database) Error!void {
         if (inCallerTransaction(&self.sqlite_db)) return;
         if (sqlite.c.sqlite3_txn_state(self.sqlite_db.handle, null) == sqlite.c.SQLITE_TXN_WRITE) return filesystem.writeRunning();
+    }
+
+    /// Refuse a copy that would take the rows of a transaction this handle
+    /// prepared (#868). A transaction that is lost already fails with its
+    /// `Conflict` first.
+    fn refuseUndecidedCopy(self: *Database) Error!void {
+        if (self.sqlite_db.conflicted()) return;
+        if (self.cwal_conn) |conn| try cwal_set.refuseCopyOfOwnPrepare(conn);
     }
 
     /// Refuse a copy inside a transaction that wrote a file of the set.
@@ -4843,6 +5010,7 @@ pub const Database = struct {
         // Step 1.
         if (!isZovaPath(path)) return error.NotZovaPath;
         try filesystem.requireCwal(path, .store);
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;
@@ -5019,6 +5187,7 @@ pub const Database = struct {
     fn unbindStoreCwal(self: *Database, comptime kind: StoreKind, name: []const u8) Error!void {
         const conn = self.cwal_conn.?;
         // Step 1.
+        try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;
         if (hasBusyStatement(&self.sqlite_db)) return error.Misuse;

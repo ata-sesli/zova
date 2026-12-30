@@ -774,6 +774,7 @@ impl Database {
         Err(Error::from_status(status, take_message(&mut message)))
     }
 
+    /// Write a faithful snapshot copy to `destination`.
     pub fn backup_to(
         &mut self,
         destination: impl AsRef<Path>,
@@ -788,6 +789,8 @@ impl Database {
         self.status(unsafe { zova_sys::zova_database_backup(&request) })
     }
 
+    /// Write a compact copy to `destination`. Neither a prepared transaction
+    /// nor another handle's write stops it. See [`Database::backup_to`].
     pub fn compact_to(
         &mut self,
         destination: impl AsRef<Path>,

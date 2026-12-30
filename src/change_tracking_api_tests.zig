@@ -10,6 +10,7 @@ const tracking = @import("change_tracking.zig");
 const maintenance = @import("vector_maintenance.zig");
 const api = @import("extension_plugin_api.zig");
 const filesystem = @import("database/filesystem.zig");
+const c = @import("sqlite.zig").c;
 
 const testing = std.testing;
 const big: zova.Database.TrackingBudgets = .{ .keys = 1_000_000, .bytes = 1_000_000_000 };
@@ -68,6 +69,64 @@ test "a page carries each changed key once at its latest revision, with its row 
     try testing.expectEqual(@as(i64, 3), st.consumers[0].pos);
     try testing.expectEqual(@as(?i64, null), st.physical_pages);
     try testing.expectEqualStrings("t", st.name.?);
+}
+
+// A savepoint is the transaction: a rollback to it undoes everything and
+// leaves it open. The consumer gets the rows that were committed.
+test "savepoints that begin the transaction: a page has the committed rows' keys (#851)" {
+    for ([_]enum { memory, file, stores }{ .memory, .file, .stores }) |place| for ([_]bool{ false, true }) |as_sql| for ([_]usize{ 1, 1 << 20 }) |flush_bytes| {
+        errdefer std.debug.print("{t}, SQL text {}, flush at {d}\n", .{ place, as_sql, flush_bytes });
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        var db = if (place == .memory) try zova.Database.createMemory() else try zova.Database.create(try test_support.testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova"));
+        defer db.deinit();
+        if (place == .stores) {
+            const vectors = try test_support.testingDbPath(&buffers[1], tmp.sub_path[0..], "vectors.zova");
+            const graphs = try test_support.testingDbPath(&buffers[2], tmp.sub_path[0..], "graphs.zova");
+            try zova.createVectorStore(vectors);
+            try zova.createGraphStore(graphs);
+            try db.bindVectorStore(vectors);
+            try db.bindGraphStore(graphs);
+            try db.exec("create table vector_store.x(a); create table graph_store.y(a)");
+        }
+        try db.exec("create table t(id integer primary key, v)");
+        try db.trackTable("t", big);
+        _ = try db.registerTrackingConsumer("t", "c", .{});
+        db.tracker.?.acc.flush_bytes = flush_bytes;
+        const Step = union(enum) { begin: []const u8, undo: []const u8, release: []const u8, row: u8 };
+        for ([_]Step{
+            .{ .begin = "s" }, .{ .row = 1 },       .{ .undo = "s" },
+            .{ .row = 2 },     .{ .begin = "n" },   .{ .row = 3 },
+            .{ .undo = "n" },  .{ .row = 4 },       .{ .begin = "o" },
+            .{ .row = 5 },     .{ .undo = "s" },    .{ .row = 6 },
+            .{ .begin = "n" }, .{ .row = 7 },       .{ .undo = "n" },
+            .{ .row = 8 },     .{ .release = "n" }, .{ .release = "s" },
+        }) |step| {
+            var sql: [128]u8 = undefined;
+            switch (step) {
+                .row => |id| {
+                    try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into t values ({d}, 0)", .{id}, 0));
+                    if (place == .stores) {
+                        try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into vector_store.x values ({d})", .{id}, 0));
+                        try db.exec(try std.fmt.bufPrintSentinel(&sql, "insert into graph_store.y values ({d})", .{id}, 0));
+                    }
+                },
+                .begin => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "savepoint {s}", .{name}, 0)) else try db.savepoint(name),
+                .undo => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "rollback to {s}", .{name}, 0)) else try db.rollbackToSavepoint(name),
+                .release => |name| if (as_sql) try db.exec(try std.fmt.bufPrintSentinel(&sql, "release {s}", .{name}, 0)) else try db.releaseSavepoint(name),
+            }
+        }
+        try testing.expectEqual(@as(i64, 2), try test_support.testingCount(&db, "select count(*) from t where id in (6, 8)"));
+        try testing.expectEqual(@as(i64, 2), try test_support.testingCount(&db, "select count(*) from t"));
+        if (place == .stores) try testing.expectEqual(@as(i64, 4), try test_support.testingCount(&db, "select (select count(*) from vector_store.x where a in (6, 8)) + (select count(*) from graph_store.y where a in (6, 8))"));
+        var page = try read(&db, "c", null, 100);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 2), page.entries.len);
+        try expectKey(page.entries[0], 1, 6);
+        try expectKey(page.entries[1], 1, 8);
+        try testing.expect(page.entries[0].row == .present and page.entries[1].row == .present);
+    };
 }
 
 test "a page that stops inside a revision acknowledges only the revisions before it" {
@@ -478,4 +537,109 @@ test "vector history keeps its contract beside a tracked table" {
     // Zova's own tables, vector history included, are not trackable.
     try testing.expectError(error.InvalidArgument, db.trackTable("_zova_vector_changes", big));
     try testing.expectError(error.InvalidArgument, db.trackTable("_zova_vectors", big));
+}
+
+/// An allocator that fails its allocation `fail_at` and notices memory that
+/// is freed twice or not at all.
+const Watch = struct {
+    arena: std.heap.ArenaAllocator,
+    freed: std.ArrayList(usize) = .empty,
+    fail_at: usize = 0,
+    count: usize = 0,
+    live: usize = 0,
+    twice: usize = 0,
+
+    fn allocator(w: *Watch) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        w.count += 1;
+        if (w.count == w.fail_at) return null;
+        w.live += 1;
+        return w.arena.allocator().rawAlloc(len, alignment, ret);
+    }
+
+    /// The memory stays, so that its address is not given out again.
+    fn free(ctx: *anyopaque, bytes: []u8, _: std.mem.Alignment, _: usize) void {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        const address = @intFromPtr(bytes.ptr);
+        if (std.mem.indexOfScalar(usize, w.freed.items, address) != null) {
+            w.twice += 1;
+            return;
+        }
+        w.freed.append(testing.allocator, address) catch @panic("out of memory");
+        w.live -= 1;
+    }
+};
+
+/// Interrupts a connection at its instruction `at`.
+const Interrupt = struct {
+    handle: ?*c.sqlite3,
+    at: usize,
+    count: usize = 0,
+
+    fn look(ctx: ?*anyopaque) callconv(.c) c_int {
+        const self: *Interrupt = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        if (self.count == self.at) c.sqlite3_interrupt(self.handle);
+        return 0;
+    }
+};
+
+/// A tracking status that fails at each allocation of its own and is
+/// interrupted at each instruction. Returns how often it freed memory twice.
+fn failedStatus(mutation: tracking.Mutation) !usize {
+    var db = try tracked("create table t(id integer primary key, v)");
+    defer db.deinit();
+    _ = try db.registerTrackingConsumer("t", "a", .{});
+    _ = try db.registerTrackingConsumer("t", "b", .{});
+    try db.exec("insert into t values (1, 1), (2, 2)");
+    const tracker = db.tracker.?;
+    const own = tracker.allocator;
+    var twice: usize = 0;
+    for ([_]bool{ false, true }) |interrupts| {
+        var failed: usize = 0;
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            errdefer std.debug.print("^ interrupts {} at {d}\n", .{ interrupts, at });
+            var watch: Watch = .{ .arena = .init(testing.allocator), .fail_at = if (interrupts) 0 else at };
+            defer watch.arena.deinit();
+            defer watch.freed.deinit(testing.allocator);
+            var interrupt: Interrupt = .{ .handle = db.sqlite_db.handle, .at = at };
+            if (interrupts) c.sqlite3_progress_handler(interrupt.handle, 1, Interrupt.look, &interrupt);
+            tracker.allocator = watch.allocator();
+            tracker.mutation = mutation;
+            const result = db.trackingStatus(watch.allocator(), "t", .{ .physical_pages = true });
+            tracker.mutation = .none;
+            tracker.allocator = own;
+            c.sqlite3_progress_handler(interrupt.handle, 0, null, null);
+            if (result) |st| {
+                var status = st;
+                status.deinit(watch.allocator());
+            } else |err| {
+                if (!interrupts) try testing.expectEqual(error.OutOfMemory, err);
+                failed += 1;
+            }
+            twice += watch.twice;
+            try testing.expectEqual(0, watch.live);
+
+            var status = try db.trackingStatus(testing.allocator, "t", .{ .physical_pages = true });
+            defer status.deinit(testing.allocator);
+            try testing.expectEqualStrings("t", status.name.?);
+            try testing.expectEqual(2, status.consumers.len);
+            if (at > if (interrupts) interrupt.count else watch.count) break;
+        }
+        try testing.expect(failed != 0);
+    }
+    return twice;
+}
+
+test "a tracking status that fails at any point frees everything once (#867)" {
+    try testing.expectEqual(0, try failedStatus(.none));
+}
+
+test "mutation name-freed-twice: the sweep of failed statuses sees memory freed twice (#867)" {
+    try testing.expect(try failedStatus(.name_freed_twice) != 0);
 }

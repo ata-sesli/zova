@@ -728,7 +728,8 @@ func (db *DB) BackupTo(destination string, options ...BackupOptions) error {
 	})
 }
 
-// CompactTo creates a compact, space-reclaiming copy at destination.
+// CompactTo creates a compact, space-reclaiming copy at destination. Neither a
+// prepared transaction nor another handle's write stops it. See BackupTo.
 func (db *DB) CompactTo(destination string, options ...CompactOptions) error {
 	option, err := singleCompactOptions(options)
 	if err != nil {

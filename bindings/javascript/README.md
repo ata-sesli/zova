@@ -250,7 +250,11 @@ transaction that conflicts with another writer's commit fails with
   `busyTimeoutMs` 0 or unset selects 5000.
 - `listen(channel)` returns a `Subscription` that receives notifications
   committed on any pool handle, such as SQL `zova_notify(...)` run through
-  `exec`. It keeps the native pool open until it is closed.
+  `exec`. Outside a transaction, a statement that writes delivers its
+  notifications when it succeeds and drops them when it fails. Inside a
+  transaction that SQL text began, `notify` and `zova_notify(...)` are
+  rejected; after a conflict they fail with the same error until the rollback. The
+  subscription keeps the native pool open until it is closed.
 - `Database.hasChanged()` reports whether the main database or a bound store
   committed since the previous call on that handle, through any handle or
   process; the first call returns `true`.
@@ -283,9 +287,9 @@ try {
 ```
 
 The binding preserves Zova's status name, numeric status, and native message.
-A transaction that conflicts with another handle's commit throws with
-`code === "ZOVA_CONFLICT"`, and waiting does not help: roll back and run all of
-it again. `docs/concurrency.md` lists, per lock error, whether to wait or
+A transaction that conflicts with another handle's commit, one to a file it used
+or one that changed a table in any file, throws with `code === "ZOVA_CONFLICT"`,
+and waiting does not help: roll back and run all of it again. `docs/concurrency.md` lists, per lock error, whether to wait or
 retry.
 
 A result may hold a code this package does not know, from a newer native

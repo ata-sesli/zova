@@ -264,11 +264,18 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
     members.replication = try isProtected(main_path);
     try members.add(main_path, "main", 0);
     if (!try tableExists(&db, "_zova_bound_stores")) return members;
-    var stmt = try db.prepare("select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot");
+    // Not through the index over the slots: an interrupted checkpoint can have
+    // written only one of the two pages, and the index would then give a
+    // store the slot of another one (#895). A row is whole on its own page.
+    // That page can be the one that was not written, and then has whatever it
+    // held before: `BoundStoreInvalid` for a row that is none (#908).
+    var stmt = try db.prepare(if (mutated("rows-by-index")) "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores order by slot" else "select role, name, slot, path, store_id, bound_set_id from _zova_bound_stores not indexed order by slot");
     defer stmt.deinit();
     while (try stmt.step() == .row) {
         const slot = stmt.columnInt64(2);
         if (slot < 1 or slot > max_bound_store_slot) return error.BoundStoreInvalid;
+        if (bound_stores.StoreKind.fromRole(stmt.columnText(0)) == null or !bound_stores.isValidStoreName(stmt.columnText(1)) or
+            !isValidStoreId(stmt.columnText(4)) or !isValidStoreId(stmt.columnText(5))) return error.BoundStoreInvalid;
         var path_buffer: [max_path_bytes]u8 = undefined;
         const path = try store_routing.resolve(routing, .{
             .slot = @intCast(slot),
@@ -392,24 +399,33 @@ fn standbyError(err: anyerror) Error {
     };
 }
 
-fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) []const u8 {
-    const text = sqlite.c.sqlite3_column_text(statement, index) orelse return "";
+/// The text of a column, "" for null. An error if there was no memory for it:
+/// "" would be another path, name or id than the row has (#900).
+fn columnText(statement: ?*sqlite.c.sqlite3_stmt, index: c_int) error{Sqlite}![]const u8 {
+    const text = sqlite.c.sqlite3_column_text(statement, index) orelse
+        return if (sqlite.c.sqlite3_errcode(sqlite.c.sqlite3_db_handle(statement)) & 0xff == sqlite.c.SQLITE_NOMEM) error.Sqlite else "";
     return std.mem.span(text);
 }
 
 /// `cwal.Options.store_id` (#407): the store id in the `_zova_meta` of
 /// the store attached at slot `s`, read in the open transaction. False
 /// when the table, the row or a valid 64-hex value is missing: such a
-/// store cannot take part in a prepared transaction.
-fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) bool {
+/// store cannot take part in a prepared transaction. An error when it could
+/// not be read (#890).
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside the engine's prepare or resolution, on its connection
+fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) cwal.Error!bool {
     var buf: [200]u8 = undefined;
-    const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return false;
+    const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return error.Io;
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK) return false;
-    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_ROW) return false;
-    const text = sqlite.c.sqlite3_column_text(statement, 0) orelse return false;
-    const value = text[0..@intCast(sqlite.c.sqlite3_column_bytes(statement, 0))];
+    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK)
+        return if (cwal.lacksTable(conn.db.?)) false else error.Sqlite;
+    switch (sqlite.c.sqlite3_step(statement)) {
+        sqlite.c.SQLITE_ROW => {},
+        sqlite.c.SQLITE_DONE => return false,
+        else => return error.Sqlite,
+    }
+    const value = try columnText(statement, 0);
     if (!isValidStoreId(value)) return false;
     _ = std.fmt.hexToBytes(out, value) catch return false;
     return true;
@@ -422,11 +438,13 @@ fn peekStore(path: [:0]const u8, owner: ?*sqlite.c.sqlite3, out: *cwal.Peek) cwa
     var db: sqlite.Database = if (owner) |handle| .{ .handle = handle } else openImmutable(path) catch return error.Sqlite;
     defer if (owner == null) db.deinit();
     out.marker = try cwal.markerOf(db.handle);
-    // Not a store: it has no binding.
-    var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch return;
+    var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch {
+        // Not a store: it has no binding.
+        return if (cwal.lacksTable(db.handle) or mutated("unread-binding-none")) {} else error.Sqlite;
+    };
     defer stmt.deinit();
     if ((stmt.step() catch return error.Sqlite) != .row) return;
-    const value = stmt.columnText(0);
+    const value = try columnText(stmt.handle, 0);
     if (isValidStoreId(value)) out.binding = value[0..64].*;
 }
 
@@ -455,18 +473,18 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
                 const slot = sqlite.c.sqlite3_column_int64(statement, 0);
                 if (slot < 1 or slot > max_bound_store_slot) return error.ProtocolViolation;
                 var schema_buffer: [96]u8 = undefined;
-                const schema = memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+                const schema = memberSchemaName(&schema_buffer, try columnText(statement, 1), try columnText(statement, 2)) orelse return error.ProtocolViolation;
                 var path_buffer: [max_path_bytes]u8 = undefined;
                 const path = store_routing.resolve(routing, .{
                     .slot = @intCast(slot),
-                    .role = columnText(statement, 1),
-                    .name = columnText(statement, 2),
-                    .store_id = columnText(statement, 4),
-                    .bound_set_id = columnText(statement, 5),
-                    .path = columnText(statement, 3),
+                    .role = try columnText(statement, 1),
+                    .name = try columnText(statement, 2),
+                    .store_id = try columnText(statement, 4),
+                    .bound_set_id = try columnText(statement, 5),
+                    .path = try columnText(statement, 3),
                 }, &path_buffer) catch return error.Io;
                 try out.set(@intCast(slot), path, schema);
-                const binding = columnText(statement, 5);
+                const binding = try columnText(statement, 5);
                 if (isValidStoreId(binding)) out.bindings[@intCast(slot)] = binding[0..64].*;
             }
         } else if (!std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return error.Sqlite;
@@ -480,7 +498,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     const rc = sqlite.c.sqlite3_step(statement);
     if (rc == sqlite.c.SQLITE_DONE) return;
     if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
-    const pending = PendingBind.parse(columnText(statement, 0)) orelse return error.ProtocolViolation;
+    const pending = PendingBind.parse(try columnText(statement, 0)) orelse return error.ProtocolViolation;
     // Another node's candidate is inert here (#402).
     if (!pending.ownedBy(routing.node)) return;
     if (out.paths[pending.slot] != null) return;
@@ -846,7 +864,7 @@ const Unlocked = struct {
         const routing = self.routing.?;
         const node = try store_routing.readNodeState(self.path);
         if (!node_state.same(if (node) |*n| n else null, routing.node)) return false;
-        var members = try listedMembers(self.path, routing);
+        var members = try listedMembers(self.path, routing, true);
         defer members.deinit();
         return members.same(self.members);
     }
@@ -968,8 +986,8 @@ fn failReading(comptime tag: []const u8) Error!void {
     }
 }
 
-/// Main's member list before the open.
-fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Error!Members {
+/// Main's member list before the open. `gated`: this open has the gate.
+fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing, gated: bool) Error!Members {
     return readMembers(path, routing) catch |err| switch (err) {
         // A crash during a checkpoint of main leaves its database file torn
         // until the next checkpoint. Open with main alone: an opener that
@@ -977,8 +995,28 @@ fn listedMembers(path: [:0]const u8, routing: *const store_routing.Routing) Erro
         // before recovery (`cwal.Conn.addWalListed`); another opener attaches
         // the page's members after the open (`reconcileOpen`).
         error.Corrupt => try mainOnly(path),
+        // The same, or main is damaged. To look at its WAL can keep another
+        // opener from recovering the set, so not without the gate: the open
+        // starts again with it (`Look.again`).
+        error.BoundStoreInvalid => if (gated and !try listDamaged(path) and !mutated("stale-rows-refused")) try mainOnly(path) else return err,
         else => return err,
     };
+}
+
+/// Whether main's store list is invalid with the commits in its WAL, too. An
+/// open that cannot tell goes on, and reports what it finds.
+fn listDamaged(path: [:0]const u8) Error!bool {
+    if (mutated("damaged-list-stale")) return false;
+    var db = openQuietly(path) catch |err| return if (err == error.NoMemory) err else false;
+    defer db.deinit();
+    var rows = bound_stores.loadBoundStoreRows(allocator, &db) catch |err| return switch (err) {
+        error.NoMemory => err,
+        else => err == error.BoundStoreInvalid,
+    };
+    defer rows.deinit(allocator);
+    const value = metadataValueAlloc(allocator, &db, pending_bind_key) catch |err| return if (err == error.NoMemory) err else false;
+    defer if (value) |v| allocator.free(v);
+    return if (value) |v| PendingBind.parse(v) == null else false;
 }
 
 /// How often a standby reader recovers again after finding itself alone
@@ -1078,11 +1116,12 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     }
     var attempts: usize = 0;
     const conn = while (true) : (attempts += 1) {
+        cwal.forgetNamed();
         // A standby reader keeps the applier that recovered the standby
         // until its own handle has the set open (`recoverForReader`).
         var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
-        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?);
+        var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?, look.gate >= 0);
         defer members.deinit();
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
@@ -1185,6 +1224,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     const coordinator = &coordination.coordinator;
     coordinator.* = .{
         .context = coordination,
+        .writes = conn.role == .writer,
         .begin = begin,
         .prepare_commit = prepareCommit,
         .at_start = atStart,
@@ -1192,6 +1232,8 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .commit_refused = commitRefused,
         .footprint_violation = footprintViolation,
         .denied_reason = deniedReason,
+        .reads_schema = readsSchema,
+        .count_reads = countReads,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
         .begin_statement_read = beginStatementRead,
@@ -1199,21 +1241,21 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .join_statement = joinStatement,
         .commit_statements = commitStatements,
         .prepare_open_write = prepareOpenWrite,
+        .open_write_marked = openWriteMarked,
         .end_statement_read = endStatementRead,
         .in_statement_read = inStatementRead,
-        .conflict = onConflict,
-        .rollback = rollback,
-        .conflicted = conflicted,
+        .rolled_back = rolledBack,
+        .refused_commit = refusedCommit,
         .set_busy_timeout = setBusyTimeout,
         .refusal = refusal,
         .recover_statement = recoverStatement,
+        .reads_unfinished = readsUnfinished,
         .kept_statement = keptStatement,
     };
     var db = connection(conn);
-    db.setCoordinator(coordinator, destroyCoordinator) catch |err| {
-        allocator.destroy(coordination);
-        return err;
-    };
+    // SQLite calls `destroyCoordinator` if this fails, too.
+    try db.setCoordinator(coordinator, destroyCoordinator);
+    conn.on_rollback = sqlite.rolledBackInStep;
     try reconcileOpen(conn);
     return conn;
 }
@@ -1308,7 +1350,10 @@ const HeldMain = enum { refuse, leave };
 /// main.
 fn undoAbandoned(conn: *Conn, slot: u8, path: [:0]const u8) Error!bool {
     // Before the store is touched, and before a `Busy` of the store's own.
-    if (conn.preparedHolder(0) != null) return false;
+    if (conn.preparedHolder(0) != null) {
+        _ = conn.releaseDecided(1);
+        if (conn.preparedHolder(0) != null) return false;
+    }
     // A replication-enabled set protected the candidate (#575).
     var claim: ?c_int = null;
     defer if (claim) |fd| cwal.os.close(fd);
@@ -1429,9 +1474,6 @@ const Coordination = struct {
     own_reprepares: c_int = 0,
     /// A statement wrote inside the open query's own read (`joinStatement`).
     query_wrote: bool = false,
-    /// The caller's transaction ended in `Conflict`: every statement fails
-    /// with `Conflict` until the caller's `rollback`.
-    conflicted: bool = false,
     /// The last transaction begun is the one `markPreparable` marked; every
     /// later begin, SQL text included, clears it.
     preparable: bool = false,
@@ -1523,7 +1565,7 @@ fn stepError(conn: *Conn, err: anyerror) sqlite.Error {
 /// changes within the transaction.
 fn begin(context: *anyopaque, immediate: bool, footprint: ?sqlite.Footprint) sqlite.Error!void {
     const coordination = coordinationFrom(context);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     const conn = coordination.conn;
     // A Zova call routed its footprint to stores at the handle's member
     // set; the begin may refresh it (#295). A store it names that left the
@@ -1573,9 +1615,8 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
         // are checked against that read (optimistic). A begin that must
         // not end in `Conflict` cannot adopt it.
         if (immediate) return error.Misuse;
+        try refuseOldRead(conn);
         _ = adoptStatementRead(conn);
-        // From here on the caller decides whether an open write is kept.
-        conn.writer = null;
         if (conn.role == .writer) conn.declare(declared);
         return;
     }
@@ -1605,7 +1646,7 @@ fn beginStrategy(coordination: *Coordination, immediate: bool, footprint: ?sqlit
 /// with the savepoint as its first statement.
 fn savepoint(context: *anyopaque, sql: [:0]const u8) sqlite.Error!void {
     const coordination = coordinationFrom(context);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     const conn = coordination.conn;
     var db = connection(conn);
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) {
@@ -1644,7 +1685,7 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
     forgetEnded(conn);
-    if (coordination.conflicted) return error.Conflict;
+    if (coordination.coordinator.conflicted) return error.Conflict;
     if (conn.writeRunning()) {
         conn.joined = true;
         return;
@@ -1671,11 +1712,12 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
     forgetEnded(conn);
     // Before anything else: an open write may have outlived the caller's
     // transaction, and nothing may join it before the caller's rollback.
-    if (coordination.conflicted) {
+    if (coordination.coordinator.conflicted) {
         if (!sqlite.isRollback(statement)) return error.Conflict;
         coordination.coordinator.lost = false;
-        coordination.conflicted = false;
+        coordination.coordinator.conflicted = false;
         coordination.preparable = false;
+        conn.undoFailedCommit();
         return true;
     }
     const kind = statementKind(statement);
@@ -1683,9 +1725,6 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
         const text = sqlite.c.sqlite3_sql(statement) orelse return false;
         // SQLite runs every other statement as a part of the open write.
         if (kind != .begin and kind != .begin_immediate) {
-            // The open write was rolled back with the caller's transaction,
-            // and commits this one when it ends.
-            if (conn.writer == null) if (conn.openWriter()) |writer| startWriter(conn, writer);
             conn.joined = true;
             return false;
         }
@@ -1716,7 +1755,6 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
                 // Its commit validates nothing, as it writes no member. It
                 // reads as a query does, in one read of every member (#654).
                 try beginStatementRead(context, statement);
-                startWriter(conn, statement);
                 coordination.coordinator.wrote = true;
                 coordination.query_wrote = true;
                 return false;
@@ -1730,10 +1768,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
             };
             coordination.own = statement;
             coordination.own_reprepares = reprepares(statement);
-            if (writes) {
-                conn.write_open = true;
-                startWriter(conn, statement);
-            }
+            if (writes) conn.write_open = true;
             return false;
         },
     }
@@ -1798,22 +1833,6 @@ fn joinWrite(coordination: *Coordination, kind: StatementKind, sql: [:0]const u8
     conn.endCommit();
     coordination.coordinator.lost = false;
     coordination.preparable = false;
-    // From here on the caller decides whether the write is kept.
-    conn.writer = null;
-}
-
-fn startWriter(conn: *Conn, statement: *sqlite.c.sqlite3_stmt) void {
-    conn.writer = statement;
-    conn.writer_rolled_back = -1;
-}
-
-/// `statement` ended. If it wrote in autocommit mode and SQLite rolled back
-/// meanwhile, what it wrote is gone, whoever did it: it must not end as
-/// done.
-fn checkKept(conn: *Conn, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
-    if (conn.writer != statement) return;
-    conn.writer = null;
-    if (conn.writer_rolled_back == reprepares(statement) and !mutated("lost-write-is-done")) return error.Conflict;
 }
 
 /// Before the first step of a statement inside a query's own read (#658).
@@ -1824,9 +1843,9 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
     const kind = statementKind(statement);
+    if (kind == .begin_immediate and (coordination.coordinator.depth != 0 or !writeInRead(conn))) try sqlite.refuseBeginImmediate(conn.db.?);
     // SQLite does not call BEGIN IMMEDIATE read-only.
     if (sqlite.c.sqlite3_stmt_readonly(statement) == 0 and kind != .begin_immediate) {
-        if (coordination.coordinator.depth == 0 and conn.openWriter() == null) startWriter(conn, statement);
         coordination.coordinator.wrote = true;
         coordination.query_wrote = true;
         return false;
@@ -1847,6 +1866,7 @@ fn joinStatement(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqlite.
     }
     if (kind != .begin and kind != .savepoint) return false;
     const sql: [:0]const u8 = std.mem.span(sqlite.c.sqlite3_sql(statement) orelse return false);
+    try refuseOldRead(conn);
     if (kind == .savepoint) {
         // The savepoint starts the transaction, so that its release ends it.
         conn.beginInRead(sql) catch |err| return stepError(conn, err);
@@ -1873,9 +1893,17 @@ fn commitStatements(context: *anyopaque) sqlite.Error!void {
     try commitInRead(coordination, true);
 }
 
+fn openWriteMarked(context: *anyopaque) bool {
+    return connFrom(context).openWriteMarked();
+}
+
 fn prepareOpenWrite(context: *anyopaque) sqlite.Error!void {
     const conn = connFrom(context);
-    conn.markOpenWrite() catch |err| return stepError(conn, err);
+    conn.markOpenWrite() catch |err| {
+        const failure = stepError(conn, err);
+        sqlite.loseAll(conn.db.?, .own);
+        return failure;
+    };
 }
 
 fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {
@@ -1883,6 +1911,8 @@ fn commitInRead(coordination: *Coordination, reopen: bool) sqlite.Error!void {
     const wrote = conn.touched().write;
     const result: sqlite.Error!void = if (conn.commitInRead(reopen)) |_| {} else |err| sqlite.recordFailure(conn.db.?, commitError(conn, err));
     conn.settleInRead(wrote, if (result) |_| true else |_| false, reopen);
+    // What failed is still in the open transaction: nothing may commit it.
+    if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) sqlite.loseAll(conn.db.?, .own);
     return result;
 }
 
@@ -1906,19 +1936,18 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
     conn.endStatement();
     const owner = conn.statement_read == @as(?*anyopaque, statement);
     const between = coordination.coordinator.depth == 0;
-    const committed: sqlite.Error!void = if (owner) endQueryRead(coordination, statement) else if (between and coordination.coordinator.wrote) commitStatements(context) else {};
-    const kept = checkKept(conn, statement);
-    try committed;
-    try kept;
+    if (owner) return endQueryRead(coordination, statement);
+    if (between and coordination.coordinator.wrote) return commitStatements(context);
 }
 
 /// The query that owns the open read ended.
-// badbox-ignore zig/swallowed-commit-error: `sqlite3_txn_state` says that nothing was written there
+// badbox-ignore zig/swallowed-commit-error, zig/read-kept-for-any-statement: `sqlite3_txn_state` says that nothing was written there; the second is the mutation
 fn endQueryRead(coordination: *Coordination, statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
     const conn = coordination.conn;
     const reading = inQueryRead(conn);
     conn.statement_read = null;
     if (!reading) return;
+    if (coordination.coordinator.owed != null) return sqlite.loseAll(conn.db.?, .own);
     if (coordination.coordinator.wrote) if (conn.openWriter()) |writer| {
         // A write that still has rows to return ends the read when it ends.
         conn.statement_read = writer;
@@ -1928,14 +1957,15 @@ fn endQueryRead(coordination: *Coordination, statement: *sqlite.c.sqlite3_stmt) 
     // SQLite keeps its snapshots for every query that is still open, so the
     // files written beside them stay this handle's until the last one ends
     // (#658).
-    if (coordination.query_wrote and !mutated("first-query-ends-read")) conn.statement_read = conn.openStatement();
+    if (coordination.query_wrote and !mutated("first-query-ends-read")) conn.statement_read = if (mutated("read-kept-by-any-statement")) conn.openStatement() else sqlite.openStatement(conn.db.?, statement);
     const goes_on = conn.statement_read != null;
     if (sqlite.c.sqlite3_txn_state(conn.db, null) == sqlite.c.SQLITE_TXN_WRITE) return commitInRead(coordination, goes_on);
     if (goes_on) return;
     // It only read: a failed commit loses nothing.
     conn.exec("commit") catch conn.rollbackOpen();
-    // An interrupt fails both while a content PRAGMA is at its first row. The
-    // read stays the PRAGMA's, whose reset clears the interrupt and ends it.
+    // Both fail inside a statement that is being stepped, while a content
+    // PRAGMA is at its first row. The read stays the PRAGMA's, whose reset
+    // ends it.
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0 and sqlite.c.sqlite3_stmt_busy(statement) != 0) conn.statement_read = statement;
 }
 
@@ -1948,7 +1978,6 @@ fn forgetEnded(conn: *Conn) void {
     if (!mutated("ended-read-kept")) conn.statement_read = null;
     if (!conn.write_open or conn.openWriter() != null) return;
     conn.write_open = false;
-    conn.writer = null;
     conn.endStatement();
 }
 
@@ -1975,18 +2004,25 @@ fn writeInRead(conn: *Conn) bool {
 /// of the caller's transaction, which takes the read over.
 fn adoptWrite(coordination: *Coordination, immediate: bool) sqlite.Error!void {
     const conn = coordination.conn;
+    try refuseOldRead(conn);
     if (immediate) conn.reserveAll(true) catch |err| return stepError(conn, err);
     _ = adoptStatementRead(conn);
     coordination.coordinator.wrote = false;
     coordination.coordinator.lost = false;
     coordination.preparable = false;
-    conn.writer = null;
 }
 
 /// Whether the call comes from a function or table that a running statement
 /// calls, so that it returns before that statement does.
 fn inStatement(coordination: *const Coordination) bool {
     return coordination.coordinator.depth != 0;
+}
+
+/// A query that started beside one left open by an ended transaction reads as
+/// that one does. If another handle had committed since, no transaction of a
+/// writer may take that read over (#893): alone, its begin would fail too.
+fn refuseOldRead(conn: *const Conn) sqlite.Error!void {
+    if (conn.role == .writer and conn.views_old and !mutated("old-read-adopted")) return error.Conflict;
 }
 
 /// Hand a query's open read to the caller. False when there is none (a
@@ -1999,12 +2035,14 @@ fn adoptStatementRead(conn: *Conn) bool {
 
 fn prepareCommit(context: *anyopaque, release: ?[:0]const u8) sqlite.Error!void {
     const conn = connFrom(context);
-    if (coordinationFrom(context).conflicted) return error.Conflict;
+    if (coordinationFrom(context).coordinator.conflicted) return error.Conflict;
     // The open transaction is a query's own read, not the caller's: as
     // without CWAL, there is no transaction to commit. A savepoint within
     // the query (`savepoint`) commits nothing: what was written in it is
     // committed as the query's other writes are (`commitStatements`).
     if (inQueryRead(conn)) return if (release != null and inStatement(coordinationFrom(context))) {} else error.SqliteError;
+    // Nor has the caller one beside an open write, whose markers stay (#855).
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) != 0 and !mutated("markers-cleared-without-transaction")) return;
     if (conn.role != .writer) return;
     // A release inside the transaction commits nothing: its markers would
     // be rewritten by the commit that ends it (#303). SQLite's own list of
@@ -2095,39 +2133,33 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict, .moved => error.Conflict,
-        .busy, .held => error.Busy,
+        .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
 }
 
-/// A statement failed with `Conflict`. In the caller's transaction, end it
-/// now, savepoints and all (SQLite keeps a transaction open after a refused
-/// write; a refused commit has already rolled back), and fail every later
-/// statement with `Conflict` until the caller's `rollback`, so no statement
-/// runs in autocommit mode believing it is in that transaction. A statement
-/// in autocommit mode was its own transaction: nothing is left.
-fn onConflict(context: *anyopaque, in_transaction: bool) void {
+/// Whether this protocol or change tracking has refused a commit since the
+/// last call.
+fn refusedCommit(context: *anyopaque) bool {
+    const conn = connFrom(context);
+    defer conn.commit_vetoed = false;
+    return conn.commit_vetoed;
+}
+
+fn rolledBack(context: *anyopaque, lost: bool) void {
     const coordination = coordinationFrom(context);
     const conn = coordination.conn;
-    if (!in_transaction) return;
     conn.statement_read = null;
-    conn.rollbackOpen();
-    coordination.coordinator.lost = false;
+    conn.endStatement();
     conn.endCommit();
-    coordination.conflicted = true;
-}
-
-fn rollback(context: *anyopaque) bool {
-    const coordination = coordinationFrom(context);
-    if (!coordination.conflicted) return false;
-    coordination.conflicted = false;
-    return true;
-}
-
-fn conflicted(context: *anyopaque) bool {
-    return coordinationFrom(context).conflicted;
+    coordination.coordinator.lost = false;
+    coordination.coordinator.wrote = false;
+    // `prepareTransaction` still says that this one was lost.
+    if (lost) return;
+    coordination.preparable = false;
+    conn.undoFailedCommit();
 }
 
 fn setBusyTimeout(context: *anyopaque, milliseconds: u32) void {
@@ -2154,15 +2186,35 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
 /// waiting would not clear it (`Conn.refusalCode`). The fence is recovered
 /// now, outside any transaction, as a begin recovers a fence it finds
 /// (`Conn.beginLoop`), within the busy timeout, and the statement runs
-/// again: the peer's death is no `Busy` of its own.
+/// again: the peer's death is no `Busy` of its own. Nor is the hold it left
+/// by dying after it had recorded a prepared transaction's outcome (#833):
+/// that one is released also for a statement inside a transaction.
 fn recoverStatement(context: *anyopaque, tries: u8) bool {
     const conn = connFrom(context);
-    if (conn.refused == .moved) return conn.restartStatement(tries);
-    if (conn.role != .writer or conn.refused != .fenced or tries > 8) return false;
+    const inside = sqlite.c.sqlite3_get_autocommit(conn.db) == 0;
+    if (conn.refused == .moved and !inside) return conn.restartStatement(tries);
+    if (conn.refused == .held and conn.held_members != 0) {
+        if (tries <= 8 and conn.releaseRefused()) return true;
+        // The refusal's own message again.
+        _ = sqlite.c.sqlite3_set_errmsg(conn.db, sqlite.c.SQLITE_LOCKED, null);
+        return false;
+    }
+    if (inside) return false;
+    if (conn.role != .writer or (conn.refused != .fenced and conn.refused != .peer_fence) or tries > 8) return false;
     if (mutated("no-statement-fence-recovery")) return false;
+    // A schema change that met the fence of a commit elsewhere (#546).
+    if (conn.refused == .peer_fence) {
+        if (!conn.recoverPeerNow()) return false;
+        conn.refused = .none;
+        return true;
+    }
     conn.recoverFence(conn.fenced_member) catch return false;
     conn.refused = .none;
     return true;
+}
+
+fn readsUnfinished(context: *anyopaque) bool {
+    return connFrom(context).undoUnfinishedRead();
 }
 
 /// The lock gate refused a member outside the open transaction's declared
@@ -2176,12 +2228,21 @@ fn deniedReason(context: *anyopaque) ?[:0]const u8 {
     return connFrom(context).takeDeniedReason();
 }
 
+fn readsSchema(context: *anyopaque, schema: []const u8) void {
+    connFrom(context).readsSchema(schema);
+}
+
+fn countReads(context: *anyopaque, on: bool) void {
+    connFrom(context).counts_reads = on;
+}
+
 fn setAuthorizer(context: *anyopaque, callback: ?sqlite.Authorizer, user: ?*anyopaque) void {
     connFrom(context).setInnerAuthorizer(callback, user);
 }
 
 fn destroyCoordinator(value: ?*anyopaque) callconv(.c) void {
     const coordinator: *sqlite.Coordinator = @ptrCast(@alignCast(value.?));
+    sqlite.freeCoordinator(coordinator);
     allocator.destroy(@as(*Coordination, @fieldParentPtr("coordinator", coordinator)));
 }
 
@@ -2212,6 +2273,13 @@ pub fn isStandby(conn: *Conn) bool {
 /// (`Database.beginPreparable`).
 pub fn markPreparable(db: *sqlite.Database) void {
     if (coordinationOf(db)) |coordination| coordination.preparable = true;
+}
+
+/// Before a preparable transaction that reads `members`: the hold of a
+/// decided one that wrote them would refuse its prepare (#833).
+pub fn releaseDecided(conn: *Conn, members: u32) void {
+    if (!available) unreachable;
+    _ = conn.releaseDecided(members);
 }
 
 /// Whether the last transaction begun is one `markPreparable` marked. It
@@ -2394,7 +2462,8 @@ fn readFileSlots(main_path: [:0]const u8) Error!u32 {
     defer db.deinit();
     var slots: u32 = 0;
     if (try tableExists(&db, "_zova_bound_stores")) {
-        var stmt = try db.prepare("select slot from _zova_bound_stores");
+        // The rows that `readMembers` would read.
+        var stmt = try db.prepare("select slot from _zova_bound_stores not indexed");
         defer stmt.deinit();
         while (try stmt.step() == .row) slots |= try slotBit(stmt.columnInt64(0));
     }
@@ -2516,7 +2585,7 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
     try store.exec("pragma synchronous=FULL");
     try store.exec("begin immediate");
     {
-        errdefer store.exec("rollback") catch {};
+        errdefer store.rollback() catch {};
         try store.exec("create table if not exists _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)");
         try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
         try store.exec("create table if not exists _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid");
@@ -2726,9 +2795,9 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
     const found = conn.claimedOrphan(slot, path) catch |err| return mapError(err);
     // `prepareStore` left the marker at 0. A store that was bound before
     // still has that binding's id, so only the record can tell.
-    const unbound = !found.frames and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
+    const unbound = !found.commits and !found.other and (found.ours or (found.seen.marker.txn == 0 and found.seen.binding == null));
     if (!unbound) {
-        if (!(found.ours and found.frames)) return protectedElsewhere(path);
+        if (!(found.ours and found.commits)) return protectedElsewhere(path);
         filesystem.setDetail(error.BoundStoreInvalid, "{s} was a store of this database, which no longer lists it, and {s}" ++ hidden_wal_suffix ++ " has commits that are not in the file yet, as after an interrupted unbind that was given up while the file was not there; nothing was changed. No command of this version can finish it: keep both files", .{ path, std.fs.path.basename(path) });
         return error.BoundStoreInvalid;
     }
@@ -2738,6 +2807,7 @@ fn repairOrphan(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype) Er
         try checkIdentity(&store, path, identity);
     }
     conn.recordClaim(slot, path) catch |err| return mapError(err);
+    conn.dropLeftovers(path) catch |err| return mapError(err);
     protect.unprotect(path, null) catch |err| return mapProtectError(err);
 }
 
@@ -3465,6 +3535,7 @@ fn execPrint(db: *sqlite.Database, comptime fmt: []const u8, args: anytype) Erro
 ///
 /// A crash before step 4's checkpoint leaves a plain set; one between its
 /// commit and checkpoint is finished by the next open (`finishEnable`).
+// badbox-ignore zig/statement-prepare-inside-loop: another PRAGMA for each store, once
 pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     for (schemas) |schema| {
@@ -3493,7 +3564,7 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
 
     try db.exec("begin immediate");
     {
-        errdefer db.exec("rollback") catch {};
+        errdefer db.rollback() catch {};
         try setAttachedMetadataValue(db, "main", commit_protocol.meta_key, commit_protocol.cwal_value);
         try db.exec("commit");
     }
@@ -3501,7 +3572,7 @@ pub fn enable(db: *sqlite.Database, schemas: []const [:0]const u8) Error!void {
 
     for (schemas) |schema| {
         try db.exec("begin immediate");
-        errdefer db.exec("rollback") catch {};
+        errdefer db.rollback() catch {};
         try execPrint(db, "create table if not exists {s}._zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)", .{schema});
         try execPrint(db, "insert or ignore into {s}._zova_cwal_marker values (0, 0, 0)", .{schema});
         if (std.mem.eql(u8, schema, "main")) try db.exec("insert or ignore into main._zova_cwal_marker values (1, 0, 0)");
@@ -4035,6 +4106,7 @@ const OverrideRow = enum {
     its_path,
 };
 
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside the engine's begin, as `resolveMembers` does
 fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: *const node_state.Override) Error!OverrideRow {
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
@@ -4048,11 +4120,11 @@ fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: 
     if (rc != sqlite.c.SQLITE_ROW) return error.SqliteError;
     const row: store_routing.Row = .{
         .slot = o.slot,
-        .role = columnText(statement, 0),
-        .name = columnText(statement, 1),
-        .store_id = columnText(statement, 2),
-        .bound_set_id = columnText(statement, 3),
-        .path = columnText(statement, 4),
+        .role = columnText(statement, 0) catch return error.NoMemory,
+        .name = columnText(statement, 1) catch return error.NoMemory,
+        .store_id = columnText(statement, 2) catch return error.NoMemory,
+        .bound_set_id = columnText(statement, 3) catch return error.NoMemory,
+        .path = columnText(statement, 4) catch return error.NoMemory,
     };
     if (!store_routing.keyMatches(o, row)) return .none;
     var path_buffer: [max_path_bytes]u8 = undefined;
@@ -4408,7 +4480,8 @@ fn optionalIdEql(a: ?node_state.Id, b: ?node_state.Id) bool {
 }
 
 /// Start a new source history on the replication-enabled set this writer
-/// handle has open, while no other handle has it open (`Busy` otherwise),
+/// handle has open, while no other handle has it open (`Busy` otherwise, and
+/// beside a query left open since this handle prepared a transaction),
 /// outside a transaction (F10). Main is not written (#402). Outstanding
 /// prepared transactions keep their holds and votes (#489): each one's
 /// file moves through its stores' identities at incarnation 0 into the
@@ -4446,6 +4519,11 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
     if (conn.role != .writer) return error.ReadOnly;
     if (conn.repl == null) return error.Misuse;
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
+    // The members could not be compared: SQLite reads them as prepared (#858).
+    if (conn.ownPrepares() != 0 and !mutated("remint-own-prepare")) {
+        filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is; the history cannot be re-minted until the query ends", .{});
+        return error.Busy;
+    }
     try payOwedTranslation(conn);
     // Writes no held member, and a write of one is still refused.
     const held = if (mutated("remint-hold-alone-plain")) conn.holdAlone() else conn.holdAloneOverPrepares();
@@ -4623,6 +4701,17 @@ pub fn readEnvelope(conn: *Conn, out_allocator: std.mem.Allocator, history_id: [
     if (conn.repl == null) return error.Misuse;
     if (k == 0) return error.InvalidArgument;
     return conn.replReadEnvelope(out_allocator, history_id, k) catch |err| mapError(err);
+}
+
+/// Refuse a copy of the set beside a query that was open when this handle
+/// prepared a transaction and still is. SQLite reads the set as prepared
+/// until then, also for a query that began later, and the copy would take
+/// rows that nobody has decided yet (#868).
+pub fn refuseCopyOfOwnPrepare(conn: *Conn) Error!void {
+    if (!available) unreachable;
+    if (conn.ownPrepares() == 0 or mutated("copy-own-prepare")) return;
+    filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is, or one that began beside it; the set cannot be copied until those queries end", .{});
+    return error.Busy;
 }
 
 pub const HistoryPosition = struct { history_id: [16]u8, k: u64 };

@@ -21,7 +21,13 @@ import (
 // the set, in any process and also after a crash, then resolves it with
 // ResolvePrepared.
 //
-// A failed prepare was rolled back. StatusInvalidArgument, StatusMisuse,
+// While a query is open on the handle, a prepare fails with
+// StatusObjectTransactionActive: nothing was prepared or changed, and the
+// transaction is still open. End the query (a statement that has not returned
+// its last row, RETURNING rows that are not all read, an object reader) and
+// prepare again, or roll back.
+//
+// Any other failed prepare was rolled back. StatusInvalidArgument, StatusMisuse,
 // StatusReadOnly, StatusBusy, StatusConflict, StatusPreparedIDInUse and
 // StatusReplicationStandby mean nothing was prepared (IsDefinitelyNotPrepared). Any other error may follow a prepare
 // that became durable: ask PreparedOutcome (from a new handle if this one
@@ -161,7 +167,9 @@ type PreparedTransaction struct {
 }
 
 // IsDefinitelyNotPrepared reports whether a PrepareTransaction error means
-// that nothing was prepared. When false, the transaction may be prepared:
+// that nothing was prepared. StatusObjectTransactionActive also means that the
+// transaction is still open: end the open query and prepare again, or roll
+// back. When false, the transaction may be prepared:
 // ask PreparedOutcome. It speaks only about the attempt that returned err:
 // repeating an uncertain prepare returns StatusMisuse, although the first
 // attempt may be durable. Pass it no other call's error: StatusBusy from
@@ -173,7 +181,7 @@ func IsDefinitelyNotPrepared(err error) bool {
 	}
 	switch zerr.Status {
 	case StatusInvalidArgument, StatusMisuse, StatusReadOnly, StatusBusy, StatusConflict,
-		StatusPreparedIDInUse, StatusReplicationStandby:
+		StatusObjectTransactionActive, StatusPreparedIDInUse, StatusReplicationStandby:
 		return true
 	}
 	return false
@@ -234,8 +242,11 @@ func (db *DB) BeginPreparable(scope PreparableScope) error {
 	})
 }
 
-// PrepareTransaction prepares the open preparable transaction as xid; the
-// transaction ends whatever the result. See IsDefinitelyNotPrepared.
+// PrepareTransaction prepares the open preparable transaction as xid. The
+// transaction ends whatever the result, except for
+// StatusObjectTransactionActive: a query is open on this handle, nothing
+// changed, and the call can be repeated once the query has ended. See
+// IsDefinitelyNotPrepared.
 //
 // It returns the prepare's replication token. A prepare never fails because
 // of its token. An *UnknownCodeError means that a newer native library

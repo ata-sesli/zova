@@ -372,7 +372,10 @@ export class Database {
     callNative(() => this.#native.backupTo(destination, verify, storeFiles));
   }
 
-  /** `storeFiles` works as in `backupTo`. */
+  /**
+   * `storeFiles` works as in `backupTo`. Neither a prepared transaction nor
+   * another handle's write stops it.
+   */
   compactTo(destination: string, verify = true, storeFiles = false): void {
     callNative(() => this.#native.compactTo(destination, verify, storeFiles));
   }
@@ -494,7 +497,10 @@ export class Database {
    * Read the changes after `cursor` (unset: after the consumer's acknowledged
    * revision) in one snapshot: the open transaction's, or a read transaction
    * of its own. A cursor from before an untrack and track, a reset or a new
-   * registration throws `ZOVA_TRACKING_INCARNATION_CHANGED`.
+   * registration throws `ZOVA_TRACKING_INCARNATION_CHANGED`. In an open
+   * transaction that changed tracked rows, a failure such as a disk error can
+   * end that transaction: then every call throws `ZOVA_CONFLICT` until
+   * `rollback()`.
    */
   readTrackingPage(
     table: string,
@@ -611,10 +617,16 @@ export class Database {
 
   /**
    * Alpha (#410): prepare the open preparable transaction as `xid` (16
-   * bytes); the transaction ends whatever the result, with one exception: an
-   * `xid` that is not 16 bytes throws `ZOVA_INVALID_ARGUMENT` before the
-   * native call. Nothing was prepared and the transaction is still open: roll
-   * it back. An error for which
+   * bytes). The transaction ends whatever the result, with two exceptions,
+   * after which nothing was prepared and the transaction is still open:
+   *
+   * - `ZOVA_OBJECT_TRANSACTION_ACTIVE`: a query is open on this handle, such as
+   *   a statement whose rows are not all read, or an object reader. End it and
+   *   prepare again, or roll back.
+   * - An `xid` that is not 16 bytes throws `ZOVA_INVALID_ARGUMENT` before the
+   *   native call. Roll back.
+   *
+   * An error for which
    * `isDefinitelyNotPrepared` is false may follow a durable prepare: ask
    * `preparedOutcome(xid)`.
    *

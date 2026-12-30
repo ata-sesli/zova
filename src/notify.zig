@@ -1,7 +1,8 @@
 //! Same-process app notifications for Zova.
 //!
 //! Notifications are explicit and in-memory. They are queued on subscriptions
-//! only after the surrounding Zova transaction/savepoint scope commits.
+//! only after the surrounding Zova transaction/savepoint scope commits, or
+//! the statement that writes outside a transaction.
 //!
 //! A `Hub` belongs to one handle and holds that handle's pending scopes. The
 //! subscriptions live in a `Subscriptions` set: a standalone handle's hub owns
@@ -380,10 +381,22 @@ pub const Subscriptions = struct {
     }
 };
 
+/// A notification from inside a statement that writes outside a transaction.
+const Held = struct {
+    notification: Notification,
+    /// The statement. Null once it has ended without an error: only what
+    /// undoes everything still takes this back (#879).
+    write: ?*c.sqlite3_stmt,
+};
+
 pub const Hub = struct {
     allocator: std.mem.Allocator,
     scopes: std.ArrayList(PendingScope) = .empty,
+    /// Not in a scope: a transaction may begin while the write has rows left.
+    held: std.ArrayList(Held) = .empty,
     sqlite_handle: ?*c.sqlite3 = null,
+    /// SQL text began the open transaction.
+    begun_by_text: bool = false,
     own: Subscriptions,
     /// Set on the handles of a pool: the pool's subscriptions, used instead
     /// of `own`. The pool outlives its handles.
@@ -397,6 +410,8 @@ pub const Hub = struct {
 
     pub fn deinit(self: *Hub) void {
         self.own.deinit();
+        self.dropHeld(null);
+        self.held.deinit(self.allocator);
         for (self.scopes.items) |*scope| {
             scope.deinit(self.allocator);
         }
@@ -414,6 +429,13 @@ pub const Hub = struct {
     }
 
     pub fn notify(self: *Hub, channel: []const u8, payload: []const u8) Error!void {
+        if (self.sqlite_handle) |handle| {
+            // The transaction that the message belongs to is gone (#845).
+            if (sqlite.transactionGone(handle)) return error.Conflict;
+            // A transaction whose end decides about the message, but which
+            // has no scope to hold it (#852).
+            if (self.begun_by_text and self.scopes.items.len == 0 and inCallerTransaction(handle)) return error.InvalidArgument;
+        }
         try validateChannel(channel);
         try validatePayload(payload);
 
@@ -422,6 +444,9 @@ pub const Hub = struct {
 
         if (self.scopes.items.len > 0) {
             try self.scopes.items[self.scopes.items.len - 1].notifications.append(self.allocator, notification);
+        } else if (if (self.sqlite_handle) |handle| sqlite.runningWrite(handle) else null) |write| {
+            try self.held.append(self.allocator, .{ .notification = notification, .write = write });
+            _ = sqlite.holding.fetchAdd(1, .monotonic);
         } else {
             try self.subscriptions().deliver(notification);
             notification.deinit(self.allocator);
@@ -430,13 +455,15 @@ pub const Hub = struct {
 
     pub fn notifyFromSql(self: *Hub, channel: []const u8, payload: []const u8) Error!void {
         if (self.scopes.items.len == 0) {
-            if (self.sqlite_handle) |handle| {
-                // A CWAL query's own read transaction is not the caller's:
-                // as in autocommit mode, the notification is delivered now.
-                if (c.sqlite3_get_autocommit(handle) == 0 and !sqlite.inStatementRead(handle)) return error.InvalidArgument;
-            }
+            if (self.sqlite_handle) |handle| if (!sqlite.transactionGone(handle) and inCallerTransaction(handle)) return error.InvalidArgument;
         }
         try self.notify(channel, payload);
+    }
+
+    /// A CWAL query's own read transaction is not the caller's: as in
+    /// autocommit mode, a notification is delivered at once.
+    fn inCallerTransaction(handle: *c.sqlite3) bool {
+        return c.sqlite3_get_autocommit(handle) == 0 and !sqlite.inStatementRead(handle);
     }
 
     /// A transaction has begun: the innermost scope takes its notifications
@@ -445,6 +472,7 @@ pub const Hub = struct {
         // A transaction that ended where no statement of Zova's ran, on the
         // raw SQLite handle, is not known to have committed.
         self.clearScopes();
+        self.begun_by_text = false;
         try self.scopes.append(self.allocator, .{});
     }
 
@@ -461,6 +489,8 @@ pub const Hub = struct {
     }
 
     pub fn commit(self: *Hub) void {
+        self.begun_by_text = false;
+        self.deliverHeld();
         if (self.scopes.items.len == 0) return;
 
         for (self.scopes.items) |*scope| {
@@ -471,7 +501,44 @@ pub const Hub = struct {
     }
 
     pub fn rollback(self: *Hub) void {
+        self.begun_by_text = false;
+        self.dropHeld(null);
         self.clearScopes();
+    }
+
+    fn deliverHeld(self: *Hub) void {
+        for (self.held.items) |*held| self.subscriptions().deliverBestEffort((&held.notification)[0..1]);
+        self.dropHeld(null);
+    }
+
+    /// Drop what `write` holds, or all.
+    fn dropHeld(self: *Hub, write: ?*c.sqlite3_stmt) void {
+        if (self.held.items.len == 0) return;
+        var kept: usize = 0;
+        for (self.held.items) |*held| {
+            if (write != null and held.write != write) {
+                self.held.items[kept] = held.*;
+                kept += 1;
+            } else held.notification.deinit(self.allocator);
+        }
+        _ = sqlite.holding.fetchSub(self.held.items.len - kept, .monotonic);
+        self.held.items.len = kept;
+    }
+
+    fn observedStatement(context: *anyopaque, statement: *c.sqlite3_stmt, after: sqlite.AfterStatement) void {
+        const self = fromContext(context);
+        switch (after.own) {
+            .open => {},
+            .ended => for (self.held.items) |*held| {
+                if (held.write == statement) held.write = if (@import("database/cwal_set.zig").mutated("ended-write-handed-over")) sqlite.runningWrite(c.sqlite3_db_handle(statement).?) else null;
+            },
+            .undone => self.dropHeld(statement),
+        }
+        switch (after.all) {
+            .open => {},
+            .saved => self.deliverHeld(),
+            .undone => self.dropHeld(null),
+        }
     }
 
     fn savepoint(self: *Hub, name: []const u8) Error!void {
@@ -561,13 +628,19 @@ pub const Hub = struct {
     }
 
     fn observedFollowing(context: *anyopaque) bool {
-        return fromContext(context).following();
+        const self = fromContext(context);
+        return self.following() or self.held.items.len > 0 or self.begun_by_text;
+    }
+
+    fn observedStart(context: *anyopaque) void {
+        fromContext(context).begun_by_text = true;
     }
 
     /// Allocates all that `observedSavepoint` needs, so that a statement
     /// that has run is always followed.
     fn observedBeforeSavepoint(context: *anyopaque, statement: sqlite.SavepointStatement) sqlite.Error!void {
         const self = fromContext(context);
+        if (!self.following()) return;
         (switch (statement) {
             .savepoint => |name| self.savepoint(name),
             .release => |name| self.prepareReleaseSavepoint(name),
@@ -577,6 +650,7 @@ pub const Hub = struct {
 
     fn observedSavepoint(context: *anyopaque, statement: sqlite.SavepointStatement, succeeded: bool) void {
         const self = fromContext(context);
+        if (!self.following()) return;
         switch (statement) {
             .savepoint => if (!succeeded) {
                 var scope = self.scopes.pop().?;
@@ -615,10 +689,12 @@ pub fn registerSql(db: *sqlite.Database, hub: *Hub) sqlite.Error!void {
     hub.sqlite_handle = db.handle;
     hub.observer = .{
         .context = hub,
+        .started = Hub.observedStart,
         .following = Hub.observedFollowing,
         .before_savepoint = Hub.observedBeforeSavepoint,
         .after_savepoint = Hub.observedSavepoint,
         .ended = Hub.observedEnd,
+        .after_statement = Hub.observedStatement,
     };
     const flags = c.SQLITE_UTF8;
     const rc = c.sqlite3_create_function_v2(
@@ -667,6 +743,8 @@ fn zovaNotifyFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_v
 
     hub.notifyFromSql(channel, payload) catch |err| {
         resultError(context, errorMessage(err));
+        // The query's step fails with `Conflict` too (`connectionError`).
+        if (err == error.Conflict) c.sqlite3_result_error_code(context, c.SQLITE_BUSY_SNAPSHOT);
         return;
     };
     c.sqlite3_result_int(context, 1);
@@ -687,6 +765,7 @@ fn errorMessage(err: anyerror) [:0]const u8 {
     return switch (err) {
         error.InvalidArgument => "invalid notification channel or payload",
         error.OutOfMemory => "out of memory",
+        error.Conflict => "the transaction is gone after a conflict or a failed call: roll back and retry",
         else => "zova notify failed",
     };
 }

@@ -20,6 +20,83 @@ rule zig/swallowed-commit-error for zig {
   }
 }
 
+# #839: SQLite forgets the savepoint of a write that is still open when a BEGIN
+# runs, and a later failed statement undid rows that were already written.
+rule zig/raw-begin for zig {
+  summary "A transaction starts with sqlite3_exec"
+  find code(callee, db, sql) `callee(db, sql, null, null, null)`
+  where text(callee) matches "(^|\\.)sqlite3_exec$"
+  where text(sql) matches "(?i)^\"\\s*begin\\b"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Beside an open write this loses that write's savepoint; use begin(), Conn.exec or zova_exec"
+    evidence "transactions started with sqlite3_exec"
+  }
+}
+
+# #841, #859: a rollback that runs beside an open or waiting write has to tell
+# it, or it reports rows as saved that are gone.
+rule zig/raw-rollback for zig {
+  summary "A rollback runs with sqlite3_exec"
+  find code(callee, db, sql) `callee(db, sql, null, null, null)`
+  where text(callee) matches "(^|\\.)sqlite3_exec$"
+  where text(sql) matches "(?i)^\"\\s*rollback\\s*;?\\s*\"$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Open writes, the owner of the transaction and notifications are not told; use loseAll or Database.rollback"
+    evidence "rollbacks run with sqlite3_exec"
+  }
+}
+
+# #866: a commit that Zova refused had rolled back the caller's transaction, and
+# only its own error said so: the next writes were saved one by one.
+rule zig/refused-commit-returned for zig {
+  summary "The refusal of a commit is returned as it is"
+  find code(callee, args...) `try callee(args)`
+  where text(callee) matches "\\.prepare_commit$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "If the transaction is gone, what follows must wait for the caller's rollback; return Before.commitFailed"
+    evidence "refused commits returned with try"
+  }
+}
+
+# #854: the read of a query that had ended was kept for whatever statement was
+# still open, an R-Tree's own among them, which never ends.
+rule zig/read-kept-for-any-statement for zig {
+  summary "A query's read is kept for any open statement"
+  find code(conn) `conn.openStatement()`
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The statement may be one that SQLite keeps for itself; use sqlite.openStatement, which knows the caller's"
+    evidence "reads kept for any open statement"
+  }
+}
+
+# #837: a cleanup ran `rollback` as SQL text and dropped its error. An interrupt
+# stops that statement too, and the transaction stayed open.
+rule zig/swallowed-rollback-statement for zig {
+  summary "A rollback runs as SQL text and its error is dropped"
+  find code(attempt, handler) `attempt catch handler`
+  where text(attempt) matches "(?i)\"\\s*rollback\\b"
+  where text(handler) matches "^\\{\\s*\\}$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "An interrupt or a failed allocation leaves the transaction open; use rollback(), undoSavepoint or rollBackAll"
+    evidence "rollback statements whose error is dropped"
+  }
+}
+
 # #660: the store list was refreshed only on a CWAL set. On other databases the
 # function returned at once, and a handle went on using tables that had moved.
 rule zig/silent-return-without-cwal for zig {
@@ -578,6 +655,198 @@ rule zig/images-keep-schema for zig {
   }
 }
 
+# #851: SQLite passes -1 to xRollbackTo for the savepoint that began the
+# transaction. Converted to an unsigned level, it stopped the program.
+rule zig/savepoint-level-unsigned for zig {
+  summary "A savepoint level from SQLite is converted to an unsigned number"
+  find code(callee, gpa, level) `callee(gpa, level)`
+  where text(callee) matches "\\brollbackTo$"
+  where text(level) matches "^@intCast"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The level is -1 for the savepoint that began the transaction; pass it signed and undo everything"
+    evidence "rollbacks to a converted level"
+  }
+}
+
+# #849: a call ran statements on SQLite itself inside the caller's transaction. A
+# disk error in one ended the transaction, the files stayed reserved, and the
+# caller's next write was saved alone.
+rule zig/raw-call-drops-transaction for zig {
+  summary "A raw statement in the caller's transaction, and no look at whether it ended"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwal_set\\.recordedOutcome|acc\\.flushPending)$"
+  where group lacks any {
+    code(db, open) `db.afterRaw(open)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "If the statement ends the caller's transaction, what follows is saved without what came before; take `beforeRaw` first and call `afterRaw` on an error"
+    evidence "a raw call without `afterRaw`"
+  }
+}
+
+# A begin ran out of memory beside open writes: they said that they were lost, and
+# the messages of their rows were delivered.
+rule zig/writes-lost-untold for zig {
+  summary "Open writes marked as lost, and nothing that drops their messages"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "^zova_writes_lost$"
+  where group lacks any {
+    code(o, x...) `o.ended(x)`
+    code(h, w) `settle(h, w)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The messages of rows that are gone would still arrive; tell the observer (`observer.ended`), or say who does"
+    evidence "open writes marked as lost"
+  }
+}
+
+# #868: a copy of an open set, made while a query from before a prepare is
+# open on the handle, held rows of the prepared transaction.
+rule zig/copy-with-undecided-rows for zig {
+  summary "An open handle copies its set without looking for an own prepare"
+  find code(callee, path, kind) `callee(path, kind)`
+  where text(callee) matches "^\\.init$"
+  where text(kind) matches "^\\.copy$"
+  where group lacks any {
+    code(db) `db.refuseUndecidedCopy()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The copy can hold rows of a prepared transaction that is not decided; call `refuseUndecidedCopy` before it"
+    evidence "copies that ignore an own prepare"
+  }
+}
+
+# #872: Zova's trigram functions gave SQLite only the text of an error, and the
+# caller got `SqliteError` for `Busy`, `Conflict` and `Interrupt`.
+rule zig/function-error-dropped for zig {
+  summary "An SQL function of Zova's reports an error of Zova's as text only"
+  find code(callee, target, err) `callee(target, errorMessage(err))`
+  where text(callee) matches "^(resultError|setCursorError)$"
+  where group lacks any {
+    code(h, e, m) `sqlite.functionFailed(h, e, m)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The caller can't tell that it only has to retry or roll back; call `sqlite.functionFailed` too"
+    evidence "errors passed on as text"
+  }
+}
+
+# #873: a blob opened in a lost transaction read newer data than the
+# transaction had, where every statement returns `Conflict`.
+rule zig/blob-opened-unchecked for zig {
+  summary "A blob is opened without looking whether the transaction is lost"
+  find code(db, s, t, column, row, flags, out) `c.sqlite3_blob_open(db, s, t, column, row, flags, out)`
+  where group lacks any {
+    code(d) `d.conflicted()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "SQLite opens it outside the lost transaction; return `Conflict` if `conflicted()`"
+    evidence "blobs opened unchecked"
+  }
+}
+
+# #876: `compactTo` ran this pragma on the source, which takes the write lock
+# of main: a prepared transaction or another handle's write refused the copy.
+rule zig/source-mode-written for zig {
+  summary "A copy writes the auto_vacuum mode of its source"
+  find code(db, sql) `db.exec(sql)`
+  where text(db) matches "^self(\\.sqlite_db)?$"
+  where text(sql) matches "(?i)^\"\\s*pragma\\s+[a-z.]*auto_vacuum\\s*="
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Running the pragma locks and writes main; prepare it only, or run it on the copy"
+    evidence "pragmas run on the source"
+  }
+}
+
+# #871: SQLite kept a read open after a failed statement rolled back a write to
+# an R-Tree table, and the next query read old rows.
+rule zig/statement-end-keeps-read for zig {
+  summary "`Statement` steps or resets SQLite's statement without ending a read that SQLite kept"
+  find code(callee) `callee(self.handle)`
+  where text(callee) matches "^c\\.sqlite3_(step|reset)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "After a failure the next query can read an old snapshot; use `stepRaw` or `resetRaw`"
+    evidence "a raw step or reset"
+  }
+}
+
+# #884: a prepare held only the members that its transaction declared as a
+# read. One declared as a write and never written was free, and another handle
+# changed it before the decision.
+rule zig/unwritten-member-not-held for zig {
+  summary "A footprint leaves out the members declared as a write and not written"
+  find code(declared, written) `declared & ~written`
+  where text(declared) matches "\\bdecl_r\\)?$"
+  where group lacks any {
+    code(conn) `conn.decl_w`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Say what holds for `decl_w & ~w`: a prepare must hold those members too"
+    evidence "footprints of the declared reads alone"
+  }
+}
+
+# #887: a query left open across a prepare went on reading the prepared pages,
+# and wrong rows once a later commit replaced them.
+rule zig/prepare-beside-query for zig {
+  summary "A transaction is prepared without looking for an open query"
+  find code(conn, xid) `cwal_set.prepare(conn, xid)`
+  where group lacks any {
+    code(db) `db.queryOpen()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A query that is open across the prepare reads undecided and then wrong rows; refuse the prepare while `queryOpen` says there is one"
+    evidence "prepares that ignore an open query"
+  }
+}
+
+# #893: `begin` beside a second query took over a read that was older than
+# another handle's commit, and its first write failed instead of the begin.
+rule zig/old-read-adopted for zig {
+  summary "A transaction takes over a query's read without looking whether it is outdated"
+  find code(conn) `adoptStatementRead(conn)`
+  where group lacks any {
+    code(c) `refuseOldRead(c)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "The read can be older than another handle's commit; call `refuseOldRead` before it"
+    evidence "reads taken over unchecked"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -586,6 +855,46 @@ test zig/swallowed-commit-error "reports commits whose error is dropped" {
   }
 }
 test zig/swallowed-commit-error "accepts a returned error and savepoint cleanup" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-begin "reports a transaction that sqlite3_exec starts" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-begin "accepts Zova's own begin" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-rollback "reports a rollback that sqlite3_exec runs" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-rollback "accepts Zova's own rollback" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/refused-commit-returned "reports a refused commit that is only returned" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/refused-commit-returned "accepts one that looks at what is lost" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/read-kept-for-any-statement "reports a read kept for any statement" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/read-kept-for-any-statement "accepts a read kept for the caller's statement" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/swallowed-rollback-statement "reports a rollback whose error is dropped" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/swallowed-rollback-statement "accepts the rollback that nothing stops" {
   input "fixtures/good.zig"
   expect findings 0
 }
@@ -836,6 +1145,94 @@ test zig/images-keep-schema "reports images beside a schema that stays known" {
   expect findings 1
 }
 test zig/images-keep-schema "accepts images that make it unknown" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/savepoint-level-unsigned "reports a converted level" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/savepoint-level-unsigned "accepts a signed level" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-call-drops-transaction "reports raw calls that ignore the transaction" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/raw-call-drops-transaction "accepts raw calls that look at it" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/writes-lost-untold "reports lost writes that nobody hears of" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/writes-lost-untold "accepts lost writes that the observer hears of" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/copy-with-undecided-rows "reports a copy that ignores an own prepare" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/copy-with-undecided-rows "accepts a copy that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/function-error-dropped "reports functions that pass on only a text" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/function-error-dropped "accepts a function that names the error" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/blob-opened-unchecked "reports a blob opened in any transaction" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/blob-opened-unchecked "accepts one that looks for a lost one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/source-mode-written "reports a source whose mode is written" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/source-mode-written "accepts a pragma that is prepared, or runs on the copy" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/statement-end-keeps-read "reports a raw step and a raw reset" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/statement-end-keeps-read "accepts the wrappers" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unwritten-member-not-held "reports a footprint of the declared reads alone" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unwritten-member-not-held "accepts one that has the declared writes" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/prepare-beside-query "reports a prepare that ignores an open query" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/prepare-beside-query "accepts a prepare that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/old-read-adopted "reports a begin that ignores an outdated read" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/old-read-adopted "accepts a begin that looks for one" {
   input "fixtures/good.zig"
   expect findings 0
 }

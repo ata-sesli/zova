@@ -567,7 +567,9 @@ impl Database {
 
     /// Read the changes after `cursor` (`None`: after the consumer's
     /// acknowledged revision), in one snapshot: the open transaction's, or a
-    /// read transaction of its own.
+    /// read transaction of its own. In an open transaction that changed
+    /// tracked rows, a failure such as a disk error can end that transaction:
+    /// then every call returns `Conflict` until `rollback`.
     pub fn read_tracking_page(
         &mut self,
         table: &str,

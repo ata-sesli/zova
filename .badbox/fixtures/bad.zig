@@ -182,3 +182,87 @@ fn applyImages(conn: *Conn, images: []const Image) Error!void {
     if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
     for (images) |image| try conn.applyImage(image);
 }
+
+fn putHalf(db: *sqlite.Database) Error!void {
+    try db.exec("begin immediate");
+    errdefer db.exec("rollback") catch {};
+    try db.exec("insert into t values (1)");
+}
+
+fn undoLevel(acc: *Acc, allocator: std.mem.Allocator, level: c_int) void {
+    acc.rollbackTo(allocator, @intCast(level));
+}
+
+fn startRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "begin", null, null, null) == c.SQLITE_OK;
+}
+
+fn endRaw(db: *c.sqlite3) bool {
+    return c.sqlite3_exec(db, "rollback", null, null, null) == c.SQLITE_OK;
+}
+
+fn commitPlain(co: *Coordinator) Error!void {
+    try co.prepare_commit(co.context, null);
+}
+
+fn keepRead(conn: *Conn) void {
+    conn.statement_read = conn.openStatement();
+}
+
+fn recordedOutcomeUnseen(db: *Database, conn: *Conn, xid: [16]u8) Error!Outcome {
+    if (db.sqlite_db.conflicted()) return error.Conflict;
+    return cwal_set.recordedOutcome(conn, xid);
+}
+
+fn flushUnseen(self: *Tracker) Error!void {
+    self.acc.flushPending() catch return error.SqliteError;
+}
+
+fn loseUntold(handle: *c.sqlite3) void {
+    zova_writes_lost(handle);
+}
+
+fn copyOpenSet(self: *Database, path: [:0]const u8) Error!void {
+    var files: CopyFiles = try .init(path, .copy);
+    defer files.deinit();
+    try self.copySetPages(&files, true, null);
+}
+
+fn declaredFootprint(conn: *Conn, w: u32) u32 {
+    return conn.decl_r & ~w;
+}
+
+fn prepareBesideQuery(conn: *Conn, xid: Xid) !Token {
+    return cwal_set.prepare(conn, xid);
+}
+
+fn putEntry(context: *c.sqlite3_context, db: *Db) void {
+    put(db) catch |err| return resultError(context, errorMessage(err));
+}
+
+fn searchEntries(cursor: *Cursor, db: *Db) c_int {
+    find(db) catch |err| return setCursorError(cursor, errorMessage(err));
+    return c.SQLITE_OK;
+}
+
+fn openBlob(db: *Db, table: [*:0]const u8, row: i64) c_int {
+    var blob: ?*c.sqlite3_blob = null;
+    return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);
+}
+
+fn compactSource(self: *Db) Error!void {
+    try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
+}
+
+fn stepOnce(self: *Statement) c_int {
+    return c.sqlite3_step(self.handle);
+}
+
+fn endQuietly(self: *Statement) void {
+    _ = c.sqlite3_reset(self.handle);
+}
+
+fn beginOverRead(conn: *Conn) void {
+    _ = adoptStatementRead(conn);
+    conn.declare(null);
+}

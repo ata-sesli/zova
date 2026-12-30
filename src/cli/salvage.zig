@@ -20,6 +20,9 @@ const SalvageFinding = @import("types.zig").SalvageFinding;
 const SalvageFindings = @import("types.zig").SalvageFindings;
 const StoreUserSql = @import("types.zig").StoreUserSql;
 const freeStoreUserSql = @import("types.zig").freeStoreUserSql;
+const betweenReads = @import("common.zig").betweenReads;
+const holdsRead = @import("common.zig").holdsRead;
+const writeOneMomentText = @import("common.zig").writeOneMomentText;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
@@ -52,6 +55,7 @@ const salvageCommandUsageMessage = @import("parse.zig").salvageCommandUsageMessa
 const scalarU64 = @import("common.zig").scalarU64;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
+const usesCwal = @import("common.zig").usesCwal;
 const usageErrorFormat = @import("render.zig").usageErrorFormat;
 const writeDiagnosticIssueCountsJson = @import("render.zig").writeDiagnosticIssueCountsJson;
 const writeDiagnosticIssuesJson = @import("render.zig").writeDiagnosticIssuesJson;
@@ -67,6 +71,36 @@ const cwal_application_id = 0x5A435731;
 const ObjectPlace = StorePlace(zova.ObjectStoreView);
 const VectorPlace = StorePlace(zova.VectorStoreView);
 const GraphPlace = StorePlace(zova.GraphStoreView);
+
+/// One read of the source, from before the first check until the copy is
+/// done, so that the copy does not mix the states before and after another
+/// handle's commit (#848). A source that does not allow it is salvaged
+/// without, and the report says so (`one_moment`).
+const SourceRead = struct {
+    /// The files are read at one commit: with CWAL, or with one file.
+    whole: bool,
+
+    fn begin(source: *zova.Database) SourceRead {
+        source.sqlite_db.readOnWhenDropped();
+        source.begin() catch {};
+        return .{ .whole = usesCwal(source) or !hasBoundStore(source) };
+    }
+
+    fn end(_: SourceRead, source: *zova.Database) void {
+        if (holdsRead(source)) source.rollback() catch {};
+    }
+
+    fn oneMoment(self: SourceRead, source: *const zova.Database) bool {
+        return self.whole and holdsRead(source);
+    }
+};
+
+/// Also true when it cannot be told.
+fn hasBoundStore(db: *zova.Database) bool {
+    var list = db.prepare("select 1 from pragma_database_list where name not in ('main', 'temp')") catch return true;
+    defer list.deinit();
+    return (list.step() catch return true) == .row;
+}
 
 pub fn salvageCommand(
     ctx: CommandContext,
@@ -118,6 +152,8 @@ pub fn salvageCommand(
         break :open_salvage_db opened;
     };
     defer db.deinit();
+    const source_read = SourceRead.begin(&db);
+    defer source_read.end(&db);
 
     var damaged_stores: StoreSlots = .empty;
     if (salvageQuickCheck(allocator, &db, &damaged_stores)) |_| {} else |err| {
@@ -129,6 +165,7 @@ pub fn salvageCommand(
         defer summary.deinit(allocator);
         var plan = buildSalvagePlan(summary, report);
         defer plan.deinit(allocator);
+        plan.one_moment = source_read.oneMoment(&db);
         return if (parsed.dry_run)
             writeSalvageFailure(stderr, parsed.format, parsed.source_path, plan)
         else
@@ -141,6 +178,7 @@ pub fn salvageCommand(
         defer empty_summary.deinit(allocator);
         var plan = buildSalvagePlan(empty_summary, report);
         defer plan.deinit(allocator);
+        plan.one_moment = source_read.oneMoment(&db);
         return if (parsed.dry_run)
             writeSalvageFailure(stderr, parsed.format, parsed.source_path, plan)
         else
@@ -152,6 +190,7 @@ pub fn salvageCommand(
         const diagnostic_report = try diagnosticErrorReport(allocator, parsed.limit, .sqlite, "diagnostic_check", @errorName(err));
         var plan = buildSalvagePlan(summary, diagnostic_report);
         defer plan.deinit(allocator);
+        plan.one_moment = source_read.oneMoment(&db);
         return if (parsed.dry_run)
             writeSalvageFailure(stderr, parsed.format, parsed.source_path, plan)
         else
@@ -212,6 +251,7 @@ pub fn salvageCommand(
             return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path.?, err);
         };
         defer result.deinit(allocator);
+        result.plan.one_moment = source_read.oneMoment(&db);
 
         if (!result.destination_verified) {
             return writeSalvageExecutionFailure(stderr, parsed.format, parsed.source_path, parsed.destination_path.?, result.plan);
@@ -225,6 +265,7 @@ pub fn salvageCommand(
     }
 
     defer plan.deinit(allocator);
+    plan.one_moment = source_read.oneMoment(&db);
 
     const has_issues = plan.report.issue_count != 0;
     if (has_issues) {
@@ -390,6 +431,7 @@ fn writeSalvageDryRunText(writer: *std.Io.Writer, source_path: []const u8, plan:
     try writeStoreUserSqlText(writer, plan.store_user_sql, "recoverable");
     try writeLeftOutText(writer, plan.left_out);
     try writeFindingsText(writer, plan.findings);
+    try writeOneMomentText(writer, "salvage", plan.one_moment);
     try writer.writeAll("issues:\n");
     if (plan.report.issues.len == 0) {
         if (plan.report.issue_count == 0) {
@@ -438,6 +480,7 @@ fn writeSalvageDryRunJson(writer: *std.Io.Writer, source_path: []const u8, plan:
     try writeStoreUserSqlJson(writer, plan.store_user_sql, "recoverable");
     try writeLeftOutJson(writer, plan.left_out);
     try writeFindingsJson(writer, plan.findings);
+    try writer.print(",\n  \"one_moment\": {}", .{plan.one_moment});
     try writer.print(",\n  \"issue_count\": {d},\n", .{plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, plan.report.issue_counts);
@@ -531,6 +574,7 @@ fn writeSalvageExecutionText(
     try writeStoreUserSqlText(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutText(writer, result.plan.left_out);
     try writeFindingsText(writer, result.plan.findings);
+    try writeOneMomentText(writer, "salvage", result.plan.one_moment);
     try writer.writeAll("issues:\n");
     if (result.plan.report.issues.len == 0) {
         if (result.plan.report.issue_count == 0) {
@@ -593,6 +637,7 @@ fn writeSalvageExecutionJson(
     try writeStoreUserSqlJson(writer, result.plan.store_user_sql, "copied");
     try writeLeftOutJson(writer, result.plan.left_out);
     try writeFindingsJson(writer, result.plan.findings);
+    try writer.print(",\n  \"one_moment\": {}", .{result.plan.one_moment});
     try writer.print(",\n  \"issue_count\": {d},\n", .{result.plan.report.issue_count});
     try writer.writeAll("  \"issue_counts\": ");
     try writeDiagnosticIssueCountsJson(writer, result.plan.report.issue_counts);
@@ -891,6 +936,7 @@ fn executeSalvage(
     result_plan.recoverable.user_tables = copied.user_tables;
     result_plan.recoverable.user_schema_objects = copied.user_schema_objects;
     result_plan.recoverable.user_rows = copied.user_rows;
+    betweenReads(source);
     // One by one, as the application's rows (#712).
     const kv_rows = try copyTableRows(allocator, source, &destination, "", "_zova_kv", plan.recoverable.kv_entries);
     copied.kv_entries = kv_rows.copied_rows;

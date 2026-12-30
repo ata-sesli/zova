@@ -8,6 +8,7 @@ const DiagnosticIssue = @import("types.zig").DiagnosticIssue;
 const DiagnosticIssueArea = @import("types.zig").DiagnosticIssueArea;
 const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
+const betweenReads = @import("common.zig").betweenReads;
 const isMissingFile = @import("common.zig").isMissingFile;
 const usesCwal = @import("common.zig").usesCwal;
 const StorePlace = @import("common.zig").StorePlace;
@@ -60,6 +61,7 @@ pub fn runDiagnosticsWithOptions(allocator: std.mem.Allocator, db: *zova.Databas
         try validateObjects(allocator, db, place, &report, &issues);
         try validateLooseChunks(allocator, db, place, &report, &issues);
     }
+    betweenReads(db);
     for (vector_places) |*place| try validateVectors(allocator, db, place, &report, &issues);
     for (graph_places) |*place| try validateGraphs(allocator, db, place, object_places, vector_places, &report, &issues);
     try validateCommitProtocol(allocator, db, &report, &issues);

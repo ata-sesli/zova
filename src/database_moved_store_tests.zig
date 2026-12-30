@@ -6,6 +6,7 @@ const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
+const testingNamesPath = @import("zova_test_support.zig").testingNamesPath;
 
 const Database = zova.Database;
 const testing = std.testing;
@@ -73,7 +74,7 @@ pub const Set = struct {
             try testing.expectError(err, Database.openWithOptions(set.main, .{ .read_only = read_only }));
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             try testing.expect(std.mem.indexOf(u8, detail, store) != null);
-            try testing.expect(std.mem.indexOf(u8, detail, file) != null);
+            try testing.expect(testingNamesPath(detail, file));
         }
     }
 
