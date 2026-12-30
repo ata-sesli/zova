@@ -4525,6 +4525,8 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
     try export_prepared_fx.checkPinRelease();
     try export_prepared_fx.checkImport();
     try export_prepared_fx.checkDamagedStore();
+    // Not on Windows, whose files have no such mode.
+    if (builtin.os.tag != .windows) try export_prepared_fx.checkUnopenedMember();
     defer cwal.fault.mutate = "";
     const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
         .{ .mutation = "export-pin-late", .check = export_prepared_fx.checkRacingResolution },
@@ -4536,6 +4538,7 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
         .{ .mutation = "bootprep-absent-ok", .check = export_prepared_fx.checkImport },
         .{ .mutation = "bootprep-open-dropped", .check = export_prepared_fx.checkImport },
         .{ .mutation = "damaged-store-unread", .check = export_prepared_fx.checkDamagedStore },
+        .{ .mutation = "unopened-bootstrap-missing", .check = export_prepared_fx.checkUnopenedMember },
     };
     for (cases) |case| {
         cwal.fault.mutate = case.mutation;

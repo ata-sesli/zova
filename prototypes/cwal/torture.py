@@ -1607,28 +1607,35 @@ def enforce_live(work):
         stop, outs = threading.Event(), Counter()
 
         def loop():
+            # A store that is written while the writer still opens the set, and
+            # before main is, counts as changed outside Zova: a refusal (#631).
+            # Once it is open, the first write waits until the writer closes.
+            while case == "write" and not stop.is_set() and not any(l.startswith(("try ", "ack ")) for _, l in list(w.lines)):
+                time.sleep(0.001)
             while not stop.is_set():
                 for m in ENF_MEMBERS:
                     outs[plain_sql(os.path.join(d, m), sql)[:3]] += 1
                 time.sleep(0.002)
         t = threading.Thread(target=loop)
-        t.start()
         t0 = time.time()
+        w = Timed(subprocess.Popen([BIN, "nwriter", d, "--files", "3", "--rounds", "200", "--delay-us", "200"], stdout=subprocess.PIPE, text=True))
+        t.start()
         try:
             # A truncating checkpoint blocks the writer, and syncs, each time.
-            w = run(["nwriter", d, "--files", 3, "--rounds", 200, "--delay-us", 200], timeout=180 if WINDOWS and case == "truncate ckpt" else 60)
+            w.proc.wait(timeout=180 if WINDOWS and case == "truncate ckpt" else 60)
         except subprocess.TimeoutExpired:
-            print(f"live plain {case}: plain={dict(outs)}", flush=True)
+            print(f"live plain {case}: plain={dict(outs)}, {len(w.lines)} lines, last {[l for _, l in w.lines[-3:]]}", flush=True)
             raise
         finally:
             # A thread left running would keep this process alive.
             stop.set()
             t.join()
+            stdout = w.finish()
         took = time.time() - t0
         if case == "write":
             touch_main(d)  # The loop may write only stores after the writer has closed.
-        outcome, detail = enforce_reopen(d, acked + nacks(w.stdout)) if w.returncode == 0 else ("refused", w.stdout[-80:])
-        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.returncode} {took:.1f} s plain={dict(outs)}", outcome, detail))
+        outcome, detail = enforce_reopen(d, acked + nacks(stdout)) if w.proc.returncode == 0 else ("refused", stdout[-80:])
+        out.append((f"live plain {case}", outcome == "ok", f"writer_exit={w.proc.returncode} {took:.1f} s plain={dict(outs)}", outcome, detail))
         rmset(d, ignore_errors=True)
     return out
 

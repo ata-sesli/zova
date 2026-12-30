@@ -355,8 +355,12 @@ pub const fault = struct {
     /// of date (#788): "stale-list-stamped" (records the stores it had),
     /// "close-list-fails" (cannot read the list again) and
     /// "stale-close-clean" (and marks the close as clean).
-    /// "main-stamp-unread" (main's file cannot be asked) and
-    /// "live-main-unread" (and counts as unchanged).
+    /// A member whose status cannot be read (#919): "unread-status-unchanged"
+    /// (counts as unchanged), "unread-status-settled" (keeps its stamp) and
+    /// "settle-clean-lost" (a relocation that ends there takes away the proof
+    /// of which files are unchanged).
+    /// "not-a-database-no-marker" (recovery takes a member that is no database
+    /// for one without the commit, #915).
     /// "relisted-unnamed" (a refusal does not name the store whose path is
     /// another one in main's WAL than in its file, #820).
     /// The unbinds that main's file does not have yet (#895):
@@ -448,6 +452,7 @@ pub const fault = struct {
     /// is the marker update of one member (#659), sync-snap the write of
     /// `-cwal-snap` to the disk (#631), live-sync the sync of a member's
     /// database file before it gets a stamp (`Conn.liveSynced`),
+    /// member-status the size and times of one member's file (`Conn.stampOf`),
     /// scan-wal a read of a frame in the search for commits (`walScan`),
     /// accept-changed the step of `acceptChanged` after a source's history is
     /// interrupted (#630), bind-commit-unreported the result of a bind's last
@@ -3472,7 +3477,7 @@ fn readMarker(path: [:0]const u8, wait_ms: c_int) Error!Marker {
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
     _ = c.sqlite3_busy_timeout(db, wait_ms);
-    return markerOf(db);
+    return markerIn(db, false);
 }
 
 /// Open a member for recovery so that no other connection uses it until the
@@ -3813,13 +3818,27 @@ pub fn lacksTable(db: ?*c.sqlite3) bool {
     };
 }
 
+/// A member's marker, for a file that may be another program's: one that is no
+/// database has none.
 pub fn markerOf(db: ?*c.sqlite3) Error!Marker {
+    return markerIn(db, true);
+}
+
+/// The marker of a member that recovery compares: `owner` holds it, or its file
+/// is opened to read it. A member that is no database is damaged. Taken for one
+/// that lacks the commit, it would cost the other files that commit (#915).
+fn recoveredMarker(owner: ?*c.sqlite3, path: [:0]const u8, wait_ms: c_int) Error!Marker {
+    return if (owner) |db| markerIn(db, false) else readMarker(path, wait_ms);
+}
+
+fn markerIn(db: ?*c.sqlite3, any_file: bool) Error!Marker {
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) {
         // No table yet: no cross-file commit has happened. A marker that
         // could not be read is not that: recovery would take the member for
         // one that lacks the commit, and drop the commit everywhere (#900).
-        return if (lacksTable(db) or fault.mutated("unread-marker-none")) .{} else markerUnread(db);
+        const damaged = !any_file and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOTADB and !fault.mutated("not-a-database-no-marker");
+        return if (!damaged and lacksTable(db) or fault.mutated("unread-marker-none")) .{} else markerUnread(db);
     }
     defer _ = c.sqlite3_finalize(stmt);
     return switch (c.sqlite3_step(stmt)) {
@@ -7862,14 +7881,13 @@ pub const Conn = struct {
             test_delay.hit("snap-synced");
         }
         const max_txn = conn.recover(clean) catch |err| {
-            // The recovery for a relocation or a removal of lost stores
-            // writes no database file, so after one that failed and dropped
-            // no commit the stamps still show which files are as the last
-            // close left them.
-            if ((conn.relocation != null or conn.lost != null and !fault.mutated("lost-clean-lost")) and !conn.recovery_cut and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &p.clean, closed_cleanly, .seq_cst);
+            conn.keepProof(clean);
             return err;
         };
-        try conn.settleLive(clean);
+        conn.settleLive(clean) catch |err| {
+            if (!fault.mutated("settle-clean-lost")) conn.keepProof(clean);
+            return err;
+        };
         const seq = @atomicLoad(u64, &p.seq, .seq_cst);
         const layout = @atomicLoad(u32, &p.layout, .seq_cst);
         if (!hasLive(layout) and layout != 10) {
@@ -7907,6 +7925,14 @@ pub const Conn = struct {
         if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
     }
 
+    /// This open ends with an error after it cleared the clean-close flag. The
+    /// recovery for a relocation or a removal of lost stores writes no database
+    /// file, so if it dropped no commit the stamps still show which files are
+    /// as the last close left them.
+    fn keepProof(conn: *Conn, clean: bool) void {
+        if ((conn.relocation != null or conn.lost != null and !fault.mutated("lost-clean-lost")) and !conn.recovery_cut and clean and !fault.mutated("relocate-clean-lost")) @atomicStore(u32, &conn.snap.?.clean, closed_cleanly, .seq_cst);
+    }
+
     /// Refuse a set with a store that something other than Zova changed since
     /// its last process ended, or let a relocation decide (`changed`). Nothing
     /// is written, so the next open answers the same.
@@ -7915,8 +7941,8 @@ pub const Conn = struct {
         conn.leaving = 0;
         conn.changed |= switch (conn.ended) {
             .unknown => 0,
-            .closed => conn.changedStores(p, true),
-            .died => conn.changedStores(p, false),
+            .closed => try conn.changedStores(p, true),
+            .died => try conn.changedStores(p, false),
         };
         if (conn.changed == 0 or conn.relocation != null) return;
         store_changed.set(conn.paths[@ctz(conn.changed)]);
@@ -7936,27 +7962,38 @@ pub const Conn = struct {
     /// left it with, although main has the same: something other than Zova
     /// changed or replaced that file alone, perhaps with an older copy, which
     /// nothing else would show (#631). A restore of the whole set changes main
-    /// too, or keeps all times. None if main cannot be asked. A store that the
-    /// page says nothing of is left out, and so is one that another set
+    /// too, or keeps all times. None if the page says nothing of main. A store
+    /// that it says nothing of is left out, and so is one that another set
     /// claimed since, which is not among the members yet (`acquireMembers`).
-    fn changedStores(conn: *Conn, page: *const SnapPage, closed: bool) u32 {
-        const main = if (fault.mutated("main-stamp-unread")) null else conn.asLeft(page, closed, 0);
-        const same = main orelse fault.mutated(if (closed) "changed-main-unread" else "live-main-unread");
+    fn changedStores(conn: *Conn, page: *const SnapPage, closed: bool) Error!u32 {
+        const same = try conn.asLeft(page, closed, 0) orelse false;
         if (!same and !fault.mutated(if (closed) "changed-with-main" else "live-with-main")) return 0;
         var changed: u32 = 0;
         for (1..max_members) |i| {
-            if (!conn.has(i) or conn.asLeft(page, closed, i) orelse true) continue;
+            if (!conn.has(i) or try conn.asLeft(page, closed, i) orelse true) continue;
             if (page.live[i].who == LiveStamp.leaving and (conn.wal_listed orelse 0) & slotBit(i) == 0) conn.leaving |= slotBit(i) else changed |= slotBit(i);
         }
         return if (fault.mutated(if (closed) "changed-unseen" else "live-unseen")) 0 else changed;
     }
 
-    /// Whether member `i`'s file is as Zova left it, or null if the page or
-    /// the file cannot tell. A clean close's stamp counts first. It gives none
-    /// to a store that the last handle did not have, because the file was
-    /// missing or unusable: `live` still shows what a checkpoint left of it.
-    fn asLeft(conn: *Conn, page: *const SnapPage, closed: bool, i: usize) ?bool {
-        const now = os.fileStamp(conn.paths[i].ptr) orelse return null;
+    /// The size and times of member `i`'s file; null if there is no such file,
+    /// which SQLite's open of it reports. While they cannot be read, nothing
+    /// shows whether the file is as Zova left it: this open ends before it
+    /// accepts an older copy or leaves a stamp that the file does not match
+    /// (#919).
+    fn stampOf(conn: *Conn, i: usize) Error!?FileStamp {
+        if (fault.shouldFail("member-status")) return error.Io;
+        return os.readStamp(conn.paths[i].ptr) catch |err| if (err == error.NotFound) null else error.Io;
+    }
+
+    /// Whether member `i`'s file is as Zova left it, or null if the page says
+    /// nothing of it or there is no such file. A clean close's stamp counts
+    /// first. It gives none to a store that the last handle did not have,
+    /// because the file was missing or unusable: `live` still shows what a
+    /// checkpoint left of it.
+    fn asLeft(conn: *Conn, page: *const SnapPage, closed: bool, i: usize) Error!?bool {
+        const found = conn.stampOf(i) catch |err| if (fault.mutated("unread-status-unchanged")) null else return err;
+        const now = found orelse return null;
         const then = page.stamps[i];
         if (closed and stampsCount(page) and (then.size != 0 or fault.mutated("changed-no-stamp"))) {
             return if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then);
@@ -8107,12 +8144,12 @@ pub const Conn = struct {
     }
 
     /// The file of member `i` as it is now, if `settleLive` gives it a stamp.
-    fn settles(conn: *Conn, i: usize) ?FileStamp {
+    fn settles(conn: *Conn, i: usize) Error!?FileStamp {
         // `acceptChanged` drops the stamp of a store that was changed.
         if (!conn.has(i) or conn.changed & slotBit(i) != 0) return null;
         // Main's file lists it still, but its unbind is done.
         if (conn.snap.?.live[i].who == LiveStamp.leaving) if (conn.wal_listed) |listed| if (listed & slotBit(i) == 0) return null;
-        return os.fileStamp(conn.paths[i].ptr);
+        return conn.stampOf(i) catch |err| if (fault.mutated("unread-status-settled")) null else err;
     }
 
     /// Recovery is done, and this handle still has the set alone: `live` gets
@@ -8132,14 +8169,14 @@ pub const Conn = struct {
         // The mutation goes through the members once, main first.
         const in_order = fault.mutated("live-settled-in-order");
         if (!in_order) for (&p.live, 0..) |*stamp, i| {
-            const now = conn.settles(i) orelse continue;
+            const now = try conn.settles(i) orelse continue;
             if (stamp.known() and (stamp.shows(now) or fault.mutated("live-restored-kept"))) continue;
             try conn.liveUnknown(stamp);
         };
         for (0..max_members) |n| {
             const i = if (in_order) n else (n + 1) % max_members;
             const stamp = &p.live[i];
-            const now = conn.settles(i) orelse continue;
+            const now = try conn.settles(i) orelse continue;
             const who = LiveStamp.whoOf(conn.paths[i]);
             if (stamp.known()) {
                 if (stamp.shows(now)) {
@@ -8300,7 +8337,7 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             // A standby's markers are the source's: recovery must not roll
             // back an apply by them (report 3.7).
-            markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
+            markers[i] = if (conn.replica) .{} else try recoveredMarker(owners[i], conn.paths[i], conn.busyWait());
             max_txn.* = @max(max_txn.*, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
             if (try conn.markerReset(i, owners[i], markers[i])) {
@@ -8501,7 +8538,7 @@ pub const Conn = struct {
         var reset: u32 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
+            markers[i] = try recoveredMarker(owners[i], conn.paths[i], conn.busyWait());
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
         if (reset != 0 and !fault.mutated("changed-by-repair")) {

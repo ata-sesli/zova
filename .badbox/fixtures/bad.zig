@@ -245,6 +245,11 @@ fn searchEntries(cursor: *Cursor, db: *Db) c_int {
     return c.SQLITE_OK;
 }
 
+fn walkFrom(cursor: *Cursor, db: *Db) c_int {
+    walk(db) catch |err| return setWalkCursorError(cursor, errorMessage(err));
+    return c.SQLITE_OK;
+}
+
 fn openBlob(db: *Db, table: [*:0]const u8, row: i64) c_int {
     var blob: ?*c.sqlite3_blob = null;
     return c.sqlite3_blob_open(db.handle, "main", table, "x", row, 0, &blob);
@@ -287,4 +292,8 @@ fn layoutUnsure(all: bool, state_file: [:0]const u8) Layout {
 fn undoUnsure(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
     const protected = !cwal.os.exists(path) or try claimed(conn, path);
     return try undoPendingBind(conn, slot, path, protected);
+}
+
+fn openMember(path: [:0]const u8) Error!c_int {
+    return os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
 }

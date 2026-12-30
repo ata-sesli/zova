@@ -527,15 +527,33 @@ const epoch_ticks: i64 = 116444736000000000;
 const ticks_per_s = 10_000_000;
 const ns_per_tick = 100;
 
-/// null if the path cannot be asked about. The times move once per clock
-/// tick, up to 15.6 ms.
+/// null if the path cannot be asked about.
 pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
-    const fd = openQuery(path) catch return null;
+    return stampOnce(path) catch null;
+}
+
+/// The stamp of the file at `path`, asked again for up to `entry_retry_ms`
+/// while the answer is neither that nor that there is no file: a program that
+/// deletes files or checks who opens them can refuse for a moment.
+pub fn readStamp(path: [*:0]const u8) Error!FileStamp {
+    const deadline = monotonicNs() + entry_retry_ms * std.time.ns_per_ms;
+    while (true) {
+        return stampOnce(path) catch |err| {
+            if (err == error.NotFound or monotonicNs() >= deadline) return err;
+            sleepUs(1000);
+            continue;
+        };
+    }
+}
+
+/// The times move once per clock tick, up to 15.6 ms.
+fn stampOnce(path: [*:0]const u8) Error!FileStamp {
+    const fd = try openQuery(path);
     defer close(fd);
     var info: ByHandle = undefined;
-    if (k32.GetFileInformationByHandle(handle(fd), &info) == 0) return null;
+    try check(k32.GetFileInformationByHandle(handle(fd), &info));
     var basic: BasicInfo = undefined;
-    if (k32.GetFileInformationByHandleEx(handle(fd), file_basic_info, &basic, @sizeOf(BasicInfo)) == 0) return null;
+    try check(k32.GetFileInformationByHandleEx(handle(fd), file_basic_info, &basic, @sizeOf(BasicInfo)));
     const written = basic.written - epoch_ticks;
     const changed = basic.changed - epoch_ticks;
     return .{

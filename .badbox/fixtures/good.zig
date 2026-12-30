@@ -338,3 +338,7 @@ fn undoCertain(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
     const protected = !try cwal.certain.exists(path, "dead-bind") or try claimed(conn, path);
     return try undoPendingBind(conn, slot, path, protected);
 }
+
+fn openMember(path: [:0]const u8) Error!c_int {
+    return os.open(path, .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
+}
