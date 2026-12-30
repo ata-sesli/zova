@@ -979,6 +979,7 @@ pub const Applier = struct {
 
     /// Open the applier's connection on the apply record's members, with
     /// the map at the record's k as its member list (`applierResolver`).
+    // badbox-ignore zig/images-keep-schema: the applier writes members only as page images, never through a table
     fn openConn(self: *Applier) Error!void {
         cwal_set.ensureRegistered();
         const cut = &self.applied.cut;
@@ -989,8 +990,8 @@ pub const Applier = struct {
             const path = try memberPath(&path_buffers[i], self.main_path, member.slot, member.incarnation);
             // Before recovery changes any member.
             if (member.slot == 0) {
-                filesystem.refuseEmptied(path, error.NotZovaDatabase) catch return error.NotZovaDatabase;
-            } else filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch return error.CommitSetNeedsRepair;
+                filesystem.refuseEmptied(path, error.NotZovaDatabase) catch |err| return if (err == error.CantOpen) error.Io else error.NotZovaDatabase;
+            } else filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |err| return if (err == error.CantOpen) error.Io else error.CommitSetNeedsRepair;
             paths[i] = path;
             slots[i] = member.slot;
         }

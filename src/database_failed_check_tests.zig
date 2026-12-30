@@ -8,10 +8,12 @@
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
+const cwal_child = @import("cwal/child.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const node_state = @import("cwal/node_state.zig");
 const standby_tests = @import("replication_standby_tests.zig");
 const support = @import("zova_test_support.zig");
+const test_child = @import("test_child.zig");
 const Files = @import("database_emptied_file_tests.zig").Files;
 const Set = @import("database_moved_store_tests.zig").Set;
 
@@ -328,4 +330,86 @@ test "#920 mutation unsure-standby writes to a standby" {
     const result = changeStandby(.open, fixture.main, fixture.dir);
     try testing.expect(Fails.once.disarm());
     if (result) |_| {} else |err| try testing.expect(err != error.CantOpen and err != error.ReplicationStandby);
+}
+
+// ---------------------------------------------------------------------------
+// An emptied file (#792)
+// ---------------------------------------------------------------------------
+
+/// Child: commit to main and both stores, then die with the set open.
+fn commitAndDie(main: [:0]const u8) !void {
+    var db = try Database.open(main);
+    const images = try (try db.storeView(.vector, "images")).vectors();
+    try db.begin();
+    try db.exec("insert into t values (2)");
+    _ = try db.putObject("in the WAL");
+    try images.createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+    try db.commit();
+    test_child.exit(0);
+}
+
+/// Open the set at `main`, or the file `victim` alone, with SQLite.
+fn openEmptied(main: [:0]const u8, victim: [:0]const u8, alone: bool) anyerror!void {
+    if (!alone) return open(main, false);
+    var db = try @import("database/filesystem.zig").openExisting(victim, .read_write);
+    defer db.deinit();
+    try db.exec("pragma user_version");
+}
+
+/// The file in place of main, or of a store, is empty, and one check fails:
+/// the first, then the second, until none does.
+fn emptied(store: bool, alone: bool, on: bool) !usize {
+    var set = try Set.init();
+    defer set.deinit();
+    var child = try cwal_child.spawn(commitAndDie, .{set.main}, .{});
+    try testing.expect(try cwal_child.outcome(&child) == .finished);
+    const victim = if (store) set.objects else set.main;
+    const name = if (store) "objects.zova" else "main.zova";
+    try testing.expect((try set.tmp.dir.statFile(testing.io, if (store) "objects.zova-wal" else "main.zova-wal", .{})).size > 0);
+    var whole = try Files.read(set.tmp.dir);
+    defer whole.deinit();
+    try set.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "" });
+    var before = try Files.read(set.tmp.dir);
+    defer before.deinit();
+    var at: u64 = 1;
+    while (true) : (at += 1) {
+        errdefer std.debug.print("#920 emptied {s}, alone {}, check {d}, later ones too: {}\n", .{ name, alone, at, on });
+        const fails: Fails = .{ .at = at, .on = on };
+        fails.arm("emptied");
+        const result = openEmptied(set.main, victim, alone);
+        const failed = fails.disarm();
+        try testing.expect(std.meta.isError(result));
+        var after = try Files.read(set.tmp.dir);
+        defer after.deinit();
+        for (whole.names.keys(), whole.names.values()) |file, bytes| {
+            if (!std.mem.endsWith(u8, file, "-wal")) continue;
+            const now = after.names.get(file) orelse return error.WalDeleted;
+            try testing.expect(std.mem.eql(u8, bytes, now));
+        }
+        try before.restore(set.tmp.dir);
+        if (!failed) break;
+        try testing.expectError(error.CantOpen, result);
+        _ = zova.takeErrorDetail(error.CantOpen);
+    }
+    // The commits are there once the file is back.
+    try whole.restore(set.tmp.dir);
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try expectRows(&db, 2);
+    var object = try db.getObject(a, zova.objectId("in the WAL"));
+    object.deinit(a);
+    return at - 1;
+}
+
+test "#920 an empty file in place of a database or store keeps its WAL when a check fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |store| for ([_]bool{ false, true }) |alone| for ([_]bool{ false, true }) |on| {
+        try testing.expect(try emptied(store, alone, on) >= 2);
+    };
+}
+
+test "#920 mutation unsure-emptied is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "unsure-emptied";
+    try expectCaught(if (emptied(true, true, false)) |_| {} else |err| err);
 }

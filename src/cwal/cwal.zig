@@ -2499,7 +2499,8 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     if (f.kind != .other and fault.shouldFail(if (f.kind == .wal) "open-wal" else "open-db")) return c.SQLITE_CANTOPEN;
     if (f.kind == .main_db and name != null) {
         var side: [emptied_file.max_len]u8 = undefined;
-        if (emptied_file.sideFile(std.mem.span(name), &side) != null) {
+        const found = emptied_file.sideFile(std.mem.span(name), &side) catch return c.SQLITE_CANTOPEN;
+        if (found != null) {
             emptied.set(std.mem.span(name));
             return c.SQLITE_CANTOPEN;
         }
