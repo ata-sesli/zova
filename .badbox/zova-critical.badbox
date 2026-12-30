@@ -847,6 +847,60 @@ rule zig/old-read-adopted for zig {
   }
 }
 
+# #911: a bind whose last commit failed gave up its undo and left the store
+# attached. A later write into it reported success, and no open succeeded then.
+rule zig/failed-bind-unsettled for zig {
+  summary "A bind commits without asking main's list when that fails"
+  find code(conn, adds, slot, point) `cwal_set.setMemberOp(conn, adds, slot, point)`
+  where text(point) matches "bind-window"
+  where text(adds) matches "^true$"
+  where group lacks any {
+    code(conn, slot) `cwal_set.settleFailedBind(conn, slot)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A failed commit can be dropped or kept; ask main's list with `settleFailedBind`, and undo the change if the store is not in it"
+    evidence "binds that are committed"
+  }
+}
+
+# #886: recovery took a WAL that it could not open for one that does not exist,
+# and left a dead commit's frames in it.
+rule zig/unopened-as-missing for zig {
+  summary "A file that cannot be opened counts as one that is not there"
+  find code(attempt, handler) `attempt catch handler`
+  where text(attempt) matches "\\bos\\.open\\("
+  where text(handler) matches "^-1$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Only `error.NotFound` means that there is no file; return every other error"
+    evidence "failed opens taken for a missing file"
+  }
+}
+
+# #920: after a disk error a set that replicates seemed to have no state file, so
+# the open took it for one whose disable was interrupted and deleted the history.
+rule zig/unsure-as-missing for zig {
+  summary "A check that failed counts as a missing file, and something is undone for it"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(os|protect)\\.exists$"
+  where group has any {
+    code() `.interrupted`
+    code(conn, slot, path, protected) `undoPendingBind(conn, slot, path, protected)`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "`exists` answers no after any error; ask `cwal.certain`, and return its error with nothing changed"
+    evidence "checks that answer no after an error"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1233,6 +1287,30 @@ test zig/old-read-adopted "reports a begin that ignores an outdated read" {
   expect findings 1
 }
 test zig/old-read-adopted "accepts a begin that looks for one" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/failed-bind-unsettled "reports a bind that does not look what became of its commit" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/failed-bind-unsettled "accepts one that asks main's list" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unopened-as-missing "reports a failed open that counts as no file" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unopened-as-missing "accepts one that looks at the error" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unsure-as-missing "reports a check whose error undoes something" {
+  input "fixtures/bad.zig"
+  expect findings 2
+}
+test zig/unsure-as-missing "accepts a check that returns its error" {
   input "fixtures/good.zig"
   expect findings 0
 }

@@ -1388,7 +1388,9 @@ fn readerRefusedThenListsAgain(mutation: [:0]const u8) !Outcome {
         bytes[300] ^= 1;
         try cwd.writeFile(testing.io, .{ .sub_path = file, .data = bytes });
     }
-    // Store `three` takes the slot that `two` leaves.
+    // Store `three` takes the slot that `two` leaves, and its file has a time
+    // of its own.
+    try @import("zova_test_support.zig").testingNextFileTime();
     try fixture.source.unbind("two");
     try fixture.source.bind("three");
     const envelope = try fixture.source.cut();
@@ -3885,6 +3887,72 @@ test "S1 map and member files: power loss, ENOSPC or EIO at each map and member-
     try sweepCellPoints(MembershipScenario, "member", member_points, "member files");
 }
 
+/// A standby at envelope 4 applies the rest, beside a WAL that an earlier
+/// attempt left at the name of the next store file, while the check for it
+/// fails.
+fn applyBesideWal(fx: *Fixture, at: u64, sticky: bool) !void {
+    var cell: Cell = undefined;
+    try cell.init();
+    defer cell.deinit();
+    try standbyAt(fx, cell.main, 4);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const member = found: {
+        for (4..n_envelopes) |i| for (1..32) |slot| {
+            const incarnation = fx.incarnations[i][slot];
+            if (incarnation == 0 or incarnation == fx.incarnations[3][slot]) continue;
+            break :found try standby.memberPath(&buffer, cell.main, @intCast(slot), incarnation);
+        };
+        return error.NoNewStore;
+    };
+    var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const wal = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{member});
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(testing.io, .{ .sub_path = wal, .data = "an earlier attempt's" });
+    {
+        var handle = try replication.Standby.open(testing.allocator, cell.main);
+        defer handle.close();
+        for (fx.envelopes[4..n_envelopes]) |bytes| try handle.receive(bytes);
+        cwal.fault.fail_tag = "check-member";
+        cwal.fault.fail_at = at;
+        cwal.fault.fail_sticky = sticky;
+        cwal.fault.fail_seen = 0;
+        defer {
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            cwal.fault.fail_sticky = false;
+        }
+        const result = handle.apply(0);
+        try testing.expect(cwal.fault.failSeen() >= at);
+        try testing.expectError(error.SqliteError, result);
+        try testing.expect(handle.positions().applied.k < n_envelopes);
+    }
+    // Opening it goes on with the received envelopes.
+    {
+        var handle = try replication.Standby.open(testing.allocator, cell.main);
+        defer handle.close();
+        _ = try handle.apply(0);
+        try testing.expectEqual(@as(u64, n_envelopes), handle.positions().applied.k);
+    }
+    try expectCut(fx, cell.main, n_envelopes);
+    var left: [32]u8 = undefined;
+    if (cwd.readFile(testing.io, wal, &left)) |bytes| try testing.expect(!std.mem.startsWith(u8, bytes, "an earlier")) else |err| try testing.expectEqual(error.FileNotFound, err);
+}
+
+test "#920 a standby's new store file does not go beside an old WAL when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    // The checks are for -wal, -shm and the file itself.
+    for (1..4) |at| for ([_]bool{ false, true }) |sticky| {
+        errdefer std.debug.print("#920 member check {d}, every later one fails: {}\n", .{ at, sticky });
+        try applyBesideWal(&fx, at, sticky);
+    };
+    cwal.fault.mutate = "unsure-member";
+    defer cwal.fault.mutate = "";
+    if (applyBesideWal(&fx, 1, false)) |_| return error.MutationMissed else |_| {}
+}
+
 test "S1 torn tail: power loss, ENOSPC or EIO at each envelope-store operation of a torn tail's repair and the receive after it recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
     try sweepCellPoints(TornTailScenario, "store", store_points, "torn-tail repair");
@@ -4448,7 +4516,7 @@ test "#414 mutations: each check of a bootstrap's prepared file, turned off, is 
     }
 }
 
-test "#414 mutations: an export pinned late, a pin ignored, shared, kept or never reclaimed, an export without its open set, and an importer that accepts a missing prepared file or drops open prepares are caught" {
+test "#414 mutations: an export pinned late, a pin ignored, shared, kept or never reclaimed, an export without its open set, and an importer that accepts a missing prepared file, drops open prepares or reports a damaged store as a read error are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     // Each check passes without its mutation.
     try export_prepared_fx.checkRacingResolution();
@@ -4456,6 +4524,7 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
     try export_prepared_fx.checkExporterDeath();
     try export_prepared_fx.checkPinRelease();
     try export_prepared_fx.checkImport();
+    try export_prepared_fx.checkDamagedStore();
     defer cwal.fault.mutate = "";
     const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
         .{ .mutation = "export-pin-late", .check = export_prepared_fx.checkRacingResolution },
@@ -4466,6 +4535,7 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
         .{ .mutation = "export-pin-kept", .check = export_prepared_fx.checkPinRelease },
         .{ .mutation = "bootprep-absent-ok", .check = export_prepared_fx.checkImport },
         .{ .mutation = "bootprep-open-dropped", .check = export_prepared_fx.checkImport },
+        .{ .mutation = "damaged-store-unread", .check = export_prepared_fx.checkDamagedStore },
     };
     for (cases) |case| {
         cwal.fault.mutate = case.mutation;
@@ -5447,6 +5517,51 @@ test "#710 a dead bind's store bound to another database since: neither database
         }
     };
     try testing.expectEqual(@as(usize, 0), failed);
+}
+
+/// `deadBindThenOther` of two replicating databases, while the first one's
+/// check for the store fails.
+fn deadBindUnsure(end: OwnerScenario.End, sticky: bool, mutation: []const u8) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(true, true);
+    defer s.deinit();
+    try s.advance(s.b);
+    try s.kill(s.a, "bind-pending");
+    var live = try s.bindB(end);
+    defer if (live) |*db| db.deinit();
+    const before = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(before);
+    {
+        // The bind above resets the hooks.
+        cwal.fault.mutate = mutation;
+        cwal.fault.fail_tag = "check-dead-bind";
+        cwal.fault.fail_at = 1;
+        cwal.fault.fail_sticky = sticky;
+        cwal.fault.fail_seen = 0;
+        defer {
+            cwal.fault.mutate = "";
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            cwal.fault.fail_sticky = false;
+        }
+        const result = export_tests.open(s.a);
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        try testing.expect(std.mem.eql(u8, before, after));
+        try testing.expect(cwal.fault.failSeen() > 0);
+        try testing.expectError(error.CantOpen, result);
+    }
+    try expectUnchangedByA(&s);
+    try s.checkB(end, if (live) |*db| db else null);
+}
+
+test "#920 a dead bind's store is left alone when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (all_ends) |end| for ([_]bool{ false, true }) |sticky| {
+        errdefer std.debug.print("#920 b {t}, every later check fails: {}\n", .{ end, sticky });
+        try deadBindUnsure(end, sticky, "");
+    };
+    if (deadBindUnsure(.closed, false, "unsure-dead-bind")) |_| return error.MutationMissed else |_| {}
 }
 
 test "#710 an unbound store bound to another database since: the first database's stale list does not touch it" {

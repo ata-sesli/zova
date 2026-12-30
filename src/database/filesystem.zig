@@ -248,7 +248,11 @@ pub fn canAccess(path: []const u8, options: std.Io.Dir.AccessOptions) bool {
 /// `path`, because the file there is empty (emptied_file.zig).
 pub fn refuseEmptied(path: []const u8, err: Error) Error!void {
     var buffer: [emptied_file.max_len]u8 = undefined;
-    const side = emptied_file.sideFile(path, &buffer) orelse return;
+    const found = emptied_file.sideFile(path, &buffer) catch |failed| {
+        setDetail(failed, "the system did not say whether {s} is empty and has a WAL or journal beside it, which SQLite would then delete; nothing was changed; try again", .{path});
+        return failed;
+    };
+    const side = found orelse return;
     setDetail(err, "{s} is empty, but {s} belongs to the database that was there and can hold its last commits; nothing was changed; put the database's own file back at {s} and leave {s} where it is", .{ path, side, path, side });
     return err;
 }

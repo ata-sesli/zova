@@ -1445,8 +1445,12 @@ const Wrong = struct {
         return done < 10 or busy != 0;
     }
 
+    /// How many commits get through depends on the machine. With the rule there
+    /// were at most 13 changes for each, also on an overloaded core, and
+    /// without it more than 100 on one that is not overloaded.
     fn changesOnly() !bool {
-        return (try besideChanges(false))[0] < 20;
+        const commits, const changes = try besideChanges(false);
+        return commits < 20 or changes > 20 * commits;
     }
 
     fn wholeRest() !bool {

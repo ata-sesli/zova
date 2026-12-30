@@ -785,36 +785,48 @@ test "a write that starts again waits no longer than the busy timeout in all" {
     var third = try Database.open(try w.dir.path("main.zova"));
     defer third.deinit();
     const Other = struct {
+        var first: *Database = undefined;
         var third_handle: *Database = undefined;
+        var thread: ?std.Thread = null;
+        var begun: u64 = 0;
+        var failed: ?anyerror = null;
 
-        /// At the second start `a` holds the store. It next wants main.
+        /// The first start is right before the first wait, for the store,
+        /// which ends after a second. At the second start `a` holds the
+        /// store. It next wants main, and would wait on.
         fn holdMain(start: usize) !void {
-            if (start != 2) return;
-            try third_handle.begin();
-            try third_handle.exec("insert into log values (3)");
+            if (start == 1) {
+                begun = cwal.monotonicNs();
+                thread = try std.Thread.spawn(.{}, release, .{});
+            } else if (start == 2) {
+                try third_handle.begin();
+                try third_handle.exec("insert into log values (3)");
+            }
         }
 
-        fn release(b: *Database, failed: *?anyerror) void {
+        fn release() void {
             cwal.os.sleepUs(1_000_000);
-            b.commit() catch |err| {
-                failed.* = err;
+            first.commit() catch |err| {
+                failed = err;
             };
         }
     };
+    Other.first = &w.b;
     Other.third_handle = &third;
-    const before = cwal.monotonicNs();
-    // The first wait ends after a second, the next one would go on.
+    Other.thread = null;
+    Other.failed = null;
     try w.b.begin();
     try w.b.exec(change_both);
-    var failed: ?anyerror = null;
-    const thread = try std.Thread.spawn(.{}, Other.release, .{ &w.b, &failed });
+    var ended: u64 = undefined;
     const result = result: {
-        defer thread.join();
-        break :result try Beside.run(&w, .write, Other.holdMain);
+        defer if (Other.thread) |thread| thread.join();
+        const result = try Beside.run(&w, .write, Other.holdMain);
+        ended = cwal.monotonicNs();
+        break :result result;
     };
-    const ms = (cwal.monotonicNs() - before) / std.time.ns_per_ms;
-    if (failed) |err| return err;
+    if (Other.failed) |err| return err;
     try testing.expectEqual(@as(?anyerror, error.Busy), result);
+    const ms = (ended - Other.begun) / std.time.ns_per_ms;
     errdefer std.debug.print("{d} ms\n", .{ms});
     // Two waits, each with a timeout of its own, take 2500 ms.
     try testing.expect(ms >= 1400 and ms < 2200);

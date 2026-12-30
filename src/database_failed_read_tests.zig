@@ -39,7 +39,7 @@ fn xRealloc(p: ?*anyopaque, n: c_int) callconv(.c) ?*anyopaque {
 }
 
 /// While no connection is open: SQLite takes its allocator when it starts.
-fn install() !void {
+pub fn install() !void {
     if (installed) return;
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_shutdown());
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_GETMALLOC, &real));
@@ -119,9 +119,9 @@ const Crashed = struct {
 
 /// What fails during a call: the operations with these tags, or SQLite's
 /// allocations.
-const Kind = union(enum) { disk: [:0]const u8, memory };
+pub const Kind = union(enum) { disk: [:0]const u8, memory };
 
-fn failAt(kind: Kind, at: usize) void {
+pub fn failAt(kind: Kind, at: usize) void {
     switch (kind) {
         .disk => |tags| {
             cwal.fault.fail_seen = 0;
@@ -137,7 +137,7 @@ fn failAt(kind: Kind, at: usize) void {
 }
 
 /// Whether the call reached the operation that was to fail.
-fn ended(kind: Kind) bool {
+pub fn ended(kind: Kind) bool {
     defer {
         cwal.fault.fail_tag = null;
         mem_on = false;

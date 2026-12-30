@@ -291,7 +291,7 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
         // gone. As in `cwal.Conn.addWalListed`, a missing file holds no
         // frame and recovery refuses if a marker names it; the open then
         // requires every store SQL lists to exist (`openCwal`).
-        paths.ensurePathExists(path) catch {
+        (if (cwal.fault.shouldFail("check-listed")) error.CantOpen else paths.ensurePathExists(path)) catch {
             members.missing |= @as(u32, 1) << @intCast(slot);
             continue;
         };
@@ -884,6 +884,10 @@ pub const Look = struct {
     failed_check: bool = false,
     /// An attempt rolled back a commit that a crash had interrupted.
     rolled_back: bool = false,
+    /// The system did not say whether a listed store is there or what its
+    /// header is, so the check of its journal mode is still to do
+    /// (`refuseStoreOutOfWal`).
+    mode_unchecked: bool = false,
 
     /// Call before each reading of the set.
     pub fn begin(_: *Look) void {
@@ -1123,6 +1127,10 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         defer if (recovery) |*applier| applier.close();
         var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?, look.gate >= 0);
         defer members.deinit();
+        if (look.mode_unchecked and !is_standby) for (members.paths[1..members.len], members.slots[1..members.len]) |store, slot| {
+            if (members.pending & @as(u32, 1) << @intCast(slot) != 0) continue;
+            if (try isOutOfWal(store, false)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+        };
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
         // record, and has not opened yet.
@@ -1360,7 +1368,7 @@ fn undoAbandoned(conn: *Conn, slot: u8, path: [:0]const u8) Error!bool {
     var protected = false;
     if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
         // The store may be another set's by now (#710).
-        protected = conn.has(slot) or !cwal.os.exists(path) or blk: {
+        protected = conn.has(slot) or !try certainlyExists(path, "dead-bind", "the store of an interrupted bind is another database's now") or blk: {
             claim = conn.claimDeadBind(path) catch |err| {
                 if (err == error.Busy) deadBindDetail(path);
                 return mapError(err);
@@ -2119,6 +2127,16 @@ fn endCommit(context: *anyopaque) void {
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
+/// SQL writes into a store that this handle has attached and main does not
+/// list, only a bind's key (#911).
+const unfinished_bind_error: sqlite.Error = error.BoundStoreNotFound;
+
+fn unfinishedBind(conn: *const Conn) sqlite.Error {
+    const slot = conn.unbound_refused;
+    filesystem.setDetail(unfinished_bind_error, "the store \"{s}\" at {s} is not bound: its bind has not finished, or it failed; this statement changed nothing, and what its transaction changed before stays", .{ conn.schemas[slot], conn.paths[slot] });
+    return unfinished_bind_error;
+}
+
 /// A cross-file commit that did not come through `prepareCommit` or
 /// `prepareOpenWrite` (one statement that autocommits writes to two members)
 /// carries no markers: `Misuse`, run it in a transaction.
@@ -2135,6 +2153,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
         .conflict, .moved => error.Conflict,
         .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
+        .unbound => unfinishedBind(conn),
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
@@ -2176,6 +2195,7 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
         .held => error.Busy,
         // A statement's own fence it could not recover (#598).
         .fenced => error.Busy,
+        .unbound => unfinishedBind(connFrom(context)),
         else => null,
     };
 }
@@ -2384,6 +2404,7 @@ pub fn lockGate(conn: *Conn) Error!void {
 
 pub fn unlockGate(conn: *Conn) void {
     if (!available) unreachable;
+    conn.binding = null;
     conn.unlockGate();
 }
 
@@ -3073,12 +3094,53 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     return true;
 }
 
-/// Bind step 7: add `slot` to the set as pending, and attach it here.
+/// Bind step 7: add `slot` to the set as pending, and attach it here. This
+/// handle may write the store then, until it gives up the gate.
 pub fn grow(conn: *Conn, slot: u8) Error!void {
     if (!available) unreachable;
     conn.changeMembers(.{ .grow = @as(u32, 1) << @intCast(slot) });
     conn.refreshMembers(true) catch |err| return mapError(err);
     if (!conn.has(slot)) return error.BoundStoreInvalid;
+    conn.binding = slot;
+}
+
+/// The last commit of a bind. The test failure "bind-commit-unreported" is
+/// that of one which is whole in the files.
+pub fn commitBind(db: *sqlite.Database) Error!void {
+    if (!available) unreachable;
+    hit("bind-committing");
+    try db.commit();
+    if (cwal.fault.shouldFail("bind-commit-unreported")) return error.SqliteError;
+}
+
+/// What became of a bind whose last commit failed.
+pub const FailedBind = enum {
+    /// Main does not list the store: the bind is to be undone.
+    unbound,
+    /// Main lists it: recovery kept the commit.
+    bound,
+    /// Main could not be read or recovered now. The store stays attached, as
+    /// one that is not bound: no handle writes it, and the next bind, unbind
+    /// or open by a writer finishes or undoes the bind.
+    unknown,
+};
+
+/// After the rollback of a bind's last commit, with the gate held: finish or
+/// roll back that commit, then ask main's list (#911).
+pub fn settleFailedBind(conn: *Conn, slot: u8) FailedBind {
+    if (!available) unreachable;
+    if (mutated("failed-bind-unsettled")) return .unknown;
+    const unread: FailedBind = if (mutated("failed-bind-detaches")) .unbound else .unknown;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return unread;
+    hit("bind-commit-failed");
+    conn.settleMain() catch return unread;
+    var listing: cwal.Listing = .{};
+    defer listing.deinit();
+    const page = conn.listMembers(&listing) catch return unread;
+    const bit = @as(u32, 1) << @intCast(slot);
+    if (listing.paths[slot] == null or listing.pending & bit != 0) return .unbound;
+    if (page.pending & bit != 0) conn.changeMembers(.{ .activate = bit });
+    return .bound;
 }
 
 /// Undo a bind that failed between its prepare and its activation, outside
@@ -3685,12 +3747,22 @@ pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLay
         all = all and protected;
     }
     const role: node_state.Role = if (node) |n| n.role else .disabled;
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const state_file = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{conn.paths[0]}, 0) catch return error.CantOpen;
     return switch (role) {
-        .enabled => if (all and try stateFileExists(conn.paths[0])) .enabled else .interrupted,
+        // An `interrupted` set loses its history, so a check that fails must
+        // not say it (#920).
+        .enabled => if (all and try certainlyExists(state_file, "state", "replication was being switched off")) .enabled else .interrupted,
         .enabling, .disabling => .interrupted,
         // A promoted standby is an ordinary set with replication off.
-        .disabled, .standby, .promoting, .promoted => if (any or try stateFileExists(conn.paths[0])) .interrupted else .disabled,
+        .disabled, .standby, .promoting, .promoted => if (any or leftStateFile(state_file)) .interrupted else .disabled,
     };
+}
+
+/// Whether a set without replication still has a state file. A check that
+/// fails loses nothing: the set opens as it is, and a later open removes it.
+fn leftStateFile(path: [:0]const u8) bool {
+    return protect.exists(path.ptr);
 }
 
 /// Whether the set this handle has open is replication-enabled. Main is
@@ -3701,10 +3773,56 @@ pub fn replicationEnabled(conn: *const Conn) bool {
     return cwal.memberProtected(conn, 0);
 }
 
-fn stateFileExists(main_path: []const u8) Error!bool {
-    var buffer: [std.c.PATH_MAX]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main_path}, 0) catch return error.CantOpen;
-    return protect.exists(path.ptr);
+/// `cwal.certain.exists`. If the check fails: `CantOpen`, or `Busy` on
+/// Windows for a file that is being deleted, with a detail that says what
+/// Zova cannot tell without it.
+fn certainlyExists(path: [:0]const u8, comptime what: []const u8, comptime untold: []const u8) Error!bool {
+    return cwal.certain.exists(path.ptr, what) catch |err| {
+        const refused = mapError(cwal.ioOrBusy(err));
+        filesystem.setDetail(refused, "the system did not say whether {s} exists, so Zova cannot tell whether " ++ untold ++ "; nothing was changed; try again", .{path});
+        return refused;
+    };
+}
+
+/// Whether the database at `main_path` is a standby by its sidecar
+/// directory (#363).
+pub fn hasStandbyDir(main_path: []const u8) Error!bool {
+    if (!available) return false;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // A path without room for the name has no such directory.
+    const dir = replication_sidecar.dirPath(&buffer, main_path) catch return false;
+    return certainlyExists(dir, "standby", "the database is a replication standby");
+}
+
+/// Refuse the set of `main` if its listed `store` is not in WAL mode, which
+/// the open would switch. A missing store is the engine's to report.
+pub fn refuseStoreOutOfWal(main: []const u8, store: []const u8, look: *Look) Error!void {
+    var unsure = false;
+    if (available) {
+        const checked = if (cwal.fault.shouldFail("check-journal")) error.InputOutput else std.Io.Dir.cwd().access(paths.defaultIo(), store, .{});
+        checked catch |err| {
+            if (err == error.FileNotFound or cwal.fault.mutated("unsure-journal")) return;
+            // A standby lists the source's stores, and must not depend on them.
+            if (replication_sidecar.exists(main)) return;
+            unsure = true;
+        };
+    } else if (!filesystem.canAccess(store, .{})) return;
+    const refused = isOutOfWal(store, unsure) catch |err| {
+        if (!unsure) return err;
+        // The list can still have a store that was unbound, on a disk that
+        // died since. `openSet` asks again about a store that it finds (#920).
+        look.mode_unchecked = !mutated("journal-unchecked-forgotten");
+        return;
+    };
+    if (refused) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+}
+
+/// Whether the header of the store says that it is not in WAL mode. A
+/// protected file's page 1 is transformed (#359), and only a CWAL set, all in
+/// WAL mode, protects one.
+fn isOutOfWal(store: []const u8, unsure: bool) Error!bool {
+    if (unsure and (cwal.fault.shouldFail("check-journal-header") or mutated("journal-header-unread"))) return error.CantOpen;
+    return !try isProtected(store) and !try wal_mode.fileIsWal(store);
 }
 
 /// The detail of an `unprotect` that a WAL with frames refused. A plain
@@ -3775,20 +3893,24 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// (`ReplicationLayout.interrupted`). No prepare file has changed by then,
 /// so the holds and the prepares stay as they were.
 ///
-/// `left_wal` is set when step 1 refused a deleted database's WAL (#705):
-/// the enable has not begun, and the handle may go on writing.
-pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings, left_wal: *bool) Error!void {
+/// `not_begun` is set when step 1 refused a deleted database's WAL (#705) or
+/// could not tell the layout (#920): the enable has not begun, and the handle
+/// may go on writing.
+pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings, not_begun: *bool) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     // Writes no held member, and a write of one is still refused.
     if (!(conn.holdAloneOverPrepares() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    const layout = try replicationLayout(conn, db);
+    const layout = replicationLayout(conn, db) catch |err| {
+        not_begun.* = true;
+        return err;
+    };
     if (layout == .enabled) return;
     if (layout == .disabled and !mutated("enable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .enable);
     if (layout == .interrupted) try rollBackReplication(conn, db);
-    try refuseLeftReplicationWals(conn, left_wal);
+    try refuseLeftReplicationWals(conn, not_begun);
     try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -4782,13 +4904,17 @@ pub fn commitToken(conn: *Conn) Error!HistoryPosition {
 /// replication on and the store named, if it cannot now.
 ///
 /// `ReadOnly`, with replication on, if this process cannot write a file the
-/// disable writes (`requireTransitionFiles`).
-pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+/// disable writes (`requireTransitionFiles`). `not_begun` as for
+/// `enableReplication`.
+pub fn disableReplication(conn: *Conn, db: *sqlite.Database, not_begun: *bool) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    const layout = try replicationLayout(conn, db);
+    const layout = replicationLayout(conn, db) catch |err| {
+        not_begun.* = true;
+        return err;
+    };
     if (layout == .disabled) return;
     if (layout == .enabled and !mutated("disable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .disable);

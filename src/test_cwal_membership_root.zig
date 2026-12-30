@@ -12,6 +12,10 @@ test "database_drop_lost_crash_tests suite" {
     _ = @import("database_drop_lost_crash_tests.zig");
 }
 
+test "database_failed_check_tests suite" {
+    _ = @import("database_failed_check_tests.zig");
+}
+
 test "database_cwal_dead_commit_tests suite" {
     _ = @import("database_cwal_dead_commit_tests.zig");
 }
@@ -118,6 +122,14 @@ test "database_open_statement_random_tests suite" {
 
 test "database_failed_read_tests suite" {
     _ = @import("database_failed_read_tests.zig");
+}
+
+test "database_store_leftover_tests suite" {
+    _ = @import("database_store_leftover_tests.zig");
+}
+
+test "database_failed_bind_tests suite" {
+    _ = @import("database_failed_bind_tests.zig");
 }
 
 test "database_cwal_rebound_store_tests suite" {
