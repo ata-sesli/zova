@@ -338,7 +338,8 @@ test "#915 a store that is no database, and may only be read, loses no commit" {
     for ([_]?usize{ null, 19, 20 }) |cut| {
         errdefer std.debug.print("#915 cut to {?d} bytes\n", .{cut});
         try openDamaged(&set, cut);
-        cwal.fault.mutate = "not-a-database-no-marker";
+        // Without the other rule, that a refused open drops no commit (#930).
+        cwal.fault.mutate = "not-a-database-no-marker,cut-each-pass";
         defer cwal.fault.mutate = "";
         try testing.expectError(error.CommitLost, openDamaged(&set, cut));
     }

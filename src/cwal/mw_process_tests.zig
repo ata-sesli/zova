@@ -4358,8 +4358,9 @@ test "mw P3 outside work on a closed set with a torn commit (#416)" {
 
 test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
     // On Windows the mutation drops no lock: closing a file leaves those of
-    // other handles.
-    const mutations: []const Run = if (@import("builtin").os.tag == .windows) &.{} else &.{.{ .mode = .declared, .mutate = "raw-db-file" }};
+    // other handles. Recovery takes the locks again for the pass that cuts, so
+    // the mistake shows only when each pass cuts what it found (#930).
+    const mutations: []const Run = if (@import("builtin").os.tag == .windows) &.{} else &.{.{ .mode = .declared, .mutate = "raw-db-file,cut-each-pass" }};
     try directed("R6 outside checkpoint at recover-truncate", 3, outsideDuringRecovery, &.{.declared}, mutations);
 }
 
