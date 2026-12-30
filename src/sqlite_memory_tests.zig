@@ -323,6 +323,8 @@ const Sweep = struct {
 
     fn restore(self: *Sweep) !void {
         self.close();
+        // Else main can keep the time that the close recorded (#631).
+        if (self.paths.len > 1) try test_support.testingNextFileTime();
         for (self.paths, self.templates) |path, data| {
             // A handle that a finding left broken may not have emptied it.
             for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
