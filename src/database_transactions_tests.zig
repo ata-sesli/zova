@@ -339,3 +339,59 @@ test "a savepoint helper that ends in a conflict blocks only the caller's own tr
     }
     try std.testing.expectEqual(@as(i64, 0), try testingCount(&other, "select count(*) from t where v = 100"));
 }
+
+test "a value or row over SQLite's length limit takes the transaction with it, unless its write has a savepoint (#924)" {
+    const Write = struct {
+        sql: [:0]const u8,
+        /// Whether the transaction goes on. SQLite opens a savepoint for a
+        /// write that can fail after it has changed a row.
+        goes_on: bool,
+        /// Whether `?1` is a value over the limit, which SQLite refuses
+        /// before the write starts.
+        bound: bool = false,
+    };
+    const writes = [_]Write{
+        .{ .sql = "insert into plain values (2, zeroblob(3000), null)", .goes_on = false },
+        // Each value fits, but not the row.
+        .{ .sql = "insert into plain values (2, zeroblob(900), zeroblob(900))", .goes_on = false },
+        .{ .sql = "insert into keyed values (2, zeroblob(900), zeroblob(900))", .goes_on = false },
+        .{ .sql = "insert into plain values (2, ?1, null)", .goes_on = true, .bound = true },
+        .{ .sql = "insert into plain select value + 1, zeroblob(value * 800), null from (select 1 as value union all select 2)", .goes_on = true },
+        .{ .sql = "update plain set a = zeroblob(900), b = zeroblob(900)", .goes_on = true },
+        .{ .sql = "select zeroblob(3000)", .goes_on = true },
+    };
+    for ([_]bool{ true, false }) |on_disk| for ([_]bool{ true, false }) |begun| for (writes) |write| {
+        errdefer std.debug.print("on disk {}, in a transaction {}: {s}\n", .{ on_disk, begun, write.sql });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&buffer, tmp.sub_path[0..], "big.zova");
+        var db = if (on_disk) try Database.create(path) else try Database.createMemory();
+        defer db.deinit();
+        try db.exec("create table plain (x, a, b); create table keyed (x integer primary key, a, b unique)");
+        _ = sqlite.c.sqlite3_limit(db.sqlite_db.handle, sqlite.c.SQLITE_LIMIT_LENGTH, 1500);
+
+        if (begun) try db.begin();
+        try db.exec("insert into plain values (1, null, null)");
+        if (write.bound) {
+            var stmt = try db.prepare(write.sql);
+            defer stmt.deinit();
+            try std.testing.expectError(error.SqliteError, stmt.bindBlob(1, &@as([3000]u8, @splat(1))));
+        } else try std.testing.expectError(error.SqliteError, db.exec(write.sql));
+        const lost = begun and !write.goes_on;
+        if (lost and on_disk) {
+            try std.testing.expectError(error.Conflict, db.exec("insert into plain values (3, null, null)"));
+            try std.testing.expectError(error.Conflict, db.commit());
+            try db.rollback();
+            try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from plain"));
+        }
+        // Without a file, no transaction is open any more, and each write is
+        // saved by itself.
+        try db.exec("insert into plain values (3, null, null)");
+        if (begun and !lost) try db.commit();
+        try std.testing.expectEqual(!begun or !lost, try testingCount(&db, "select count(*) from plain where x = 1") == 1);
+        try std.testing.expectEqual(@as(i64, 1), try testingCount(&db, "select count(*) from plain where x = 3"));
+        try std.testing.expectEqual(@as(i64, 0), try testingCount(&db, "select count(*) from (select x from plain where x = 2 or a is not null union all select x from keyed)"));
+        try testingQuickCheckOk(&db);
+    };
+}
