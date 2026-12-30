@@ -73,7 +73,9 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
         _ = try db.exportBootstrap(set.bootstrap, null);
         try replication.Standby.create(set.standby, set.bootstrap);
         var standby = try replication.Standby.open(gpa, set.standby);
-        errdefer standby.close();
+        // `promote` closes it, also when it fails.
+        var standby_open = true;
+        errdefer if (standby_open) standby.close();
         for (0..commits) |i| try grow(&db, 2 + @as(u32, @intCast(i)));
         _ = try fx.cut(&db);
         try fx.follow(&db, &standby);
@@ -83,6 +85,7 @@ fn run(commits: u32, change: ?[:0]const u8) !Result {
         _ = try db.prepareTransaction(xid);
         _ = try fx.cut(&db);
         try fx.follow(&db, &standby);
+        standby_open = false;
         _ = try standby.promote();
 
         var sc = (try cwal.Conn.readSidecar(set.main, &xid)).?;

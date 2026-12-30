@@ -10,6 +10,7 @@
 //! The suite tries every 29th point of each case. `ZOVA_MEMORY_STRIDE=1` tries
 //! them all, in about half an hour.
 const std = @import("std");
+const builtin = @import("builtin");
 const cwal_set = @import("database/cwal_set.zig");
 const sqlite = @import("sqlite.zig");
 const test_support = @import("zova_test_support.zig");
@@ -295,6 +296,8 @@ const Sweep = struct {
     templates: []const []const u8,
     a: Database,
     b: Database,
+    /// `a` and `b` are open.
+    is_open: bool = true,
     /// What the files hold with nothing but the caller's rows, and without.
     before: []const u8 = "",
     marked: []const u8 = "",
@@ -312,24 +315,48 @@ const Sweep = struct {
     }
 
     fn close(self: *Sweep) void {
+        if (!self.is_open) return;
+        self.is_open = false;
         self.b.deinit();
         self.a.deinit();
     }
 
     fn restore(self: *Sweep) !void {
         self.close();
-        const io = std.testing.io;
         for (self.paths, self.templates) |path, data| {
             // A handle that a finding left broken may not have emptied it.
             for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
                 var name: [std.fs.max_path_bytes]u8 = undefined;
-                std.Io.Dir.cwd().deleteFile(io, try std.fmt.bufPrint(&name, "{s}{s}", .{ path, suffix })) catch {};
+                try unlessHeld("delete", try std.fmt.bufPrint(&name, "{s}{s}", .{ path, suffix }), "");
             }
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+            try unlessHeld("write", path, data);
         }
-        const fresh = try open(self.paths, self.templates);
+        const fresh = open(self.paths, self.templates) catch |err| {
+            std.debug.print("restore: open {s}: {t}\n", .{ self.paths[0], err });
+            return err;
+        };
         self.a = fresh.a;
         self.b = fresh.b;
+        self.is_open = true;
+    }
+
+    /// Delete the file, if there is one, or write `data` to it. Windows
+    /// refuses both while anything has the file open, a scanner for example,
+    /// so there it tries again, for at most ten seconds.
+    fn unlessHeld(comptime step: []const u8, path: []const u8, data: []const u8) !void {
+        const io = std.testing.io;
+        const cwd = std.Io.Dir.cwd();
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
+        var told = false;
+        while (true) {
+            const result: anyerror!void = if (comptime std.mem.eql(u8, step, "delete")) cwd.deleteFile(io, path) else cwd.writeFile(io, .{ .sub_path = path, .data = data });
+            const err = if (result) |_| return else |err| err;
+            if (err == error.FileNotFound and comptime std.mem.eql(u8, step, "delete")) return;
+            if (!told) std.debug.print("restore: " ++ step ++ " {s}: {t}\n", .{ path, err });
+            told = true;
+            if (builtin.os.tag != .windows or std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return err;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
     }
 
     /// The rows of every table, as another handle sees them: how many, and a
