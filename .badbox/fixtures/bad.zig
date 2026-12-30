@@ -288,3 +288,7 @@ fn undoUnsure(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
     const protected = !cwal.os.exists(path) or try claimed(conn, path);
     return try undoPendingBind(conn, slot, path, protected);
 }
+
+fn openMember(path: [:0]const u8) Error!c_int {
+    return os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
+}

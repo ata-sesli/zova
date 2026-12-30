@@ -321,7 +321,8 @@ fn readBootstrapPosition(path: [:0]const u8) Error!Record {
 fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const u8) Error!void {
     var buffer: [max_path_bytes]u8 = undefined;
     const from = std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ bootstrap_dir, member.slot }, 0) catch return error.Io;
-    const in = os.open(from, .{}) catch return error.ReplicationNeedsBootstrap;
+    // Only a missing file shows that this is not a whole bootstrap (#913).
+    const in = os.open(from, .{}) catch |err| return if (err == error.NotFound or cwal.fault.mutated("unopened-bootstrap-missing")) error.ReplicationNeedsBootstrap else error.Io;
     defer os.close(in);
     const len = @as(u64, member.db_pages) * member.page_size;
     if (sidecar_module.fileSize(in) != len) return error.ReplicationFormatCorrupt;

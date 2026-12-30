@@ -901,6 +901,22 @@ rule zig/unsure-as-missing for zig {
   }
 }
 
+# #913: a file of a bootstrap that could not be opened was reported as an
+# incomplete bootstrap.
+rule zig/unopened-as-invalid for zig {
+  summary "A file that could not be opened counts as missing or damaged"
+  find code(callee, args..., verdict) `callee(args) catch return verdict`
+  where text(callee) matches "\\bos\\.open$"
+  where text(verdict) matches "(NeedsBootstrap|Corrupt|NeedsRepair)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Only `NotFound` shows that; every other error is a read error"
+    evidence "opens whose error is replaced"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1311,6 +1327,14 @@ test zig/unsure-as-missing "reports a check whose error undoes something" {
   expect findings 2
 }
 test zig/unsure-as-missing "accepts a check that returns its error" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unopened-as-invalid "reports an open whose error is replaced" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unopened-as-invalid "accepts one that looks for a missing file" {
   input "fixtures/good.zig"
   expect findings 0
 }
