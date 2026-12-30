@@ -66,3 +66,7 @@ lines. The final text goes to `.github/release-notes/`.
   could save wrong counters for the table, and every backup then failed with
   `ZOVA_CORRUPT`. To repair such a table, run `insert into ft(ft) values ('rebuild')`,
   where `ft` is the table (#863).
+- When a statement failed so badly that everything was rolled back, for example with a read
+  error or without memory, an open write with `returning` could still end without an error if
+  your program had read a column of its row in between. Nothing of that write was saved.
+  Its next step now fails with `ZOVA_CONFLICT` (#935).
