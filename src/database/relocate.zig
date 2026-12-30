@@ -273,16 +273,14 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
     }
 }
 
-/// Whether the file of `move` is also the one at the recorded path `old`.
+/// Whether the file of `move` is also the one at the recorded path `old`. No
+/// if the system does not say: it may never do again, as for a disk that died,
+/// and a store must still be moved off it. Nothing is lost by a wrong no:
+/// `checkOldPath` refuses commits that were left at a recorded path (#920).
 fn atRecordedPath(move: StoreMove, old: []const u8) Error!bool {
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
-    const checked = cwal.certain.fileId(old_z, "old-path") catch |err| {
-        const refused = cwal_set.mapError(cwal.ioOrBusy(err));
-        filesystem.setDetail(refused, "the system did not say what is at {s}, the recorded path of a store; nothing was changed; try again", .{old});
-        return refused;
-    };
-    const file = checked orelse return false;
+    const file = (cwal.certain.fileId(old_z, "old-path") catch null) orelse return false;
     return file.same(cwal.fileId(move.path) orelse return error.CantOpen);
 }
 
@@ -514,7 +512,7 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, row: *const bound_stores.Boun
     var unnamed: ?*const bound_stores.BoundStoreRow = null;
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
-    if (cwal.fileId(old_z)) |file| {
+    if (cwal.certain.fileId(old_z, "old-path") catch null) |file| {
         // A symbolic link at the old path is the same file.
         if (file.same(cwal.fileId(move.path) orelse return error.CantOpen)) return;
         const old_id: ?[]u8 = fileStoreId(old_z) catch |err| switch (err) {
