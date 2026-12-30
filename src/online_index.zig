@@ -2101,7 +2101,7 @@ pub const Build = struct {
             var stmt = try self.db.prepare(
                 \\update main._zova_index_builds set owns_tracking = 1
                 \\where name = (select name from main._zova_index_builds
-                \\  where tracking_id = ?1 and name <> ?2 and phase = 'building' order by name limit 1)
+                \\  where tracking_id = +?1 and name <> ?2 and phase = 'building' order by name limit 1)
             );
             defer stmt.deinit();
             try stmt.bindInt64(1, self.id);
@@ -2160,7 +2160,7 @@ pub const Build = struct {
         // After j steps the batch holds j pending entries and n - j of the run.
         var j: i64 = 0;
         {
-            const sql = try self.render(writePending, .{ self.entry_list, "?1" });
+            const sql = try self.render(writePending, .{ self.entry_list, "+?1" });
             defer self.allocator.free(sql);
             var pending = try self.db.prepare(sql);
             defer pending.deinit();
@@ -2719,7 +2719,7 @@ pub const Build = struct {
             try self.writeColl(w, i);
             if (!self.columns[i].desc) try w.writeAll(" DESC");
         }
-        try w.writeAll(" limit ?1");
+        try w.writeAll(" limit +?1");
     }
 
     /// Delete the entry ?1, ?2, ...: equal in every column, NULL-safe.
@@ -2957,7 +2957,7 @@ pub const Build = struct {
     fn writePendingAt(self: *Build, w: *std.Io.Writer) !void {
         try self.writeLiterals(w);
         try w.print(", {s} from (", .{self.entry_list});
-        try self.writePending(w, self.entry_list, "1 offset ?1");
+        try self.writePending(w, self.entry_list, "1 offset +?1");
         try w.writeByte(')');
     }
 
@@ -2979,19 +2979,19 @@ pub const Build = struct {
     fn writeMergedBound(self: *Build, w: *std.Io.Writer) !void {
         const list = self.entry_list;
         try self.writeLiterals(w);
-        try w.print(" from (select * from (select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2) union all select * from (", .{ list, self.tag });
-        try self.writePending(w, list, "?2");
+        try w.print(" from (select * from (select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit +?2) union all select * from (", .{ list, self.tag });
+        try self.writePending(w, list, "+?2");
         try w.writeAll(")) order by ");
         try self.writeOrder(w, "");
-        try w.writeAll(" limit 1 offset ?3");
+        try w.writeAll(" limit 1 offset +?3");
     }
 
     fn writeCountBelow(self: *Build, w: *std.Io.Writer, source: Source, hi: []const []const u8) !void {
         const list = self.entry_list;
         try w.writeAll("select count(*) from (");
         switch (source) {
-            .run => try w.print("select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit ?2", .{ list, self.tag }),
-            .backlog => try self.writePending(w, list, "?2"),
+            .run => try w.print("select {s} from temp._zova_ib_run_{x} where rowid >= ?1 order by rowid limit +?2", .{ list, self.tag }),
+            .backlog => try self.writePending(w, list, "+?2"),
         }
         try w.writeAll(") where ");
         try self.writeLess(w, "", hi, 0);
@@ -3012,7 +3012,7 @@ pub const Build = struct {
         }
         if (run_only) return w.writeAll(" order by r.rowid)");
         try w.writeAll(" union all select * from (");
-        try self.writePending(w, list, "?3");
+        try self.writePending(w, list, "+?3");
         try w.writeAll(")) order by ");
         try self.writeOrder(w, "");
     }
@@ -3021,7 +3021,7 @@ pub const Build = struct {
     fn writePop(self: *Build, w: *std.Io.Writer) !void {
         const keys = self.key_list;
         try w.print("update temp._zova_ib_chg_{x} set pending = 0 where ({s}) in (", .{ self.tag, keys });
-        try self.writePending(w, keys, "?1");
+        try self.writePending(w, keys, "+?1");
         try w.writeAll(")");
     }
 
