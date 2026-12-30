@@ -43,6 +43,12 @@ main database refuse to open with `CommitSetNeedsRepair`, although the store nev
 belonged to it, and the advice in the message did not work. The database now opens
 (#934).
 
+## An open handle after a store was exchanged
+
+A handle could get `Busy` from every call, even from `resolvePrepared`, after
+another one had unbound a store, bound a new one and prepared a transaction that
+writes it. The handle now goes on, and can resolve the transaction (#932).
+
 ## A store that another database bound
 
 - If a store's file was moved without its `-cwal-own` file, another database can

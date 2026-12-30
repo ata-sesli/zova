@@ -1492,3 +1492,62 @@ test "#884: a prepare from before the fix opens and resolves as it did, and its 
         try membership.expectHealthy(&db);
     };
 }
+
+// ---- a store was exchanged, and the new one is held (#932)
+
+/// Whether a handle from before the exchange goes on: another one unbinds the
+/// store, binds or splits another kind into its slot, and prepares a transaction
+/// that writes it.
+fn handleGoesOn(split: bool, closed: bool, how: zova.PreparedDecision, read_first: bool) !bool {
+    errdefer std.debug.print("^ split {}, closed {}, {t}, read first {}\n", .{ split, closed, how, read_first });
+    var d = membership.Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const graphs = try d.path("graphs.zova");
+    try membership.createSet(main, try d.path("store.zova"));
+    if (!split) try zova.createGraphStore(graphs);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.exec("create table main.kept(x)");
+    }
+    var a = try Database.open(main);
+    defer a.deinit();
+    var b = try Database.open(main);
+    var open = true;
+    defer if (open) b.deinit();
+    try b.unbindVectorStore();
+    if (split) _ = try b.splitGraphStore(graphs) else try b.bindGraphStore(graphs);
+    try b.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .graph, .name = zova.default_store_name } }} });
+    try b.exec("create table graph_store.x(a)");
+    _ = try b.prepareTransaction(one);
+    if (closed) {
+        b.deinit();
+        open = false;
+    }
+    if (read_first) a.exec("select count(*) from main.kept") catch |err| {
+        try testing.expectEqual(error.Busy, err);
+        return false;
+    };
+    // What the prepared transaction holds stays refused.
+    if (read_first) try testing.expectError(error.Busy, a.exec("create table graph_store.y(a)"));
+    try testing.expectEqual(how == .commit, (try a.resolvePrepared(one, how)).outcome == .committed);
+    try a.exec("insert into main.kept values (1); create table graph_store.y(a)");
+    if (how == .commit) try a.exec("insert into graph_store.x values (1)") else try testing.expectError(error.SqliteError, a.exec("insert into graph_store.x values (1)"));
+    try membership.expectHealthy(&a);
+    return true;
+}
+
+test "#932: a handle goes on after a store was exchanged and a transaction prepared on the new one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |split| for ([_]bool{ false, true }) |closed| for ([_]bool{ false, true }) |read_first| {
+        for (decisions) |how| try testing.expect(try handleGoesOn(split, closed, how, read_first));
+    };
+}
+
+test "#932 mutation unlisted-held-kept: it gets Busy" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    membership.setMutation("unlisted-held-kept");
+    defer membership.setMutation("");
+    for ([_]bool{ false, true }) |split| try testing.expect(!try handleGoesOn(split, true, .commit, true));
+}

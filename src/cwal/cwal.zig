@@ -274,6 +274,8 @@ pub const fault = struct {
     /// (a commit resolution applies its images without checking the base
     /// identity, #405), "prep-remove-held-ok" (a `remove` commit or a
     /// detach of a slot a prepare holds goes ahead, #407),
+    /// "unlisted-held-kept" (a handle keeps a store that the set no longer
+    /// has while a prepare holds its slot, #932),
     /// "prep-no-install-check" (a writer opens a set whose live sidecar
     /// was prepared on another installation of main, and recovery rebuilds
     /// its hold, #407), "prep-no-sweep" (an open leaves holds whose outcome
@@ -10706,7 +10708,10 @@ pub const Conn = struct {
                 if (conn.present & b == 0) continue;
                 const same = target & b != 0 and std.mem.eql(u8, conn.paths[s], listing.paths[s].?) and
                     std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?);
-                if (!same) try conn.detachMember(s, .until_checkpoint);
+                if (same) continue;
+                // A prepared transaction that writes the slot is then one of
+                // the store that has it now: a held store is not unbound.
+                if (fault.mutated("unlisted-held-kept")) try conn.detachMember(s, .until_checkpoint) else try conn.detachUnheld(s, .until_checkpoint);
             }
             for (1..max_members) |s| {
                 if (target & ~conn.present & slotBit(s) == 0) continue;
@@ -10847,6 +10852,12 @@ pub const Conn = struct {
                 if (h.state != 0 and h.wmask & slotBit(s) != 0) return error.Busy;
             }
         }
+        return conn.detachUnheld(s, retain);
+    }
+
+    /// `detachMember` of a store that no prepared transaction writes, whatever
+    /// the holds say of its slot (#932).
+    fn detachUnheld(conn: *Conn, s: usize, retain: Retain) Error!void {
         for ([_]*?*c.sqlite3_stmt{ &conn.pin_stmts[s], &conn.marker_stmts[s] }) |stmt| {
             if (stmt.*) |st| _ = c.sqlite3_finalize(st);
             stmt.* = null;
