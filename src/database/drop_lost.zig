@@ -225,6 +225,10 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
     errdefer if (!committed and relocation != null) conn.liveBack(conn.changed, &lives, false);
     if (relocation != null and !mutated("drop-accepts-late")) {
         conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+        // The commit writes no database file. A death before it leaves the
+        // stamps of the accepted files, so no other one is taken at the old
+        // paths.
+        if (!mutated("drop-stamps-late")) conn.acceptedStamped();
     }
     // No checkpoint before the commit (`Conn.lost_pending`): a commit of main
     // that a lost store lacks must stay in main's WAL until then. If the
@@ -256,9 +260,7 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
         committed = true;
     }
     conn.lostRemoved();
-    // Not before the commit: a death would leave the stamps of the new files
-    // for stores that main still has at the old paths.
-    if (relocation != null) conn.acceptedStamped();
+    if (relocation != null and mutated("drop-stamps-late")) conn.acceptedStamped();
     cwal_set.hit("drop-durable");
     // The stores are removed. What follows also happens at the next open or
     // checkpoint, so a failure is not the caller's.

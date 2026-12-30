@@ -241,3 +241,46 @@ test "#931 mutations accepted-flag-cleared, live-not-back and live-lost-unsynced
         try testing.expect(seen.unseen != 0);
     }
 }
+
+/// Child: a removal that takes `moved` for `objects`.
+fn removeMoving(main: [:0]const u8, moved: [:0]const u8) !void {
+    var dropped = try Database.dropLostStores(gpa, main, &.{drop_tests.images}, .{ .confirm_data_loss = true, .moves = &.{.{ .kind = .object, .path = moved }} });
+    dropped.deinit(gpa);
+}
+
+/// Whether a file that gets the old path of a store is refused, after a removal
+/// that takes the store's file at a new path died right before its commit, and
+/// the lost store is back.
+fn deathBeforeRemovalKeeps() !bool {
+    var set = try Set.init();
+    defer set.deinit();
+    const own = try modified(&set, "objects.zova");
+    try set.tmp.dir.copyFile("objects.zova", set.tmp.dir, "moved.zova", testing.io, .{});
+    try drop_tests.setModified(&set, "moved.zova", .fromNanoseconds(2_000_000_000));
+    try set.rename("objects.zova", "old.zova");
+    try moveImages(&set, true);
+    const moved = try set.path("moved.zova");
+    var child = try test_child.spawn(removeMoving, .{ set.main, moved }, .{ .env = &.{ .{ "CWAL_KILL", "drop-interrupted" }, .{ "CWAL_MUTATE", cwal.fault.mutate } } });
+    try testing.expectEqual(.killed, try child.wait());
+    try moveImages(&set, false);
+    try set.rename("old.zova", "objects.zova");
+    try drop_tests.setModified(&set, "objects.zova", .fromNanoseconds(1_000_000_000));
+    if (!try refused(set.main)) return false;
+    // The caller names the file to use, as the refusal says.
+    try drop_tests.setModified(&set, "objects.zova", own);
+    _ = try Database.relocateStores(set.main, &.{.{ .kind = .object, .path = set.objects }}, .{});
+    try expectOpens(set.main);
+    return true;
+}
+
+test "#931: a removal that dies before its commit leaves the check for a replaced store file" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    try testing.expect(try deathBeforeRemovalKeeps());
+}
+
+test "#931 mutation drop-stamps-late: it does not" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("drop-stamps-late");
+    defer setMutation("");
+    try testing.expect(!try deathBeforeRemovalKeeps());
+}
