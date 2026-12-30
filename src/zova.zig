@@ -5221,6 +5221,7 @@ pub const Database = struct {
         defer row.deinit(std.heap.c_allocator);
         const slot = row.slot;
         cwal_set.setMarkerExtra(conn, try cwal_set.markersNaming(conn, &self.sqlite_db, slot));
+        try cwal_set.keepOutcomes(conn, slot);
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
         if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");

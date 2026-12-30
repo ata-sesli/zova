@@ -135,3 +135,7 @@ test "database_failed_bind_tests suite" {
 test "database_cwal_rebound_store_tests suite" {
     _ = @import("database_cwal_rebound_store_tests.zig");
 }
+
+test "database_moved_outcome_tests suite" {
+    _ = @import("database_moved_outcome_tests.zig");
+}

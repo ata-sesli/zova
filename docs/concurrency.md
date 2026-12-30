@@ -1279,6 +1279,19 @@ first call may have prepared the id: ask for its outcome instead.
   `unknown`.
 - A duplicate id at prepare (one that is held or recorded) is refused with
   `ZOVA_PREPARED_ID_IN_USE` and rolls the transaction back.
+- Recorded outcomes belong to the database, not to its stores. Unbinding a
+  store keeps the outcomes of the transactions that wrote it, in the same
+  commit as the unbind: they can still be asked for, repeated and forgotten,
+  and their ids stay used. Binding a store removes the outcomes that another
+  database left in it: they say nothing about a transaction of this one that
+  has the same id. This has three limits:
+  - A store that 2.0.0-alpha.4 or an earlier release unbound took its outcomes
+    along: their ids read `unknown`. A store that such a release bound can still
+    hold another database's outcomes. They never decide a transaction that is
+    prepared here, but an id that was never prepared here can read as decided.
+  - The outcomes in the file of a lost store are lost with it.
+  - While a process of such a release has the database open too, its binds and
+    unbinds follow the old rules.
 - A commit resolution first checks that every member it writes is still the
   store, at the same base, that was prepared. If one is not, the call fails
   with `ZOVA_PREPARED_MEMBER_CHANGED`, nothing is applied, and the

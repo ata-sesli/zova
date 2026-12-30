@@ -939,6 +939,13 @@ records that state in two places:
   as part of the prepared images, so a commit records it atomically; an
   abort inserts its aborted row on the same member. Ids are never reused,
   even after a row is deleted ("forgotten").
+- An unbind copies the store's rows into main's table, in the commit that takes
+  the store out of the list; a row that main has stays. A bind deletes the rows
+  that the store brings, before the store joins the set. So an id can have more
+  than one row, in a set that alpha.4 or earlier bound a store to as well. While
+  the id is held, the row in the lowest member that the transaction writes
+  decides, or main's; without a hold, the row in the lowest member. A forget
+  deletes them all in one commit.
 - The outcome table follows the marker table's rules: it requires main's
   `commit_protocol` key, must have exactly the definition above, and is
   dropped with the marker tables when CWAL is disabled. A member without it

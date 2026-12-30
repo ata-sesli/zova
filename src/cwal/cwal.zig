@@ -281,6 +281,11 @@ pub const fault = struct {
     /// members without checking their store identity, #407),
     /// "prep-forget-held-ok" (a forget deletes the outcome record of a
     /// held id, #410),
+    /// "outcome-any-member" (a record in any file counts for a held id),
+    /// "bind-keeps-outcomes" (a bind leaves the store's records in it),
+    /// "forget-first-only" (a forget deletes one record), all #927,
+    /// "unbind-takes-outcomes" (an unbind copies none into main, #928),
+    /// "prep-main-record-unread" (a prepare does not look for one in main),
     /// "outcome-holds-late" (a lookup reads the holds after the recorded
     /// outcome, so a resolution in between looks like `unknown`, #416),
     /// "outcome-reserved-prepared" (a lookup takes a hold that is only
@@ -6212,7 +6217,8 @@ pub const Conn = struct {
 
     /// `xid`'s outcome in the cut's pages, for its `resolved` record:
     /// informational (the outcome row is authoritative), so a read that
-    /// fails reports `unknown`.
+    /// fails reports `unknown`. The open set does not say what the
+    /// transaction wrote, so a record in any file counts.
     fn cutOutcome(conn: *Conn, xid: *const Xid) repl_history.RecordOutcome {
         for (0..max_members) |m| {
             if (!conn.has(m) or conn.pending & slotBit(m) != 0) continue;
@@ -14046,11 +14052,11 @@ pub const Conn = struct {
         conn.commitEnded();
     }
 
-    /// Run `sql` (an `_zova_cwal_outcome` statement with `?1` the id) with
+    /// Run `sql` (an `_zova_cwal_outcome` statement, `?1` the id if any) with
     /// the authorizer's checks suspended. Returns the first column of its
     /// first row, null when it returns none; `NoTable` when the member has
     /// no outcome table, `Constraint` on a constraint failure.
-    fn outcomeStep(conn: *Conn, sql: [:0]const u8, xid: *const Xid) (Error || error{ NoTable, Constraint })!?i64 {
+    fn outcomeStep(conn: *Conn, sql: [:0]const u8, xid: ?*const Xid) (Error || error{ NoTable, Constraint })!?i64 {
         conn.internal = true;
         defer conn.internal = false;
         var stmt: ?*c.sqlite3_stmt = null;
@@ -14060,7 +14066,7 @@ pub const Conn = struct {
             return error.Sqlite;
         }
         defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_blob(stmt, 1, xid, xid.len, c.SQLITE_STATIC);
+        if (xid) |x| _ = c.sqlite3_bind_blob(stmt, 1, x, x.len, c.SQLITE_STATIC);
         return switch (c.sqlite3_step(stmt)) {
             c.SQLITE_DONE => null,
             c.SQLITE_ROW => c.sqlite3_column_int64(stmt, 0),
@@ -14140,7 +14146,9 @@ pub const Conn = struct {
             }
         }
         // Duplicates, best effort: a hold or a live sidecar of the id, or
-        // an outcome on a member this transaction wrote.
+        // an outcome on a member this transaction wrote or in main, where a
+        // lookup would find it (#927). To read main there makes it no member
+        // of the transaction: the hold has only what was declared.
         if (!fault.mutated("prep-no-duplicate-check")) {
             const holds = conn.holdsNow();
             if (holdOf(&holds, &xid) != null) return error.Duplicate;
@@ -14148,7 +14156,8 @@ pub const Conn = struct {
             const path = try sidecarPath(&buf, conn.paths[0], &xid, false);
             if (os.access(path)) |_| return error.Duplicate else |err| if (err != error.NotFound) return error.Io;
             for (0..max_members) |m| {
-                if (written & slotBit(m) != 0 and try conn.outcomeOn(m, &xid) != .unknown) return error.Duplicate;
+                const counts = written & slotBit(m) != 0 or (m == 0 and !fault.mutated("prep-main-record-unread"));
+                if (counts and try conn.outcomeOn(m, &xid) != .unknown) return error.Duplicate;
             }
         }
         // Each write member's store identity, read in this transaction: a
@@ -14202,26 +14211,40 @@ pub const Conn = struct {
         recorded: bool,
     };
 
-    /// `xid`'s outcome on any present member, in autocommit, and the
-    /// member that records it. Read at one cut (`beginRead`), so an
+    /// `xid`'s recorded outcome, in the open transaction. `written` is what
+    /// the held transaction wrote: only main and the lowest file it wrote
+    /// can have its record. A record elsewhere came with a store that was
+    /// another database's when that one resolved the same id (#927). Null
+    /// for an id that is not held, whose record can be in any file.
+    fn outcomeIn(conn: *Conn, xid: *const Xid, written: ?u32) Error!Outcome {
+        var where = conn.present;
+        if (written) |w| if (!fault.mutated("outcome-any-member")) {
+            where &= 1 | w & -%w;
+        };
+        for (0..max_members) |m| {
+            if (where & slotBit(m) == 0) continue;
+            const o = try conn.outcomeOn(m, xid);
+            if (o != .unknown) return o;
+        }
+        return .unknown;
+    }
+
+    /// `outcomeIn`, in autocommit. Read at one cut (`beginRead`), so an
     /// unpublished resolution commit is not seen. `Busy` if a query that is
     /// still open makes the recorded outcome unreadable (`ownPrepares`).
-    fn lookupOutcomeAt(conn: *Conn, xid: *const Xid) Error!struct { Outcome, usize } {
+    fn outcomeAt(conn: *Conn, xid: *const Xid, written: ?u32) Error!Outcome {
         if (c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         const raw = fault.mutated("outcome-raw-read");
         if (!raw) try conn.beginRead(0);
         defer if (!raw) conn.rollbackOpen();
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            const o = try conn.outcomeOn(m, xid);
-            if (o != .unknown) return .{ o, m };
-        }
-        if (conn.ownPrepares() != 0) return error.Busy;
-        return .{ .unknown, 0 };
+        const o = try conn.outcomeIn(xid, written);
+        if (o == .unknown and conn.ownPrepares() != 0) return error.Busy;
+        return o;
     }
 
-    fn outcomeAt(conn: *Conn, xid: *const Xid) Error!Outcome {
-        return (try conn.lookupOutcomeAt(xid))[0];
+    /// What the transaction held as `xid` wrote, null if there is none.
+    fn heldWrites(holds: *const [max_holds]Hold, xid: *const Xid) ?u32 {
+        return holds[holdOf(holds, xid) orelse return null].wmask;
     }
 
     /// The outcome of prepared transaction `xid` (see `Outcome`).
@@ -14242,7 +14265,7 @@ pub const Conn = struct {
         for (0..2) |attempt| {
             var holds = conn.holdsNow();
             if (!late) test_delay.hit("outcome-between-reads");
-            const o = (try conn.lookupOutcomeAt(&xid))[0];
+            const o = try conn.outcomeAt(&xid, heldWrites(&holds, &xid));
             if (late) {
                 test_delay.hit("outcome-between-reads");
                 holds = conn.holdsNow();
@@ -14257,21 +14280,21 @@ pub const Conn = struct {
     }
 
     /// `xid`'s recorded outcome (`committed`, `aborted` or `unknown`),
-    /// read in the open transaction, holds ignored: for `zova info`, which
-    /// reads the whole set under one transaction (#410).
+    /// read in the open transaction, whether it is held or not: for `zova
+    /// info`, which reads the whole set under one transaction (#410), and for
+    /// callers that have the set alone.
     pub fn recordedOutcome(conn: *Conn, xid: Xid) Error!Outcome {
-        for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
-            const o = try conn.outcomeOn(m, &xid);
-            if (o != .unknown) return o;
-        }
-        return .unknown;
+        const holds = conn.holdsNow();
+        return conn.outcomeIn(&xid, heldWrites(&holds, &xid));
     }
 
     /// Delete `xid`'s outcome record once the coordinator no longer needs
     /// it; the id is then `unknown`, and must still never be reused.
     /// `Busy` while `xid` is held; a hold whose resolver died after it
     /// recorded the outcome is released first. False if there was no record.
+    ///
+    /// Every file's record goes, in one commit: with a store that an earlier
+    /// alpha bound, a second one can have come (#927).
     pub fn forgetOutcome(conn: *Conn, xid: Xid) Error!bool {
         if (conn.mode != .cwal or conn.role != .writer or c.sqlite3_get_autocommit(conn.db) == 0) return error.ProtocolViolation;
         var holds = conn.holdsNow();
@@ -14283,20 +14306,63 @@ pub const Conn = struct {
         // the removal of its sidecar first (`dropSidecar`, `rebuildHolds`):
         // no power loss brings the sidecar back without its outcome.
         test_delay.hit("forget-released");
-        const found = try conn.lookupOutcomeAt(&xid);
-        if (found[0] == .unknown) return false;
-        const m = found[1];
-        try conn.beginDeclared(0, slotBit(m));
-        errdefer conn.rollbackOpen();
-        if (try conn.outcomeOn(m, &xid) == .unknown) {
+        // Again if every record found is gone by the commit: another handle
+        // forgot it, or an unbind took the store away and left the record in
+        // main.
+        while (true) {
+            const found = try conn.recordsOf(&xid);
+            if (found == 0) return false;
+            test_delay.hit("forget-found");
+            try conn.beginDeclared(0, found);
+            errdefer conn.rollbackOpen();
+            var deleted = false;
+            for (0..max_members) |m| {
+                if (found & conn.present & slotBit(m) == 0 or try conn.outcomeOn(m, &xid) == .unknown) continue;
+                var buf: [200]u8 = undefined;
+                const sql = bufPrintZ(&buf, "delete from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
+                _ = conn.outcomeStep(sql, &xid) catch return error.Sqlite;
+                deleted = true;
+                if (fault.mutated("forget-first-only")) break;
+            }
+            if (deleted) {
+                try conn.commit();
+                return true;
+            }
             conn.rollbackOpen();
-            return false;
         }
+    }
+
+    /// The members that have a record of `xid`, in autocommit, at one cut.
+    /// `Busy` as in `outcomeAt`.
+    fn recordsOf(conn: *Conn, xid: *const Xid) Error!u32 {
+        try conn.beginRead(0);
+        defer conn.rollbackOpen();
+        var found: u32 = 0;
+        for (0..max_members) |m| {
+            if (conn.has(m) and try conn.outcomeOn(m, xid) != .unknown) found |= slotBit(m);
+        }
+        if (found == 0 and conn.ownPrepares() != 0) return error.Busy;
+        return found;
+    }
+
+    /// In the open transaction that removes member `m` from the set: copy its
+    /// outcome records into main, so that this database still knows how its
+    /// prepared transactions ended (#928). A record that main has stays.
+    pub fn keepOutcomes(conn: *Conn, m: usize) Error!void {
+        if (fault.mutated("unbind-takes-outcomes")) return;
+        // A main from before the table existed has none.
+        _ = conn.outcomeStep("create table if not exists main." ++ outcome_table ++ "(xid blob primary key, outcome integer not null) without rowid", null) catch |err| return switch (err) {
+            error.NoTable, error.Constraint => error.Sqlite,
+            else => |e| e,
+        };
         var buf: [200]u8 = undefined;
-        const sql = bufPrintZ(&buf, "delete from \"{s}\"." ++ outcome_table ++ " where xid = ?1", .{conn.schemas[m]}) catch return error.Io;
-        _ = conn.outcomeStep(sql, &xid) catch return error.Sqlite;
-        try conn.commit();
-        return true;
+        const sql = bufPrintZ(&buf, "insert or ignore into main." ++ outcome_table ++ " select xid, outcome from \"{s}\"." ++ outcome_table, .{conn.schemas[m]}) catch return error.Io;
+        _ = conn.outcomeStep(sql, null) catch |err| switch (err) {
+            // A store without the table took part in no prepare.
+            error.NoTable => {},
+            error.Constraint => return error.Sqlite,
+            else => |e| return e,
+        };
     }
 
     /// After a writer's open (#407): `releaseDecided` for every hold. A
@@ -14342,7 +14408,7 @@ pub const Conn = struct {
             const dead = conn.deadCommitOn(h.wmask) and !fault.mutated("prep-dead-decision-kept");
             if (dead and inside) conn.held_later |= h.wmask;
             if (dead and !inside) conn.settleDecision(&h) catch |err| conn.log("sweep: prepare {x}: {s}", .{ &h.xid, @errorName(err) });
-            const o = (if (inside) conn.recordedOutcome(h.xid) else conn.outcomeAt(&h.xid)) catch |err| {
+            const o = (if (inside) conn.outcomeIn(&h.xid, h.wmask) else conn.outcomeAt(&h.xid, h.wmask)) catch |err| {
                 conn.log("sweep: prepare {x}: {s}", .{ &h.xid, @errorName(err) });
                 continue;
             };
@@ -14483,7 +14549,7 @@ pub const Conn = struct {
             // A hold without its sidecar: a resolver died between the unlink
             // and the release, after recording the outcome, or one runs now
             // and has released the hold since.
-            const o = (try conn.lookupOutcomeAt(&xid))[0];
+            const o = try conn.outcomeAt(&xid, holds[idx].wmask);
             if (o == .unknown and !fault.mutated("prep-lost-released")) {
                 const left = conn.holdsNow();
                 const i = holdOf(&left, &xid) orelse return conn.resolvedBefore(xid);

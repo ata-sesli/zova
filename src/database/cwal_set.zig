@@ -2611,6 +2611,10 @@ pub fn prepareStore(conn: *Conn, slot: u8, path: [:0]const u8, identity: anytype
         try store.exec("create table if not exists _zova_cwal_marker(k integer primary key, txn integer not null, mask integer not null)");
         try store.exec("insert or replace into _zova_cwal_marker values (0, 0, 0)");
         try store.exec("create table if not exists _zova_cwal_outcome(xid blob primary key, outcome integer not null) without rowid");
+        // How the prepared transactions of the database that had the store
+        // ended: that one copied it at the unbind (`keepOutcomes`). Here an
+        // id can be another transaction's (#927).
+        if (!mutated("bind-keeps-outcomes")) try store.exec("delete from _zova_cwal_outcome");
         try store.exec("commit");
     }
     try checkpointTruncate(&store, "main");
@@ -3186,6 +3190,14 @@ pub fn storeLeaving(conn: *Conn, slot: u8) Error!void {
 pub fn storeStays(conn: *Conn, slot: u8) void {
     if (!available) unreachable;
     conn.liveStays(slot);
+}
+
+/// Inside an unbind's removal transaction: the recorded outcomes of prepared
+/// transactions that the store in `slot` has go into main (#928). If they
+/// cannot be read, the unbind fails and changes nothing.
+pub fn keepOutcomes(conn: *Conn, slot: u8) Error!void {
+    if (!available) unreachable;
+    conn.keepOutcomes(slot) catch |err| return mapError(err);
 }
 
 /// Inside an unbind's removal transaction, which holds R[m] EX on every

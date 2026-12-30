@@ -213,6 +213,54 @@ test "unbind on an enabled set: the file is plain, a bind into the slot waits fo
     try export_tests.expectStoreUnder(&promoted, set.standby);
 }
 
+test "#928: a standby and the set promoted from it know the outcomes of a store that was unbound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var img_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const img = try createStore(&img_buffer, tmp.sub_path[0..], "img");
+    const ids = [_]zova.PreparedXid{ @splat(0x91), @splat(0x92) };
+    const decisions = [_]zova.PreparedDecision{ .commit, .abort };
+    const outcomes = [_]zova.PreparedOutcome{ .committed, .aborted };
+    {
+        var db = try open(set.main);
+        defer db.deinit();
+        try write(&db, 0);
+        try bindWithVector(&db, "img", img);
+        _ = try cut(&db);
+        _ = try db.exportBootstrap(set.bootstrap, null);
+        try replication.Standby.create(set.standby, set.bootstrap);
+        var standby = try replication.Standby.open(testing.allocator, set.standby);
+        defer standby.close();
+        for (ids, decisions) |id, decision| {
+            try db.beginPreparable(.{ .writes = &.{.{ .store = .{ .kind = .vector, .name = "img" } }} });
+            const view = try (try db.storeView(.vector, "img")).vectors();
+            try view.putVector("img", "p", .{ .f32 = &.{ 3, 4 } });
+            _ = try db.prepareTransaction(id);
+            try testing.expect((try db.resolvePrepared(id, decision)).recorded);
+        }
+        _ = try cut(&db);
+        try db.unbindNamedStore(.vector, "img");
+        _ = try cut(&db);
+        try follow(&db, &standby);
+        var reader = try Database.openWithOptions(set.standby, .{ .read_only = true });
+        defer reader.deinit();
+        try testing.expect(!try listed(&reader, "img"));
+        for (ids, outcomes) |id, outcome| try testing.expectEqual(outcome, try reader.recordedPreparedOutcome(id));
+    }
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    _ = try standby.promote();
+    var promoted = try open(set.standby);
+    defer promoted.deinit();
+    for (ids, outcomes, decisions) |id, outcome, decision| {
+        const again = try promoted.resolvePrepared(id, decision);
+        try testing.expectEqual(outcome, again.outcome);
+        try testing.expect(!again.recorded);
+    }
+}
+
 test "an unbind while another handle holds the store: the key keeps the file listed until a reconcile makes it plain; a second unbind waits" {
     if (!cwal_set.available) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
