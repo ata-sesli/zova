@@ -285,6 +285,61 @@ fn blobFailsBesideWrites() !void {
     }
 }
 
+/// A read that fails on the disk takes the open write with it. Reading a column
+/// of the write's row afterwards shortens the code that the write was marked
+/// with, as a handle has no extended codes.
+fn lostWriteReadsColumn(transaction: bool, column: bool, reset: bool) !void {
+    var dir = membership.Dir.init();
+    defer dir.deinit();
+    {
+        var db = try Database.create(try dir.path("main.zova"));
+        defer db.deinit();
+        try db.exec("create table g(id integer primary key, r); create table big(x); with recursive n(i) as (values(1) union all select i + 1 from n where i < 50) insert into big select zeroblob(3000) from n");
+    }
+    var db = try Database.open(try dir.path("main.zova"));
+    defer db.deinit();
+    if (transaction) {
+        try db.begin();
+        try db.exec("insert into g values (1, 'a')");
+    }
+    var write = try db.prepare("insert into g values (2, 'b'), (3, 'c'), (4, 'd') returning id, r");
+    {
+        errdefer write.finalize() catch {};
+        try testing.expectEqual(.row, try write.step());
+        cwal.fault.fail_tag = "read-db,read-wal";
+        cwal.fault.fail_seen = 0;
+        cwal.fault.fail_at = 1;
+        const read = db.exec("select sum(length(x)) from big");
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        try expectResult(error.SqliteError, read);
+        try testing.expect(autocommit(&db));
+        if (column) try testing.expectEqualStrings("b", write.columnText(1));
+    }
+    const result = if (reset) write.finalize() else end(&write);
+    if (transaction) {
+        try expectResult(error.Conflict, db.commit());
+        try db.rollback();
+    }
+    var other = try Database.open(try dir.path("main.zova"));
+    defer other.deinit();
+    var seen: [20]u8 = undefined;
+    try testing.expectEqualStrings("0", try textOf(&other, "select count(*) from g", &seen));
+    try expectResult(error.Conflict, result);
+    try membership.expectHealthy(&other);
+}
+
+test "#935: a write that lost its rows to a failed read says so after a column of its row was read" {
+    var failed = false;
+    for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |column| for ([_]bool{ false, true }) |reset| {
+        lostWriteReadsColumn(transaction, column, reset) catch |err| {
+            std.debug.print("transaction {}, column {}, reset {}: {any}\n", .{ transaction, column, reset, err });
+            failed = true;
+        };
+    };
+    try testing.expect(!failed);
+}
+
 test "a blob that cannot be opened for a failed read takes both open writes with it, and they say so" {
     try blobFailsBesideWrites();
 }

@@ -302,6 +302,71 @@ test "a failed allocation beside two open writes in a file and a store, after a 
     try besideTwoWritesIn(.store, &.{.savepoint});
 }
 
+/// Allocation `at` of a query fails, which takes the open write with it. Then a
+/// column of the write's row is read, whose allocation `column_at` fails.
+fn thenReadsColumn(files: *const Files, how: Transaction, reset: bool, at: usize, column_at: usize) !struct { reached: bool, column_reached: bool, right: bool } {
+    var f: Fixture = undefined;
+    try f.init(files);
+    defer f.deinit();
+    const db = &f.db;
+    if (how == .begin) try db.begin();
+    var write = try db.prepare("insert into a values (10), (11), (12) returning id");
+    try testing.expectEqual(.row, try write.step());
+
+    memory.fail(at, .one);
+    const query: anyerror!void = db.exec("select sum(length(x)) from big");
+    const reached = memory.count >= at;
+    memory.fail(column_at, .one);
+    // A number that is read as text needs memory.
+    const text = write.columnText(0);
+    const column_reached = column_at != 0 and memory.count >= column_at;
+    const read = std.mem.eql(u8, text, "10");
+    memory.fail(0, .one);
+    const ended: anyerror!void = if (reset) write.finalize() else end(&write);
+    const committed: anyerror!void = if (how == .begin) db.commit() else {};
+    if (!good(committed)) db.rollback() catch {};
+    try db.exec("insert into a values (41)");
+
+    var right = read != column_reached;
+    if (try f.has("a", 10) != (good(ended) and good(committed)) or try f.has("a", 10) != try f.has("a", 12)) right = false;
+    if (good(query) and !column_reached and !good(ended)) right = false;
+    if (how == .begin and !good(ended) and good(committed)) right = false;
+    if (!try f.has("a", 41)) right = false;
+    if (!right) std.debug.print("{t}, {t}, reset {}, allocation {d}, the column's {d}: the query {any}, the column '{s}', the write {any}, commit {any}\n", .{ f.place, how, reset, at, column_at, query, if (read) "10" else "", ended, committed });
+    return .{ .reached = reached, .column_reached = column_reached, .right = right };
+}
+
+test "#935: a write that lost its rows says so after a column of its row was read" {
+    try memory.install();
+    var wrong: usize = 0;
+    var all: usize = 0;
+    var without_memory: usize = 0;
+    for (std.enums.values(Place)) |place| {
+        if (place != .memory and !cwal_set.available) continue;
+        var files: Files = undefined;
+        try files.init(place);
+        defer files.deinit();
+        for ([_]Transaction{ .none, .begin }) |how| for ([_]bool{ false, true }) |reset| {
+            var at: usize = 1;
+            while (true) : (at += 1) {
+                var column_at: usize = 0;
+                const reached = while (true) : (column_at += 1) {
+                    const found = try thenReadsColumn(&files, how, reset, at, column_at);
+                    all += 1;
+                    if (!found.right) wrong += 1;
+                    if (found.column_reached) without_memory += 1;
+                    if (column_at > 0 and !found.column_reached) break found.reached;
+                };
+                if (!reached) break;
+            }
+            try testing.expect(at > 1);
+        };
+    }
+    std.debug.print("{d} of {d} are wrong; the column had no memory in {d}\n", .{ wrong, all, without_memory });
+    try testing.expect(without_memory > 0);
+    try testing.expectEqual(0, wrong);
+}
+
 const reading = struct {
     var db: *Database = undefined;
     var calls: usize = 0;

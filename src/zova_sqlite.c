@@ -1085,7 +1085,9 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   /* The next row of a query: nothing below concerns it. */
   if( p->eVdbeState==VDBE_RUN_STATE && p->readOnly && db->nVdbeWrite==0 ) return sqlite3_step(pStmt);
   sqlite3_mutex_enter(db->mutex);
-  if( p->eVdbeState==VDBE_RUN_STATE && p->pResultRow && p->rc==SQLITE_ABORT_ROLLBACK ){
+  /* `zovaWriteLost` set the code. Reading a column since then has cut it to
+  ** SQLITE_ABORT, unless the connection has extended codes. */
+  if( p->eVdbeState==VDBE_RUN_STATE && p->pResultRow && (p->rc&0xff)==SQLITE_ABORT ){
     int interrupted = sqlite3_is_interrupted(db);
     rc = sqlite3_reset(pStmt);
     /* As every statement that is stepped before the interrupt is over. */
