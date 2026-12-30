@@ -14219,7 +14219,7 @@ pub const Conn = struct {
     fn outcomeIn(conn: *Conn, xid: *const Xid, written: ?u32) Error!Outcome {
         var where = conn.present;
         if (written) |w| if (!fault.mutated("outcome-any-member")) {
-            where &= 1 | w & -%w;
+            where &= 1 | (w & -%w);
         };
         for (0..max_members) |m| {
             if (where & slotBit(m) == 0) continue;
