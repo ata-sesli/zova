@@ -261,11 +261,16 @@ pub fn writtenNs(fd: c_int) ?u64 {
     return birthStamp(st.mtime().sec, st.mtime().nsec);
 }
 
-/// stat(2) of a path, following symlinks; null if it fails.
+/// `readStamp`; null if it fails.
 pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
+    return readStamp(path) catch null;
+}
+
+/// stat(2) of a path, following symlinks.
+pub fn readStamp(path: [*:0]const u8) Error!FileStamp {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
-        if (std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &stx) != 0) return null;
+        try check(std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &stx));
         return .{
             .dev = @as(u64, stx.dev_major) << 32 | stx.dev_minor,
             .ino = stx.ino,
@@ -277,7 +282,7 @@ pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
         };
     }
     var st: std.c.Stat = undefined;
-    if (std.c.stat(path, &st) != 0) return null;
+    try check(std.c.stat(path, &st));
     const mtime = st.mtime();
     const ctime = st.ctime();
     return .{

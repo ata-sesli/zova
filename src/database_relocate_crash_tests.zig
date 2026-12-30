@@ -1500,6 +1500,38 @@ test "mutation relocate-clean-lost: a relocation that recovery failed makes the 
     }
 }
 
+/// Relocate a store of a cleanly closed set. The first call cannot read the
+/// status of a file the `at`th time; how many files the second one could not
+/// prove, or null if there were fewer reads.
+fn relocateUnread(at: usize, mutation: []const u8) !?u32 {
+    var set = try Set.init();
+    defer set.deinit();
+    try set.rename("stores/images.zova", "old.zova");
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_tag = "member-status";
+    const first = relocateOld(&set, mutation);
+    cwal.fault.fail_tag = null;
+    if (cwal.fault.fail_seen < at) {
+        try testing.expectEqual(@as(u32, 0), try first);
+        return null;
+    }
+    try testing.expectError(error.CantOpen, first);
+    return try relocateOld(&set, "");
+}
+
+test "#919 a relocation that could not read a file's status leaves the files proven" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "settle-clean-lost" }) |mutation| {
+        var unproven: u32 = 0;
+        var at: usize = 1;
+        while (try relocateUnread(at, mutation)) |n| : (at += 1) unproven += n;
+        std.debug.print("#919 {d} reads of a status, {d} files unproven\n", .{ at - 1, unproven });
+        try testing.expect(at > 6);
+        try testing.expectEqual(mutation.len == 0, unproven == 0);
+    }
+}
+
 /// Child: a commit of `images` alone, and the last close of the set.
 fn commitImages(main: [:0]const u8) !void {
     var db = try Database.open(main);

@@ -831,22 +831,6 @@ test "#631 mutation changed-with-main: a set that was restored whole is refused"
     try testing.expectError(error.CommitSetNeedsRepair, restoreWhole(false));
 }
 
-/// A store was touched, and main's file cannot be asked at the next open.
-fn touchedWithMainUnread(mutations: []const u8) !void {
-    var set = try Set.init();
-    defer set.deinit();
-    try touch(&set, "objects.zova");
-    setMutation(mutations);
-    defer setMutation("");
-    try commitAll(set.main);
-}
-
-test "#631 a store that changed is not refused if main's file cannot be asked" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    try touchedWithMainUnread("main-stamp-unread");
-    try testing.expectError(error.CommitSetNeedsRepair, touchedWithMainUnread("main-stamp-unread,changed-main-unread"));
-}
-
 test "#631 a store that was touched, or written by another program, is refused and can be accepted" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ false, true }) |written| {
@@ -1973,23 +1957,59 @@ test "#631 limits: after a kill another program's read, or a copy without its ti
     }
 }
 
-/// A store was touched after a kill, and main's file cannot be asked at the
-/// next open.
-fn touchedAfterKillWithMainUnread(mutations: []const u8) !void {
-    var set = try Set.init();
-    defer set.deinit();
-    try killed(commitAndDie, .{ set.main, Kill{ .cross = true, .checkpoint = true } }, &.{});
-    try touch(&set, "objects.zova");
-    setMutation(mutations);
-    defer setMutation("");
-    try commitAll(set.main);
+/// During this process's next calls, the status of a member's file cannot be
+/// read the `at`th time, and if `later`, never after that.
+fn failStatus(at: usize, later: bool) void {
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_sticky = later;
+    cwal.fault.fail_tag = "member-status";
 }
 
-test "#631 a store that changed after a kill is not refused if main's file cannot be asked" {
+/// Whether the calls since `failStatus` read a status that often.
+fn failedStatus() bool {
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_sticky = false;
+    return cwal.fault.fail_seen >= cwal.fault.fail_at;
+}
+
+/// A store was changed after a clean close, or after a kill if `died`. An open
+/// that cannot read a status does not accept it, and the next one refuses it.
+/// Returns how many reads were made to fail.
+fn changedUnread(died: bool, later: bool, mutation: []const u8) !usize {
+    var set = try Set.init();
+    defer set.deinit();
+    if (died) try killed(commitAndDie, .{ set.main, Kill{ .cross = true, .checkpoint = true } }, &.{});
+    try touch(&set, "objects.zova");
+    for (1..100) |at| {
+        for ([_]bool{ true, false }) |read_only| {
+            errdefer std.debug.print("#919 died {}, status {d}, later ones too {}, read-only {}\n", .{ died, at, later, read_only });
+            setMutation(mutation);
+            failStatus(at, later);
+            const opened = Database.openWithOptions(set.main, .{ .read_only = read_only });
+            const failed = failedStatus();
+            setMutation("");
+            if (opened) |handle| {
+                var db = handle;
+                db.deinit();
+                return error.ChangedStoreOpened;
+            } else |err| try testing.expectEqual(if (failed) error.CantOpen else error.CommitSetNeedsRepair, err);
+            if (!failed) return at - 1;
+        }
+        try expectChanged(&set);
+    }
+    return error.SweepTooLong;
+}
+
+test "#919 a store that changed is not accepted by an open that cannot read a file's status" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try touchedAfterKillWithMainUnread("main-stamp-unread");
-    try testing.expectError(error.CommitSetNeedsRepair, touchedAfterKillWithMainUnread(""));
-    try testing.expectError(error.CommitSetNeedsRepair, touchedAfterKillWithMainUnread("main-stamp-unread,live-main-unread"));
+    // Main and the first store that differs are asked at least.
+    for ([_]bool{ false, true }) |died| for ([_]bool{ false, true }) |later| try testing.expect(try changedUnread(died, later, "") >= 2);
+}
+
+test "#919 mutation unread-status-unchanged: an open that cannot read a file's status accepts a store that changed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |died| try testing.expectError(error.ChangedStoreOpened, changedUnread(died, true, "unread-status-unchanged,unread-status-settled"));
 }
 
 /// After a kill another program checkpoints the object store, and main if
@@ -2304,21 +2324,27 @@ test "#631 limits: an older copy put in place before an open has given main its 
     };
 }
 
+const backup_files = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
+
+/// Put the copies of all member files back, which have later times.
+fn putBackups(set: *Set) !void {
+    for (member_files, backup_files) |name, backup| {
+        for ([_][]const u8{ "", "-wal", "-zwal", "-shm" }) |suffix| {
+            var buffer: [64]u8 = undefined;
+            try delete(set, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ name, suffix }));
+        }
+        try copy(set, backup, name);
+    }
+}
+
 /// The set was restored as a whole after `end`, and the first open dies at
 /// `kill`. Every open after it must succeed.
 fn restoredAfterEnd(end: End, opens: usize, kill: ?[]const u8, mutation: []const u8) !void {
     var set = try Set.init();
     defer set.deinit();
-    const backups = [_][]const u8{ "b-main.zova", "b-objects.zova", "b-images.zova" };
-    for (member_files, backups) |name, backup| try copy(&set, name, backup);
+    for (member_files, backup_files) |name, backup| try copy(&set, name, backup);
     try endSet(&set, end, opens, &.{});
-    for (member_files, backups) |name, backup| {
-        for ([_][]const u8{ "", "-wal", "-zwal", "-shm" }) |suffix| {
-            var buffer: [64]u8 = undefined;
-            try delete(&set, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ name, suffix }));
-        }
-        try copy(&set, backup, name);
-    }
+    try putBackups(&set);
     if (kill) |at| try killed(openAndDie, .{set.main}, &.{ .{ "CWAL_KILL", at }, .{ "CWAL_MUTATE", mutation } });
     // The directory of the enable is still beside main, which had not begun
     // one. A read-only open refuses that until a writer rolled it back.
@@ -2351,6 +2377,57 @@ test "#631 a set restored whole after each of these ends opens, also if its firs
             try restoredAfterEnd(end, 1, kill, "");
         };
     }
+}
+
+/// Child: an open that could not read a status dies. A close would repair the
+/// stamps.
+fn openUnreadAndDie(main: [:0]const u8) !void {
+    const opened = Database.open(main);
+    const failed = failedStatus();
+    if (opened) |handle| {
+        if (!failed) {
+            var db = handle;
+            return db.deinit();
+        }
+    } else |err| if (err != error.CantOpen or !failed) return err;
+    return die();
+}
+
+/// The set was restored as a whole after a clean close, or after a kill if
+/// `died`, and the first open cannot read a file's status. Every open after it
+/// must succeed. Returns how many reads were made to fail.
+fn restoredUnread(died: bool, mutation: []const u8) !usize {
+    for (1..100) |at| {
+        errdefer if (mutation.len == 0) std.debug.print("#919 restored, died {}, status {d}\n", .{ died, at });
+        var set = try Set.init();
+        defer set.deinit();
+        for (member_files, backup_files) |name, backup| try copy(&set, name, backup);
+        if (died) try endSet(&set, .main_checkpoint, 1, &.{}) else try commitAll(set.main);
+        try putBackups(&set);
+        var buffer: [24]u8 = undefined;
+        var child = try cwal_child.spawn(openUnreadAndDie, .{set.main}, .{ .env = &.{
+            .{ "CWAL_FAIL_TAG", "member-status" },
+            .{ "CWAL_FAIL_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) },
+            .{ "CWAL_MUTATE", mutation },
+        } });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        try expectRowsOf(&set, 1);
+        try commitAll(set.main);
+        try expectRowsOf(&set, 2);
+        if (outcome == .finished) return at - 1;
+    }
+    return error.SweepTooLong;
+}
+
+test "#919 a set restored whole opens after an open that could not read a file's status and died" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |died| try testing.expect(try restoredUnread(died, "") >= 2 * member_files.len);
+}
+
+test "#919 mutation unread-status-settled: a restored set is refused after an open that could not read a file's status" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |died| try testing.expectError(error.CommitSetNeedsRepair, restoredUnread(died, "unread-status-settled"));
 }
 
 test "#631 mutation live-settled-in-order: a restored set whose first open was killed is refused" {
