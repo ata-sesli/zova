@@ -129,8 +129,13 @@ fn verifyAll(self: *Drop, owners: []const ?*sqlite.c.sqlite3) Error!void {
         slots |= @as(u32, 1) << @intCast(row.slot);
     }
     for (rows.items) |*row| {
-        if (slots & (@as(u32, 1) << @intCast(row.slot)) != 0 or !paths.isMissingPath(row.path)) continue;
+        if (slots & (@as(u32, 1) << @intCast(row.slot)) != 0) continue;
         if (findMove(self.moves, row.kind, row.name) != null) continue;
+        switch (paths.presence(row.path)) {
+            .absent => {},
+            .present => continue,
+            .unknown => return refuseUnknown(row.kind, row.name, row.path),
+        }
         const err = if (paths.ensurePathExists(row.path)) |_| error.Busy else |e| e;
         filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s} either; nothing was changed. If it is lost too, name every lost store in one call; if it was moved, name its new path in the same call", .{ row.kind.role(), row.name, row.path });
         return err;
@@ -152,11 +157,21 @@ fn notBound(store: LostStore, moves: []const StoreMove) Error {
 }
 
 /// A store with a file at its recorded path is not lost, whatever the file
-/// holds: only the caller can say that it is of no use.
+/// holds: only the caller can say that it is of no use. Nor is one lost whose
+/// path does not answer (#922).
 fn refusePresent(kind: StoreKind, name: []const u8, path: []const u8) Error!void {
-    if (paths.isMissingPath(path)) return;
+    switch (paths.presence(path)) {
+        .absent => return,
+        .present => {},
+        .unknown => return refuseUnknown(kind, name, path),
+    }
     filesystem.setDetail(error.BoundStoreExists, "there is a file at {s}, the recorded path of the {s} \"{s}\", so the store is not lost; nothing was changed. To remove a store that still opens, unbind it; if the store was moved and this is another file, relocate it to its new path; if this file is not the store and the store is lost, move it away first", .{ path, kind.role(), name });
     return error.BoundStoreExists;
+}
+
+fn refuseUnknown(kind: StoreKind, name: []const u8, path: []const u8) Error {
+    filesystem.setDetail(error.CantOpen, "the system does not say whether there is a file at {s}, the recorded path of the {s} \"{s}\", so the store may not be lost; nothing was changed. " ++ paths.unknown_advice, .{ path, kind.role(), name });
+    return error.CantOpen;
 }
 
 /// Remove the stores from the set that `conn` opened without them, in one

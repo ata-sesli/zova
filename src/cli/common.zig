@@ -40,8 +40,17 @@ pub fn betweenReads(db: *zova.Database) void {
 
 /// Whether nothing is at `path`, or its directory is not there either: a
 /// store that a salvage leaves out for that reason (#630).
+/// Whether salvage leaves out the store at `path`: it has no file, or the
+/// system does not say whether it has one (`isUnknownFile`).
 pub fn isMissingFile(path: []const u8) bool {
-    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch return true;
+    return false;
+}
+
+/// Every call on `path` fails, as on a disk that failed and is still mounted
+/// (#922).
+pub fn isUnknownFile(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err != error.FileNotFound;
     return false;
 }
 

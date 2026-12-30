@@ -42,3 +42,16 @@ since. To use the new file, accept it with `zova relocate-stores` (#930).
 - `zova salvage` copies the rest of such a database also when the store's file is
   a copy from before its last bind, and names the store as left out.
 - The advice for moving a store file names the `-cwal-own` file too.
+
+## A store on a disk that does not answer
+
+A disk can fail every access and still be mounted. A store with its recorded path
+on such a disk (#922):
+
+- `zova relocate-stores` accepts the store's file at a new place if it is as the
+  last clean close left it. Otherwise it fails with `CantOpen` and says to unmount
+  the disk, after which it works as for a missing file. Before, it failed with a
+  message that did not help, and in rare cases it could accept an older copy.
+- `zova drop-lost-stores` fails with `CantOpen` and the same advice, and no longer
+  says that the store's file is there.
+- `zova salvage` leaves the store out and names it under `missing_stores`.

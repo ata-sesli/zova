@@ -10,6 +10,7 @@ const DiagnosticReport = @import("types.zig").DiagnosticReport;
 const DatabaseSummary = @import("types.zig").DatabaseSummary;
 const betweenReads = @import("common.zig").betweenReads;
 const isMissingFile = @import("common.zig").isMissingFile;
+const isUnknownFile = @import("common.zig").isUnknownFile;
 const usesCwal = @import("common.zig").usesCwal;
 const StorePlace = @import("common.zig").StorePlace;
 const storePlaces = @import("common.zig").storePlaces;
@@ -477,7 +478,7 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
         defer markers.deinit();
         if (missing) try writeMemberMarkers(allocator, db, &markers.writer);
         const detail = try if (missing)
-            std.fmt.allocPrint(allocator, "the {s} \"{s}\" has no file at its recorded path {s}; it was left out, and nothing it held was copied; the other files may disagree about the last commit that wrote more than one file{s}", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3), markers.written() })
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" has no file{s} at its recorded path {s}; it was left out, and nothing it held was copied; the other files may disagree about the last commit that wrote more than one file{s}", .{ stmt.columnText(1), stmt.columnText(2), if (isUnknownFile(stmt.columnText(3))) " that the system gives access to" else "", stmt.columnText(3), markers.written() })
         else
             std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database, or is a copy from before it was last bound; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
         defer allocator.free(detail);

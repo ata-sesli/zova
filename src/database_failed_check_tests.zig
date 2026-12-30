@@ -6,11 +6,13 @@
 //! database_relocate_crash_tests.zig. Built with CWAL's test hooks (build.zig:
 //! test-cwal-membership).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_child = @import("cwal/child.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const membership = @import("database_cwal_membership_tests.zig");
 const node_state = @import("cwal/node_state.zig");
 const replication = @import("replication.zig");
 const standby_tests = @import("replication_standby_tests.zig");
@@ -20,6 +22,7 @@ const Files = @import("database_emptied_file_tests.zig").Files;
 const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
+const Dir = membership.Dir;
 const testing = std.testing;
 const a = testing.allocator;
 
@@ -586,4 +589,217 @@ test "#920 mutation unsure-emptied is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "unsure-emptied";
     try expectCaught(if (emptied(true, true, false)) |_| {} else |err| err);
+}
+
+// ---------------------------------------------------------------------------
+// A store on a disk that answers no call (#922)
+// ---------------------------------------------------------------------------
+
+/// A set whose store was at `disk/s.zova`. Its file is now at `new/s.zova`, or
+/// an older copy is, and every call on a path under `disk` fails, as on a disk
+/// that failed but is still mounted.
+const Silent = struct {
+    d: Dir,
+    main: [:0]const u8,
+    old: [:0]const u8,
+    new: [:0]const u8,
+
+    const End = enum { closed, died };
+    const Copy = enum {
+        /// The store's own files, moved.
+        moved,
+        /// An older copy, from before the last commits.
+        older,
+        /// The store's file as the last checkpoint left it. The commits after
+        /// that are in the WAL on the silent disk.
+        checkpointed,
+    };
+
+    fn init(end: End, copy: Copy, replicated: bool) !Silent {
+        var self: Silent = .{ .d = Dir.init(), .main = undefined, .old = undefined, .new = undefined };
+        errdefer self.d.deinit();
+        const dir = self.d.tmp.dir;
+        for ([_][]const u8{ "disk", "new", "older" }) |name| try dir.createDir(testing.io, name, .default_dir);
+        self.main = try self.d.path("m.zova");
+        self.old = try self.d.path("disk/s.zova");
+        self.new = try self.d.path("new/s.zova");
+        try membership.createSet(self.main, self.old);
+        {
+            var db = try Database.open(self.main);
+            defer db.deinit();
+            if (replicated) try db.enableReplication(.{});
+            try db.exec("create table t(x); create table vector_store.x(a)");
+        }
+        try dir.copyFile("disk/s.zova", dir, "older/s.zova", testing.io, .{});
+        var child = try test_child.spawn(writeAndEnd, .{ self.main, end }, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+        switch (copy) {
+            .older => try dir.rename("older/s.zova", dir, "new/s.zova", testing.io),
+            .checkpointed => try dir.rename("disk/s.zova", dir, "new/s.zova", testing.io),
+            .moved => for ([_][]const u8{ "", "-wal", "-zwal", "-cwal-own" }) |suffix| {
+                var buffers: [2][32]u8 = undefined;
+                const from = try std.fmt.bufPrint(&buffers[0], "disk/s.zova{s}", .{suffix});
+                const to = try std.fmt.bufPrint(&buffers[1], "new/s.zova{s}", .{suffix});
+                dir.rename(from, dir, to, testing.io) catch |err| if (err != error.FileNotFound) return err;
+            },
+        }
+        // A link to itself: every call on a path through it fails.
+        try dir.rename("disk", dir, "away", testing.io);
+        try dir.symLink(testing.io, "disk", "disk", .{});
+        return self;
+    }
+
+    fn writeAndEnd(main: [:0]const u8, end: End) !void {
+        var db = try Database.open(main);
+        // One file in each commit: main does not show that a copy lacks one.
+        try db.exec("insert into t values (1); insert into vector_store.x values (1)");
+        if (end == .closed) db.deinit() else {
+            _ = try db.checkpoint(.full);
+            try db.exec("insert into t values (2); insert into vector_store.x values (2)");
+        }
+        test_child.exit(7);
+    }
+
+    fn deinit(self: *Silent) void {
+        self.d.deinit();
+    }
+
+    fn unmount(self: *Silent) !void {
+        try self.d.tmp.dir.deleteFile(testing.io, "disk");
+    }
+
+    fn relocate(self: *Silent) anyerror!void {
+        _ = try Database.relocateStores(self.main, &.{.{ .kind = .vector, .name = zova.default_store_name, .path = self.new }}, .{});
+    }
+
+    fn drop(self: *Silent) anyerror!void {
+        var dropped = try Database.dropLostStores(a, self.main, &.{.{ .kind = .vector, .name = zova.default_store_name }}, .{ .confirm_data_loss = true });
+        dropped.deinit(a);
+    }
+
+    /// The call was refused since the disk does not answer, and says so.
+    fn expectRefused(self: *Silent, result: anyerror!void) !void {
+        try testing.expectError(error.CantOpen, result);
+        const detail = zova.takeErrorDetail(error.CantOpen) orelse return error.NoDetail;
+        errdefer std.debug.print("detail: {s}\n", .{detail});
+        for ([_][]const u8{ "the system does not say", self.old, "nothing was changed", "unmount it" }) |part| try testing.expect(support.testingDetailHas(detail, part));
+    }
+
+    fn expectRows(self: *Silent, rows: i64) !void {
+        var db = try Database.open(self.main);
+        defer db.deinit();
+        try testing.expectEqual(rows, try count(&db, "main.t"));
+        try testing.expectEqual(rows, try count(&db, "vector_store.x"));
+        try membership.expectHealthy(&db);
+    }
+
+    fn count(db: *Database, comptime from: []const u8) !i64 {
+        var stmt = try db.prepare("select count(*) from " ++ from);
+        defer stmt.deinit();
+        try testing.expectEqual(@import("sqlite.zig").Step.row, try stmt.step());
+        return stmt.columnInt64(0);
+    }
+};
+
+/// Whether an older copy of the store was taken in place of what the silent
+/// disk may have.
+fn silentTakes(end: Silent.End, copy: Silent.Copy, replicated: bool) !bool {
+    errdefer std.debug.print("^ {t}, {t}, replicated {}\n", .{ end, copy, replicated });
+    var set = try Silent.init(end, copy, replicated);
+    defer set.deinit();
+    for (0..2) |_| {
+        const result = set.relocate();
+        if (result) |_| return true else |_| {}
+        try set.expectRefused(result);
+    }
+    return false;
+}
+
+test "#922 a store leaves a disk that answers no call, if its file is what the last clean close left" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("^ replicated {}\n", .{replicated});
+        {
+            var set = try Silent.init(.closed, .moved, replicated);
+            defer set.deinit();
+            try set.relocate();
+            try set.expectRows(1);
+        }
+        // Nothing shows that the disk has no newer commits.
+        try testing.expect(!try silentTakes(.died, .moved, replicated));
+        try testing.expect(!try silentTakes(.died, .checkpointed, replicated));
+        try testing.expect(!try silentTakes(.died, .older, replicated));
+        try testing.expect(!try silentTakes(.closed, .older, replicated));
+        // What the message says helps.
+        var set = try Silent.init(.died, .moved, replicated);
+        defer set.deinit();
+        try set.expectRefused(set.relocate());
+        try set.unmount();
+        try set.relocate();
+        try set.expectRows(2);
+    }
+}
+
+test "#922 mutations unsure-old-path and complete-by-live take a store that lacks commits" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    cwal.fault.mutate = "complete-by-live";
+    try testing.expect(try silentTakes(.died, .checkpointed, false));
+    cwal.fault.mutate = "unsure-old-path";
+    try testing.expect(try unreadOldFileTaken(.always));
+}
+
+/// The store's own file is at its old path, and an older copy at the new one.
+/// Whether a relocation takes that copy when checks of the old path fail.
+fn unreadOldFileTaken(fails: Fails) !bool {
+    var set = try Silent.init(.closed, .older, false);
+    defer set.deinit();
+    try set.unmount();
+    try set.d.tmp.dir.rename("away", set.d.tmp.dir, "disk", testing.io);
+    fails.arm("old-path");
+    const result = set.relocate();
+    _ = fails.disarm();
+    if (result) |_| return true else |err| if (err != error.BoundStoreExists) try testing.expectEqual(error.CantOpen, err);
+    try set.expectRows(1);
+    return false;
+}
+
+test "#922 an old store file that cannot be checked is not taken for missing" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    for (Fails.all) |fails| try testing.expect(!try unreadOldFileTaken(fails));
+}
+
+test "#922 a store on a disk that answers no call is not dropped as lost" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| for ([_]Silent.End{ .closed, .died }) |end| {
+        errdefer std.debug.print("^ {t}, replicated {}\n", .{ end, replicated });
+        var set = try Silent.init(end, .moved, replicated);
+        defer set.deinit();
+        try set.expectRefused(set.drop());
+        cwal.fault.mutate = "unknown-as-absent";
+        defer cwal.fault.mutate = "";
+        if (set.expectRefused(set.drop())) |_| return error.MutationMissed else |_| {}
+        cwal.fault.mutate = "";
+    };
+    var set = try Silent.init(.closed, .moved, false);
+    defer set.deinit();
+    try set.unmount();
+    try set.drop();
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    try testing.expectEqual(1, try Silent.count(&db, "main.t"));
+}
+
+test "#922 salvage leaves a store out whose disk answers no call" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]Silent.End{ .closed, .died }) |end| {
+        var set = try Silent.init(end, .moved, false);
+        defer set.deinit();
+        var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry());
+        defer db.deinit();
+        var stores = try db.listStores(a);
+        defer stores.deinit(a);
+        try testing.expectEqual(0, stores.items.len);
+        try testing.expectEqual(@as(i64, if (end == .closed) 1 else 2), try Silent.count(&db, "main.t"));
+    }
 }

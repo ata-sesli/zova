@@ -1676,7 +1676,7 @@ pub const Database = struct {
     /// Experimental: open a CWAL set whose open was refused with
     /// `CommitSetNeedsRepair`, with `MemberOwned` because a store that it
     /// lists is bound to another database, or because a store that it lists
-    /// has no file, for salvage only. Such a store is left out: `listStores`
+    /// has no file, or one that the system does not answer for, for salvage only. Such a store is left out: `listStores`
     /// and the store views do not have it (#716, #630). A set without CWAL
     /// is read too. Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
@@ -1714,7 +1714,8 @@ pub const Database = struct {
         errdefer rows.deinit(allocator);
         var keep: [max_bound_store_slot]bool = @splat(true);
         for (rows.items, 0..) |*row, index| {
-            if (isMissingPath(row.path)) {
+            // Also one whose path does not answer (#922).
+            if (presence(row.path) != .present) {
                 keep[index] = false;
                 continue;
             }
@@ -1970,6 +1971,11 @@ pub const Database = struct {
     /// single-file commits followed cannot be told apart, so check
     /// `RelocateResult.unproven`.
     ///
+    /// If the system does not say what is at a recorded path, as for a disk
+    /// that failed but is still mounted, the file is accepted only if it is as
+    /// the last clean close of the set left it, with every commit. Otherwise
+    /// `CantOpen`: unmount the disk and call again.
+    ///
     /// A replication standby is refused (`ReplicationStandby`), and a set
     /// without the commit protocol (`MigrationRequired`), as `open` refuses
     /// it.
@@ -2026,7 +2032,8 @@ pub const Database = struct {
     ///
     /// Every store without a file must be in `stores` (`NotZovaDatabase`, or
     /// `CantOpen` if its directory is gone too), and none of them may have a
-    /// file at its recorded path (`BoundStoreExists`). A store that was only
+    /// file at its recorded path (`BoundStoreExists`), nor a path that does not
+    /// answer (`CantOpen`: unmount a failed disk). A store that was only
     /// moved, renamed or changed outside Zova goes into `options.moves` with
     /// its present path, under the rules of `relocateStores`; its new path is
     /// saved in the same commit. Without
@@ -6703,7 +6710,7 @@ const reserveDestinationZovaFile = @import("database/paths.zig").reserveDestinat
 const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFile;
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
-const isMissingPath = @import("database/paths.zig").isMissingPath;
+const presence = @import("database/paths.zig").presence;
 const isUnusedName = @import("database/paths.zig").isUnusedName;
 
 const missingPathError = @import("database/paths.zig").missingPathError;

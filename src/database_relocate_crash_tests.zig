@@ -1316,9 +1316,11 @@ fn relocateUnsure(renamed: *Renamed, at: u64, sticky: bool) !bool {
         fault.fail_at = 0;
         fault.fail_sticky = false;
     }
-    // The checks that see the wrong WAL refuse in their own words.
-    if (renamed.relocate("")) |_| return error.NotRefused else |err| {
-        if (err != error.CommitSetNeedsRepair) try testing.expectEqual(error.BoundStoreInvalid, err);
+    // The checks that see the wrong WAL refuse in their own words, and so does
+    // the one that gets no answer about a recorded path (#922).
+    if (renamed.relocate("")) |_| return error.NotRefused else |err| switch (err) {
+        error.CommitSetNeedsRepair, error.BoundStoreInvalid, error.CantOpen => {},
+        else => return err,
     }
     try before.expectSame(&renamed.set);
     return fault.failSeen() >= at;

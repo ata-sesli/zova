@@ -280,6 +280,13 @@ The open fails with `NotZovaDatabase`, also while another handle has the set
 open, and creates no file. If a process died after its last commit, the open
 fails with `CommitSetNeedsRepair` until the file is back. The message names the
 store and its recorded path in both cases.
+If every access to the recorded path fails, as on a disk that failed but is still
+mounted, Zova cannot see whether a newer copy of the store is there. `zova
+relocate-stores` then accepts the new file only if the last handle closed the
+database cleanly and left the file as it is, with every commit in it. Copy the
+file with its modification time, as `cp -p` does. Otherwise the relocation fails
+with `CantOpen` and changes nothing: unmount the disk, then relocate the store
+again.
 If a relocation was interrupted after it saved the new paths, and you then put a
 store back at its old path, the open fails with `CommitSetNeedsRepair` as well.
 The message names both paths; call `zova relocate-stores` with the present path
@@ -295,8 +302,8 @@ paths.
 A set whose store file is lost for good cannot be opened, not even read-only. A
 backup of the whole set from before the loss is the best way back. Without one,
 `zova salvage` copies what the other files hold into a new database, and names
-each store that has no file, with its path, under `missing_stores`. The files
-may disagree about the last commit that wrote more than one of them. A
+each store that has no file, or none that can be accessed, with its path, under
+`missing_stores`. The files may disagree about the last commit that wrote more than one of them. A
 replication source is refused; remove the lost store first.
 
 ### Removing a lost store
@@ -328,6 +335,7 @@ transactions that it resolved, the next open for writing cleans up.
 | State of the set | Result |
 | --- | --- |
 | A file is at the recorded path of the store | `BoundStoreExists`: the store is not lost |
+| Every access to the recorded path of the store fails, as on a disk that failed but is still mounted | `CantOpen`: the store may not be lost. Unmount the disk, then call again |
 | A prepared transaction wrote the lost store, or holds main | `Busy`, which names it, unless the call has [the decision for it](#prepared-transactions-of-a-lost-store) |
 | A prepared transaction holds another store, and the newest commit over several files that wrote it wrote the lost store too | The same |
 | Another prepared transaction, also one that only read the lost store | Allowed. It stays prepared, unless the call has the decision for it, and does not keep a store out that is bound later |

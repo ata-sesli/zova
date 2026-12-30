@@ -364,6 +364,8 @@ pub const fault = struct {
     /// (counts as unchanged), "unread-status-settled" (keeps its stamp) and
     /// "settle-clean-lost" (a relocation that ends there takes away the proof
     /// of which files are unchanged).
+    /// "complete-by-live" (a store as its last checkpoint left it counts as
+    /// one that has every commit, #922).
     /// "not-a-database-no-marker" (recovery takes a member that is no database
     /// for one without the commit, #915).
     /// "relisted-unnamed" (a refusal does not name the store whose path is
@@ -3422,6 +3424,14 @@ pub const certain = struct {
     pub fn fileId(path: [*:0]const u8, comptime what: []const u8) os.Error!?FileId {
         const checked = if (fault.shouldFail("check-" ++ what)) error.Io else os.fileId(path);
         return checked catch |err| if (isMissing(err, what)) null else err;
+    }
+
+    /// Whether there is a file at `path`, which this process can open. Not for
+    /// a file that has locks of this process.
+    pub fn opens(path: [*:0]const u8, comptime what: []const u8) os.Error!bool {
+        const opened = if (fault.shouldFail("check-" ++ what)) error.Io else os.open(path, .{});
+        os.close(opened catch |err| return if (isMissing(err, what)) false else err);
+        return true;
     }
 
     // Test mutations unsure-<what>: any error means missing, as before #920.
@@ -8141,6 +8151,21 @@ pub const Conn = struct {
         const live = &page.live[i];
         if (!hasLive(@atomicLoad(u32, &page.layout, .seq_cst)) or !live.known()) return null;
         return live.shows(now);
+    }
+
+    /// Whether the last handle closed the set cleanly, with every commit in the
+    /// files, and main and member `i` are as it left them: nothing newer of
+    /// that store can be elsewhere (#922). `live` does not show it: the store's
+    /// WAL can have commits that came after the checkpoint.
+    pub fn leftComplete(conn: *Conn, i: usize) bool {
+        const p = conn.snap orelse return false;
+        if (fault.mutated("complete-by-live")) return (conn.asLeft(p, false, i) catch null) orelse false;
+        if (conn.ended != .closed or !stampsCount(p)) return false;
+        for ([_]usize{ 0, i }) |m| {
+            const now = (conn.stampOf(m) catch null) orelse return false;
+            if (p.stamps[m].size == 0 or !now.sameContent(p.stamps[m])) return false;
+        }
+        return true;
     }
 
     /// Whether `stamps` are those of the last clean close, and synced.

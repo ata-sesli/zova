@@ -3396,6 +3396,60 @@ test "cli names the database that bound a store since, and salvage leaves out on
     try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
 }
 
+test "#922 a store on a disk that answers no call: the commands say so, and salvage leaves it out" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var new_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var destination_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "main.zova");
+    const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "disk/store.zova");
+    const new_path = try testingDbPath(&new_buffer, tmp.sub_path[0..], "older.zova");
+    const destination_path = try testingDbPath(&destination_buffer, tmp.sub_path[0..], "salvaged.zova");
+    try tmp.dir.createDir(std.testing.io, "disk", .default_dir);
+    try zova.createVectorStore(store_path);
+    {
+        var db = try zova.Database.create(main_path);
+        defer db.deinit();
+        try db.bindVectorStore(store_path);
+        try db.exec("create table t(x)");
+    }
+    try tmp.dir.copyFile("disk/store.zova", tmp.dir, "older.zova", std.testing.io, .{});
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.exec("begin; insert into t values (1); create table vector_store.y(a); commit");
+    }
+    // A link to itself: every call on a path through it fails.
+    try tmp.dir.rename("disk", tmp.dir, "away", std.testing.io);
+    try tmp.dir.symLink(std.testing.io, "disk", "disk", .{});
+    var move_buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const move = try std.fmt.bufPrint(&move_buffer, "vector-store:default={s}", .{new_path});
+    for ([_][]const []const u8{
+        &.{ "zova", "relocate-stores", main_path, move },
+        &.{ "zova", "drop-lost-stores", main_path, "vector-store:default", "--confirm-data-loss" },
+    }) |command| {
+        var refused = try runCli(command);
+        defer refused.deinit();
+        errdefer std.debug.print("{s}\n", .{refused.stderr});
+        try std.testing.expect(refused.code != 0);
+        for ([_][]const u8{ "CantOpen", "the system does not say", store_path, "unmount it" }) |part| try expectContains(refused.stderr, part);
+    }
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination_path });
+    defer salvage.deinit();
+    errdefer std.debug.print("{s}{s}\n", .{ salvage.stdout, salvage.stderr });
+    try expectCliCode(&salvage, 0);
+    for ([_][]const u8{ "missing_stores", "store_missing", "has no file that the system gives access to", store_path }) |part| try expectContains(salvage.stdout, part);
+    var salvaged = try zova.Database.open(destination_path);
+    defer salvaged.deinit();
+    var rows = try salvaged.prepare("select count(*) from t");
+    defer rows.deinit();
+    try std.testing.expectEqual(zova.sqlite.Step.row, try rows.step());
+    try std.testing.expectEqual(@as(i64, 1), rows.columnInt64(0));
+}
+
 const LostStore = struct { kind: []const u8, name: []const u8, path: []const u8 };
 
 /// Salvage `main_path`, a set of which the files at `lost` are gone, first as
