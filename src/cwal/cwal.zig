@@ -356,7 +356,13 @@ pub const fault = struct {
     /// store's marker leaves them). An unbind that tore: "live-departed-early"
     /// (its store has no stamp when it is back) and "live-leaving-passed" (one
     /// pass judges the commits under it too); one that failed:
-    /// "live-leaving-kept" (its store never gets a stamp again). A last closer whose list of stores is out
+    /// "live-leaving-kept" (its store never gets a stamp again). A call that is
+    /// refused or fails (#931): "forgotten-at-claim" (the record of a file that
+    /// is refused later costs all stamps), "live-lost-unsynced" (a stamp that
+    /// could not be made unknown is lost), "live-not-back" (a removal or a
+    /// protection change that fails leaves none), "accepted-flag-cleared" (a
+    /// relocation that takes a changed store passes through a page that says
+    /// nothing). A last closer whose list of stores is out
     /// of date (#788): "stale-list-stamped" (records the stores it had),
     /// "close-list-fails" (cannot read the list again) and
     /// "stale-close-clean" (and marks the close as clean).
@@ -4992,6 +4998,10 @@ pub const Conn = struct {
     /// this set by an older path, or that only a dead bind's key lists. As
     /// for `unrecorded`: a refused open changes no record (#894).
     record_due: u32 = 0,
+    /// A store that this open claimed has a record that names another path
+    /// (`claimedElsewhere`): `-cwal-snap`'s stamps show nothing to this open,
+    /// and go before its record does (`forgetElsewhere`).
+    stamps_elsewhere: bool = false,
     rows_unread: bool = false,
     /// The first store that main's WAL lists at another path than its file,
     /// where nothing is: recovery refuses the set, unless it drops that commit.
@@ -7559,13 +7569,15 @@ pub const Conn = struct {
     /// A store was claimed elsewhere (`claimedElsewhere`). Its handles there
     /// stamped it in another `-cwal-snap`, and the stamps in this one no
     /// longer show what the store's file must be (#631). That is durable
-    /// before this set's name replaces the evidence. A replicated set is used
+    /// before this set's name replaces the evidence, and not done earlier: the
+    /// store can be a file that a relocation names and that recovery refuses,
+    /// and then the stamps still show what the set's own files must be (#931).
+    /// A replicated set is used
     /// under another name only together with its side files, so its stamps
     /// stay right, and a change they show must interrupt its history. The
     /// caller holds the store's ownership exclusively.
     fn forgetStamps(conn: *Conn) Error!void {
-        if (conn.archives and !fault.mutated("changed-after-move")) return;
-        if (fault.mutated("changed-elsewhere")) return;
+        if (!conn.forgets()) return;
         try conn.mapSnap();
         const page = conn.snap.?;
         if (Ended.of(page) == .unknown) return;
@@ -7576,12 +7588,31 @@ pub const Conn = struct {
         };
         if (!shown) return;
         conn.log("a store was claimed under another name since the last close", .{});
+        const before = page.*;
         @atomicStore(u64, &page.stamps_sum, 0, .seq_cst);
         if (live) voidLive(page);
         if (!fault.mutated("forgotten-unsynced")) {
-            try conn.syncSnap();
+            conn.syncSnap() catch |err| {
+                // The record stays, so nothing is forgotten.
+                for (&page.live, before.live) |*stamp, then| @atomicStore(u64, &stamp.sum, then.sum, .seq_cst);
+                @atomicStore(u64, &page.stamps_sum, before.stamps_sum, .seq_cst);
+                return err;
+            };
         } else if (hooks) snap_model.written(conn.snap_fd, page);
         test_delay.hit("claim-forgotten");
+    }
+
+    fn forgets(conn: *const Conn) bool {
+        if (conn.archives and !fault.mutated("changed-after-move")) return false;
+        return !fault.mutated("changed-elsewhere");
+    }
+
+    /// `forgetStamps`, if this open claimed a store whose record names another
+    /// path: recovery accepted the stores, and their records are next.
+    fn forgetElsewhere(conn: *Conn) Error!void {
+        if (!conn.stamps_elsewhere) return;
+        try conn.forgetStamps();
+        conn.stamps_elsewhere = false;
     }
 
     /// No stamp in `live` of this layout's page counts any more, once the
@@ -7627,7 +7658,9 @@ pub const Conn = struct {
                     (recorded != .ours or !try recordIs(fd, id)))
                 {
                     refused.* = if (others) .unrecorded else .due;
-                    if (try conn.claimedElsewhere(fd)) try conn.forgetStamps();
+                    if (try conn.claimedElsewhere(fd)) {
+                        if (fault.mutated("forgotten-at-claim")) try conn.forgetStamps() else if (conn.forgets()) conn.stamps_elsewhere = true;
+                    }
                     return fd;
                 }
             }
@@ -7732,6 +7765,7 @@ pub const Conn = struct {
     /// are this set's. Those that another set's record named are its own
     /// again only if main still lists them.
     fn recordRecovered(conn: *Conn) Error!void {
+        try conn.forgetElsewhere();
         try conn.recordStores(conn.unrecorded & ~conn.unlisted(), true);
         try conn.recordStores(conn.record_due, false);
     }
@@ -7739,6 +7773,7 @@ pub const Conn = struct {
     /// Record the claims of `stores` (`unrecorded` or `record_due`).
     fn recordStores(conn: *Conn, stores: u32, others: bool) Error!void {
         if (stores == 0) return;
+        try conn.forgetElsewhere();
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
@@ -8208,10 +8243,11 @@ pub const Conn = struct {
         const found = conn.stampOf(i) catch |err| if (fault.mutated("unread-status-unchanged")) null else return err;
         const now = found orelse return null;
         const then = page.stamps[i];
-        if (closed and stampsCount(page) and (then.size != 0 or fault.mutated("changed-no-stamp"))) {
+        if (closed and stampsCount(page) and !conn.stamps_elsewhere and (then.size != 0 or fault.mutated("changed-no-stamp"))) {
             return if (fault.mutated("changed-by-identity")) now.same(then) else now.sameContent(then);
         }
         if (closed and fault.mutated("absent-stamp-unread")) return null;
+        if (conn.stamps_elsewhere and !fault.mutated("live-elsewhere")) return null;
         const live = &page.live[i];
         if (!hasLive(@atomicLoad(u32, &page.layout, .seq_cst)) or !live.known()) return null;
         return live.shows(now);
@@ -8224,7 +8260,7 @@ pub const Conn = struct {
     pub fn leftComplete(conn: *Conn, i: usize) bool {
         const p = conn.snap orelse return false;
         if (fault.mutated("complete-by-live")) return (conn.asLeft(p, false, i) catch null) orelse false;
-        if (conn.ended != .closed or !stampsCount(p)) return false;
+        if (conn.ended != .closed or conn.stamps_elsewhere or !stampsCount(p)) return false;
         for ([_]usize{ 0, i }) |m| {
             const now = (conn.stampOf(m) catch null) orelse return false;
             if (p.stamps[m].size == 0 or !now.sameContent(p.stamps[m])) return false;
@@ -8263,15 +8299,20 @@ pub const Conn = struct {
         }
     }
 
-    /// Make `stamp` unknown, on the disk too, unless it is.
+    /// Make `stamp` unknown, on the disk too, unless it is. If that fails, the
+    /// caller does not change the file, and the stamp stays (#931).
     fn liveUnknown(conn: *Conn, stamp: *LiveStamp) Error!void {
-        if (@atomicLoad(u64, &stamp.sum, .seq_cst) == LiveStamp.unknown) return;
-        // A death or a failed sync in between leaves `unsynced`, so that the
-        // next caller syncs again.
+        const before = @atomicLoad(u64, &stamp.sum, .seq_cst);
+        if (before == LiveStamp.unknown) return;
+        // A death in between leaves `unsynced`, so that the next caller syncs
+        // again.
         @atomicStore(u64, &stamp.sum, if (fault.mutated("live-sync-once")) LiveStamp.unknown else LiveStamp.unsynced, .seq_cst);
         test_delay.hit("live-unsynced");
         if (!fault.mutated("live-unsynced")) {
-            try conn.syncSnap();
+            conn.syncSnap() catch |err| {
+                if (!fault.mutated("live-sync-once") and !fault.mutated("live-lost-unsynced")) @atomicStore(u64, &stamp.sum, before, .seq_cst);
+                return err;
+            };
         } else if (hooks) snap_model.written(conn.snap_fd, conn.snap.?);
         @atomicStore(u64, &stamp.sum, LiveStamp.unknown, .seq_cst);
         test_delay.hit("live-unknown");
@@ -8304,6 +8345,33 @@ pub const Conn = struct {
             try conn.liveUnknown(stamp);
             stamp.who = if (j == s) who else 0;
         }
+    }
+
+    /// The stamps in `live`, for `liveBack`.
+    pub const Lives = [max_members]LiveStamp;
+
+    pub fn liveNow(conn: *Conn) Lives {
+        return if (conn.snap) |p| p.live else @splat(.{});
+    }
+
+    /// A call that dropped the stamps of `members`, or gave them others, has
+    /// failed, and with it what the stamps would have hidden: they are as
+    /// `before` again (#931). With `unwritten`, only that of a file which the
+    /// call did not write.
+    pub fn liveBack(conn: *Conn, members: u32, before: *const Lives, unwritten: bool) void {
+        const p = conn.snap orelse return;
+        if (fault.mutated("live-not-back")) return;
+        for (&p.live, before, 0..) |*stamp, then, i| {
+            if (members & slotBit(i) == 0 or !then.known()) continue;
+            if (unwritten and !then.shows(os.fileStamp(conn.paths[i].ptr) orelse continue)) continue;
+            @atomicStore(u64, &stamp.sum, LiveStamp.unsynced, .seq_cst);
+            stamp.size = then.size;
+            stamp.mtime_ns = then.mtime_ns;
+            stamp.who = then.who;
+            @atomicStore(u64, &stamp.sum, then.sum, .seq_cst);
+        }
+        if (hooks) snap_model.written(conn.snap_fd, p);
+        conn.syncSnap() catch {};
     }
 
     /// Before the commit that takes slot `s` out of the set. Main's file can
@@ -8442,10 +8510,13 @@ pub const Conn = struct {
         // (`acceptedSaved`), also after a death or a failure.
         if (conn.began_clean) carryStamps(p);
         if (fault.mutated("live-accepted-early")) try conn.acceptedSaved();
-        @atomicStore(u32, &p.clean, 0, .seq_cst);
+        // The disk has them before it says that they count, and never that
+        // nothing does: a sync that fails, or a power loss, must not accept
+        // the files (#931).
+        if (fault.mutated("accepted-flag-cleared")) @atomicStore(u32, &p.clean, 0, .seq_cst);
         try conn.syncSnap();
         @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
-        if (hooks) snap_model.written(conn.snap_fd, p);
+        try conn.syncSnap();
     }
 
     /// The relocation that takes the changed stores is saved: what
@@ -8457,9 +8528,9 @@ pub const Conn = struct {
         }
     }
 
-    /// After `acceptedSaved`, once main has the new paths, with the set still
-    /// held alone: from here on, another file in the place of one of the taken
-    /// stores is seen, also after a death (#930).
+    /// After `acceptedSaved`, with the set still held alone: from here on,
+    /// another file in the place of one of the taken stores is seen, also after
+    /// a death (#930).
     pub fn acceptedStamped(conn: *Conn) void {
         if (fault.mutated("live-accepted-unstamped")) return;
         for (0..max_members) |i| {

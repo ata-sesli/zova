@@ -3928,6 +3928,8 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
     const path = conn.paths[slot];
     const wal = cwal.OpenWal.of(conn, slot);
     // Both write the file's header, which gets a new stamp below (#631).
+    const lives = conn.liveNow();
+    errdefer conn.liveBack(@as(u32, 1) << @intCast(slot), &lives, true);
     if (!mutated("live-protection-kept")) conn.liveForget(slot, path) catch |err| return mapError(err);
     if (on) protect.protect(path, wal) catch |err| return mapProtectError(err) else protect.unprotect(path, wal) catch |err| {
         if (err == error.ProtocolViolation) unprotectRefusedDetail(path);

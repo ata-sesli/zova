@@ -217,9 +217,14 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
     // Nor does an open refuse any more the changed files that the caller
     // accepts. After the commit this would be too late: it can write into
     // the WAL of such a file, which `relocateStores` then refuses.
-    if (relocation != null) {
-        conn.acceptChanged() catch |err| return cwal_set.mapError(err);
-        if (!mutated("drop-accepts-late")) conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+    if (relocation != null) conn.acceptChanged() catch |err| return cwal_set.mapError(err);
+    const lives = conn.liveNow();
+    var committed = false;
+    // Main still has the stores at the old paths then, where another file can
+    // be (#931).
+    errdefer if (!committed and relocation != null) conn.liveBack(conn.changed, &lives, false);
+    if (relocation != null and !mutated("drop-accepts-late")) {
+        conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
     }
     // No checkpoint before the commit (`Conn.lost_pending`): a commit of main
     // that a lost store lacks must stay in main's WAL until then. If the
@@ -248,6 +253,7 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
         errdefer for (rows.items) |*row| cwal_set.storeStays(conn, row.slot);
         for (rows.items) |*row| try cwal_set.storeLeaving(conn, row.slot);
         try db.commit();
+        committed = true;
     }
     conn.lostRemoved();
     // Not before the commit: a death would leave the stamps of the new files

@@ -143,3 +143,7 @@ test "database_moved_outcome_tests suite" {
 test "database_recovery_cut_tests suite" {
     _ = @import("database_recovery_cut_tests.zig");
 }
+
+test "database_kept_note_tests suite" {
+    _ = @import("database_kept_note_tests.zig");
+}

@@ -1229,15 +1229,15 @@ test "#631 a store written under another name opens after a kill or a power loss
     }
 }
 
-test "#631 mutations forgotten-unsynced and snap-clean-unsynced: a power loss brings the stamps from before the other name back" {
+test "#631 mutation forgotten-unsynced: a power loss brings the stamps from before the other name back" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // Once the store's record is written. Either sync of `-cwal-snap` before
-    // that is enough: the one with the void stamps, or that of recovery.
-    for ([_][]const u8{ "", "forgotten-unsynced", "snap-clean-unsynced" }) |mutation| {
+    // Once the store's record is written. The sync with the void stamps comes
+    // after that of recovery (#931), so it is enough, and needed.
+    for ([_][]const u8{ "", "snap-clean-unsynced" }) |mutation| {
         for (0..12) |seed| try testing.expect(try elsewhereEndsAt(mutation, "claim-recorded", 2, seed, true));
     }
     for (0..24) |seed| {
-        _ = elsewhereEndsAt("forgotten-unsynced,snap-clean-unsynced", "claim-recorded", 2, seed, true) catch |err| {
+        _ = elsewhereEndsAt("forgotten-unsynced", "claim-recorded", 2, seed, true) catch |err| {
             try testing.expectEqual(error.CommitSetNeedsRepair, err);
             return;
         };

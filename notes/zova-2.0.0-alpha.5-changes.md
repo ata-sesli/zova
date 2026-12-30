@@ -31,6 +31,11 @@ file was changed or replaced outside Zova. Before, such an open could succeed
 without the commits, or without the store, if the store had not been checkpointed
 since. To use the new file, accept it with `zova relocate-stores` (#930).
 
+A call that is refused or fails leaves this check as it was. Before,
+a `zova relocate-stores` that was refused because another database had bound the
+given file switched it off: an older copy at the store's recorded path then opened
+without an error and without the newest commits (#931).
+
 ## A store that another database bound
 
 - If a store's file was moved without its `-cwal-own` file, another database can
