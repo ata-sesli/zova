@@ -1140,8 +1140,10 @@ typedef struct zova_convert_sqlite_to_zova_request {
  * transaction with uncommitted changes in any file of the set; one that only
  * read does not stop it.
  *
- * Compact into one file also returns ZOVA_BUSY, on every handle, while a
- * prepared transaction holds the main file.
+ * Neither needs a lock that a prepared transaction or a write of another
+ * handle holds. Both work while the handle has a query open; compact into one
+ * file then needs the disk space of a second copy of main for a while, and
+ * fails if an index of main uses an SQL function that the program registered.
  */
 typedef struct zova_database_backup_request {
     zova_database *db;

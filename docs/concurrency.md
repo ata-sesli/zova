@@ -1419,12 +1419,9 @@ files up to the busy timeout. Two cases still return `Busy`:
 Reads of a held member see its last committed state, on every handle, also on
 the one that prepared.
 
-Any handle can back up the set at any time, without the undecided transaction.
-`compactTo` into one file is different: it
-reserves main for a moment, so on every handle it fails with `Busy` while a
-prepared transaction holds main, until that transaction is resolved, and while
-another handle's write transaction holds main for longer than the busy
-timeout. `backupTo`, and `compactTo` into store files, need no reservation.
+Any handle can back up or compact the set at any time, without the undecided
+transaction: `backupTo` and `compactTo` reserve nothing, so neither a prepared
+transaction nor another handle's write stops them.
 
 A membership change
 cannot remove a member a prepared transaction reads or writes, nor detach a

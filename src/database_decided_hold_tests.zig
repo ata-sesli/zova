@@ -957,15 +957,8 @@ fn copyCase(copy: Copy, stores: Stores, store_files: bool, decision: zova.Prepar
     try testing.expect(try query.step() == .row);
     try testing.expectEqual(0, try rows(&db, stores));
     const undecided = try d.path("copy.zova");
-    // `compactTo` into one file takes main's write lock for a pragma, which
-    // the hold of the transaction refuses until it is resolved.
-    if (copy == .compact and (stores == .none or (stores == .default and !store_files))) {
-        try testing.expectError(error.Busy, copy.run(&db, undecided, store_files));
-        try testing.expectEqual(0, try copyFiles(&d));
-    } else {
-        try copy.run(&db, undecided, store_files);
-        try testing.expectEqual(0, try copied(undecided, stores));
-    }
+    try copy.run(&db, undecided, store_files);
+    try testing.expectEqual(0, try copied(undecided, stores));
     try query.reset();
     _ = try db.resolvePrepared(one, decision);
     const last = try d.path("last.zova");

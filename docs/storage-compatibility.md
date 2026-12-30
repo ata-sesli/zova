@@ -1240,8 +1240,8 @@ a transaction still runs on the same handle, such as an `insert` whose
 `returning` rows are not all read. Read the rows or reset the statement first.
 A backup inside a transaction returns `Busy` as well when that transaction has
 uncommitted changes in any file of the set; one that only read does not stop it.
-See [holds and `Busy`](concurrency.md#holds-and-busy) for a single-file
-compaction beside a prepared transaction.
+Neither a prepared transaction nor another handle's write stops a backup or a
+compaction.
 
 A single-file compaction holds the read it copies the stores in until they are
 all copied, so the write-ahead logs cannot be reset meanwhile and can grow when
@@ -1249,7 +1249,9 @@ other handles write. `VACUUM INTO` reads main before that read starts. When
 another handle commits to main in between, the compaction copies main a second
 time, page by page, and compacts that copy into another new file. That takes
 longer, and for a while needs disk space beside the destination for a full copy
-of main and the compacted one; so does every compaction into store files. The
+of main and the compacted one; so does every compaction into store files, and
+one that starts while the handle itself has a query open, as `VACUUM INTO`
+cannot run then. The copy then holds what that query reads. The
 second pass of a single-file compaction runs on a connection of its own: it
 fails with `SqliteError` when an index of main uses an SQL function the
 application registered, and then the compaction leaves no file. A commit that

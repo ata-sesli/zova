@@ -576,9 +576,8 @@ impl SharedDatabase {
             .status_locked(unsafe { zova_sys::zova_database_backup(&request) })
     }
 
-    /// Write a compact copy to `destination`. Into one file it fails
-    /// with `Busy`, on every handle, while a prepared transaction holds the
-    /// main file. See [`SharedDatabase::backup_to`].
+    /// Write a compact copy to `destination`. Neither a prepared transaction
+    /// nor another handle's write stops it. See [`SharedDatabase::backup_to`].
     pub fn compact_to(&self, destination: impl AsRef<Path>, options: CompactOptions) -> Result<()> {
         let destination = path_to_cstring(destination.as_ref())?;
         let _guard = self.inner.enter()?;

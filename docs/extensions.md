@@ -357,7 +357,10 @@ over byte trigrams and orders ties by `document_id`.
 
 `zova_trgm_put`, `zova_trgm_delete`, and `zova_trgm_drop_index` change the index
 completely or not at all. After an error, inside a transaction too, the index is
-as it was before the call.
+as it was before the call. When one of them, or a search, fails with `Busy`,
+`Conflict` or `Interrupt`, the statement that called it returns that error, so
+the [rules for retrying](concurrency.md) apply. Every other error is
+`SqliteError`, with its cause in the error message.
 
 Zova 1.6.1, 2.0.0-alpha.1 and older versions did not do that: a write that
 failed or was killed there could leave an index that does not match itself. The

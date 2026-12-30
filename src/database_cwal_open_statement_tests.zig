@@ -1319,8 +1319,7 @@ test "#658: maintenance calls beside an open query lose nothing and take nothing
     const calls = [_]Call{
         .{ .what = "vacuum" },
         .{ .what = "backup", .file = ok, .set = ok },
-        // `VACUUM INTO` runs alone; a set with files of its own copies pages.
-        .{ .what = "compact", .set = ok },
+        .{ .what = "compact", .file = ok, .set = ok },
         .{ .what = "reclaim", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
         .{ .what = "checkpoint", .file = "ObjectTransactionActive", .set = "ObjectTransactionActive" },
         .{ .what = "changed", .file = "yes", .set = "yes" },

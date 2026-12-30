@@ -3745,7 +3745,9 @@ pub const Database = struct {
     /// committed state of every member. When main changed while
     /// `VACUUM INTO` ran, an inline copy takes main again, page by page, and
     /// compacts that copy, which needs more time and disk space, and fails
-    /// when an index of main uses an SQL function the caller registered.
+    /// when an index of main uses an SQL function the caller registered. A
+    /// query that is open on this handle has the same effect; the copy then
+    /// holds what the query reads, as with `backupTo`.
     ///
     /// Stores are copied as `backupTo` copies them: inline when every bound
     /// store is named `default` and `options.store_files` is not set, else
@@ -3773,24 +3775,34 @@ pub const Database = struct {
         // Format 13 copies are incremental whatever the source's mode, so
         // compaction is the conversion path for older files. SQLite keeps this
         // setting for every later `VACUUM` on this connection, which matches
-        // the format-13 creation policy.
-        try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
+        // the format-13 creation policy. Preparing the pragma sets it. Running
+        // it would write main, whose lock another write or a prepared
+        // transaction may hold (#876). A read-only handle is refused there,
+        // before any lock.
+        {
+            var mode = try self.prepare("pragma main.auto_vacuum = incremental");
+            defer mode.deinit();
+            if (self.isReadOnly() or cwal_set.mutated("compact-locks-main")) while (try mode.step() == .row) {};
+        }
         var vacuum_stmt = try self.prepare("vacuum into ?");
         defer vacuum_stmt.deinit();
 
         try files.create();
         try vacuum_stmt.bindText(1, files.main.unfinished);
+        // `VACUUM INTO` runs alone: beside a query of this handle, main is
+        // copied page by page, as when another handle changed it (#876).
+        const beside_query = !cwal_set.mutated("compact-vacuums-beside-query") and sqlite.runsStatement(self.sqlite_db.handle);
         // `VACUUM INTO` reads main outside any transaction, so another handle
         // can commit to main and a store before the stores are read (#655).
         const shares_read = self.cwal_conn != null;
         const vacuumed_version = if (shares_read) try self.dataVersion("main") else 0;
         const vacuumed_stores = self.stores_generation;
-        {
+        if (!beside_query) {
             if (self.cwal_conn) |conn| try cwal_set.beginVacuum(conn, true);
             defer if (self.cwal_conn) |conn| cwal_set.endVacuum(conn);
             try vacuum_stmt.expectDone();
         }
-        var main_changed = false;
+        var main_changed = beside_query;
         var needs_files = false;
         {
             // One read of every member at one commit, held through the store
@@ -3801,7 +3813,7 @@ pub const Database = struct {
             needs_files = self.copiesToFiles(options.store_files);
             // A set without stores, then and now, is main as vacuumed.
             const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
-            main_changed = shares_read and has_stores and try self.dataVersion("main") != vacuumed_version;
+            if (shares_read and has_stores and try self.dataVersion("main") != vacuumed_version) main_changed = true;
             if (main_changed and !needs_files) {
                 files.restart();
                 try files.create();
@@ -3820,7 +3832,9 @@ pub const Database = struct {
             return self.compactToFiles(&files, options);
         }
         cwal_set.hit("copy-main-copied");
-        if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
+        if (beside_query) {
+            try vacuumMainCopy(&files, self.extension_registry, "a query of this handle is open, and the copy of main made beside it", "; compact again once the query has ended");
+        } else if (main_changed) try vacuumMainCopy(&files, self.extension_registry, "main changed while it was compacted, and its second copy", "; compact again while nothing else writes to main");
         try self.finishCopy(&files, options.verify, options.progress);
     }
 
