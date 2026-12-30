@@ -1300,6 +1300,48 @@ test "mutations relocate-taken-refused and relocate-taken-wal: right names are r
     if (renamed.expectWhole(1)) |_| return error.TestUnexpectedResult else |_| {}
 }
 
+test "#920 swapped stores whose WALs stayed behind are refused when a check of a recorded path fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const fault = &cwal.fault;
+    defer {
+        fault.fail_tag = null;
+        fault.fail_at = 0;
+        fault.fail_sticky = false;
+        fault.mutate = "";
+    }
+    for ([_]bool{ false, true }) |mutated| for ([_]bool{ false, true }) |sticky| for (1..4) |at| {
+        errdefer std.debug.print("check {d}, later ones too: {}, mutation: {}\n", .{ at, sticky, mutated });
+        var renamed = try Renamed.init(&Renamed.twins, false, 1);
+        defer renamed.set.deinit();
+        try renamed.rename("", false);
+        var before = try relocate_tests.Snapshot.take(&renamed.set);
+        defer before.deinit();
+        fault.fail_tag = "check-old-path";
+        fault.fail_at = at;
+        fault.fail_sticky = sticky;
+        fault.fail_seen = 0;
+        const result = renamed.relocate(if (mutated) "unsure-old-path" else "");
+        const failed = fault.failSeen() >= at;
+        fault.fail_tag = null;
+        fault.fail_at = 0;
+        if (mutated) {
+            // The case that lost commits: the first check, and all after it.
+            if (at == 1 and sticky) {
+                try result;
+                if (renamed.expectWhole(1)) |_| return error.MutationMissed else |_| {}
+            }
+            continue;
+        }
+        try testing.expectError(if (failed) error.CantOpen else error.CommitSetNeedsRepair, result);
+        if (at == 1) try testing.expect(failed);
+        try before.expectSame(&renamed.set);
+        // The names as they were bring everything back.
+        try renamed.rename("", true);
+        var db = try Database.open(renamed.set.main);
+        db.deinit();
+    };
+}
+
 test "mutations relocate-wal-owners and relocate-linked-wal: a store does not have its own rows" {
     if (!cwal_set.available) return error.SkipZigTest;
     {

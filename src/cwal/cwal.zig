@@ -3316,6 +3316,11 @@ pub const certain = struct {
         return true;
     }
 
+    pub fn fileId(path: [*:0]const u8, comptime what: []const u8) os.Error!?FileId {
+        const checked = if (fault.shouldFail("check-" ++ what)) error.Io else os.fileId(path);
+        return checked catch |err| if (isMissing(err, what)) null else err;
+    }
+
     // Test mutations unsure-<what>: any error means missing, as before #920.
     fn isMissing(err: os.Error, comptime what: []const u8) bool {
         return err == error.NotFound or fault.mutated("unsure-" ++ what);

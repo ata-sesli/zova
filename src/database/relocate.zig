@@ -277,7 +277,12 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
 fn atRecordedPath(move: StoreMove, old: []const u8) Error!bool {
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
-    const file = cwal.fileId(old_z) orelse return false;
+    const checked = cwal.certain.fileId(old_z, "old-path") catch |err| {
+        const refused = cwal_set.mapError(cwal.ioOrBusy(err));
+        filesystem.setDetail(refused, "the system did not say what is at {s}, the recorded path of a store; nothing was changed; try again", .{old});
+        return refused;
+    };
+    const file = checked orelse return false;
     return file.same(cwal.fileId(move.path) orelse return error.CantOpen);
 }
 

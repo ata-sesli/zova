@@ -2,7 +2,8 @@
 //! memory, says nothing about the file (#920). Where "missing" makes Zova
 //! delete or overwrite something, or take a set for another kind, the call must
 //! fail and leave the files as they are. The same for the store of a dead bind
-//! is in replication_crash_tests.zig. Built with CWAL's test hooks (build.zig:
+//! is in replication_crash_tests.zig, and for the names of moved stores in
+//! database_relocate_crash_tests.zig. Built with CWAL's test hooks (build.zig:
 //! test-cwal-membership).
 
 const std = @import("std");
