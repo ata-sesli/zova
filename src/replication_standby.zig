@@ -321,7 +321,8 @@ fn readBootstrapPosition(path: [:0]const u8) Error!Record {
 fn copyBootstrapMember(bootstrap_dir: []const u8, member: Member, to: [:0]const u8) Error!void {
     var buffer: [max_path_bytes]u8 = undefined;
     const from = std.fmt.bufPrintSentinel(&buffer, "{s}/{d}.zova", .{ bootstrap_dir, member.slot }, 0) catch return error.Io;
-    const in = os.open(from, .{}) catch return error.ReplicationNeedsBootstrap;
+    // Only a missing file shows that this is not a whole bootstrap (#913).
+    const in = os.open(from, .{}) catch |err| return if (err == error.NotFound or cwal.fault.mutated("unopened-bootstrap-missing")) error.ReplicationNeedsBootstrap else error.Io;
     defer os.close(in);
     const len = @as(u64, member.db_pages) * member.page_size;
     if (sidecar_module.fileSize(in) != len) return error.ReplicationFormatCorrupt;
@@ -1162,25 +1163,38 @@ fn writeMainAsBefore(conn: *cwal.Conn) Error!void {
 /// replica takes no marker number. The promoted node's marker floor is this
 /// or the highest number of an open prepare.
 fn newestMarker(conn: *cwal.Conn) Error!u64 {
+    sidecar_module.crashPoint("promote-markers");
     var newest: u64 = 0;
     const was_internal = conn.internal;
     conn.internal = true;
     defer conn.internal = was_internal;
     for (0..sidecar_module.max_members) |slot| {
         if (!conn.has(slot)) continue;
-        var sql_buffer: [128]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"." ++ cwal.marker_table ++ " where k = 0", .{conn.schemas[slot]}, 0) catch return error.Io;
-        var statement: ?*c.sqlite3_stmt = null;
-        defer _ = c.sqlite3_finalize(statement);
-        // No marker table: no cross-file commit reached this member.
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) continue;
-        switch (c.sqlite3_step(statement)) {
-            c.SQLITE_ROW => newest = @max(newest, std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse return error.ProtocolViolation),
-            c.SQLITE_DONE => {},
-            else => return error.Sqlite,
-        }
+        const marker = memberMarker(conn.db, conn.schemas[slot]) catch |err| if (cwal.fault.mutated("unread-newest-none")) continue else return err;
+        newest = @max(newest, marker);
     }
     return newest;
+}
+
+/// The marker number of the member attached as `schema`; 0 if it has no marker
+/// table, so no cross-file commit reached it. Its table list is read for that:
+/// a statement that finds no such table can go by the list as this connection
+/// read it before the last apply, if the read that shows a newer one fails. A
+/// marker that could not be read is an error, or the promoted set could take
+/// numbers that its members already have (#914).
+fn memberMarker(db: ?*c.sqlite3, schema: []const u8) Error!u64 {
+    var sql_buffer: [160]u8 = undefined;
+    const tables = std.fmt.bufPrintSentinel(&sql_buffer, "select count(*) from \"{s}\".sqlite_schema where type = 'table' and name = '" ++ cwal.marker_table ++ "'", .{schema}, 0) catch return error.Io;
+    if (try queryInt(db, tables) == 0) return 0;
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"." ++ cwal.marker_table ++ " where k = 0", .{schema}, 0) catch return error.Io;
+    var statement: ?*c.sqlite3_stmt = null;
+    defer _ = c.sqlite3_finalize(statement);
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return error.Sqlite;
+    return switch (c.sqlite3_step(statement)) {
+        c.SQLITE_ROW => std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse error.ProtocolViolation,
+        c.SQLITE_DONE => 0,
+        else => error.Sqlite,
+    };
 }
 
 /// Step 5 of `promote`, with the set held alone: put the page's marker

@@ -631,6 +631,47 @@ test "#890 standby create: a damaged bootstrap file gives ReplicationNeedsBootst
     try checkDamagedStore();
 }
 
+/// Creates a standby from a bootstrap with a member file, main's or a store's,
+/// that cannot be opened, and then without it. The bootstrap is still good.
+pub fn checkUnopenedMember() !void {
+    // Windows has no such permission.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var db = try fx.open(set.main);
+    defer db.deinit();
+    _ = try db.exportBootstrap(set.bootstrap, null);
+    var store_buffer: [16]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buffer, "{d}.zova", .{(try db.storeView(.vector, "vec")).slot});
+    var n: usize = 0;
+    for ([_][]const u8{ "0.zova", store }) |name| {
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try pathIn(&buffer, set.bootstrap, name);
+        var away_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const away = try std.fmt.bufPrintSentinel(&away_buffer, "{s}-away", .{path}, 0);
+        for ([_]bool{ true, false }) |there| {
+            // A create that failed leaves its files.
+            var name_buffer: [32]u8 = undefined;
+            var standby_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const standby = try testingDbPath(&standby_buffer, tmp.sub_path[0..], try std.fmt.bufPrint(&name_buffer, "unopened-{d}.zova", .{n}));
+            n += 1;
+            if (there) try testing.expectEqual(@as(c_int, 0), std.c.chmod(path.ptr, 0)) else try os.rename(path.ptr, away.ptr);
+            const created = replication.Standby.create(standby, set.bootstrap);
+            if (there) try testing.expectEqual(@as(c_int, 0), std.c.chmod(path.ptr, 0o644)) else try os.rename(away.ptr, path.ptr);
+            try testing.expectError(if (there) error.SqliteError else error.ReplicationNeedsBootstrap, created);
+        }
+    }
+    try replication.Standby.create(set.standby, set.bootstrap);
+    try expectStandbyOpen(set.standby, &.{});
+}
+
+test "#913 standby create: a bootstrap's member file that cannot be opened is an error, not ReplicationNeedsBootstrap" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkUnopenedMember();
+}
+
 // -- Kills ------------------------------------------------------------------
 
 /// The points of an export a process is killed at: before `prepared` is

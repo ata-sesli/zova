@@ -12,6 +12,9 @@ const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const membership = @import("database_cwal_membership_tests.zig");
 const test_child = @import("test_child.zig");
+const node_state = @import("cwal/node_state.zig");
+const replication = @import("replication.zig");
+const standby_tests = @import("replication_standby_tests.zig");
 const c = @import("sqlite.zig").c;
 
 const testing = std.testing;
@@ -293,6 +296,54 @@ test "#900 low memory in recovery loses no commit" {
     try sweep(.memory, false, 1, memory_step);
 }
 
+/// The first open after such a death, while the store may only be read and its
+/// file is no database: only `cut` bytes of it are there, or the first page's
+/// header is overwritten. It fails and changes no file, and once the store's
+/// bytes are back the commit is there.
+fn openDamaged(set: *Crashed, cut: ?usize) !void {
+    const arena = set.d.arena.allocator();
+    try set.restore();
+    const whole = (try filesOf(set, arena))[2];
+    const damaged = try arena.dupe(u8, whole);
+    if (cut == null) @memset(damaged[0..16], 0xa5);
+    try set.d.tmp.dir.writeFile(testing.io, .{ .sub_path = "store.zova", .data = damaged[0 .. cut orelse damaged.len] });
+    const before = try filesOf(set, arena);
+    try setMode(set.store, 0o444);
+    const opened = Database.open(set.main);
+    try setMode(set.store, 0o644);
+    var told: ?anyerror = null;
+    if (opened) |handle| {
+        var db = handle;
+        db.deinit();
+    } else |err| told = err;
+    var changed = false;
+    for (before, try filesOf(set, arena)) |a, b| changed = changed or !std.mem.eql(u8, a, b);
+    try set.d.tmp.dir.writeFile(testing.io, .{ .sub_path = "store.zova", .data = whole });
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    if (!std.mem.eql(i64, &try counts(&db), &.{ 1, 1 })) return error.CommitLost;
+    try testing.expect(!changed);
+    try testing.expectEqual(@as(?anyerror, error.SqliteError), told);
+}
+
+test "#915 a store that is no database, and may only be read, loses no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows has no such permission.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Crashed = undefined;
+    try set.init();
+    defer set.deinit();
+    // The files are written anew, so main's time changes too, and the check
+    // for a store that was changed alone says nothing.
+    for ([_]?usize{ null, 19, 20 }) |cut| {
+        errdefer std.debug.print("#915 cut to {?d} bytes\n", .{cut});
+        try openDamaged(&set, cut);
+        cwal.fault.mutate = "not-a-database-no-marker";
+        defer cwal.fault.mutate = "";
+        try testing.expectError(error.CommitLost, openDamaged(&set, cut));
+    }
+}
+
 // ---- calls on a prepared transaction
 const vectors: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = zova.default_store_name } };
 
@@ -454,4 +505,86 @@ test "#890 a read error while preparing is not reported as misuse" {
 
 test "#890 low memory while preparing is not reported as misuse" {
     try unreadPrepare(.memory);
+}
+
+/// What fails while a promotion reads the members' markers: from the point
+/// where it starts to until the one after it.
+var marker_failure: Kind = undefined;
+var marker_at: usize = 0;
+var marker_reached = false;
+
+fn failMarkers(name: []const u8) void {
+    if (std.mem.eql(u8, name, "promote-markers")) failAt(marker_failure, marker_at);
+    if (std.mem.eql(u8, name, "promote-fence")) marker_reached = ended(marker_failure);
+}
+
+/// Promote a standby whose main alone has the source's newest marker, and fail
+/// read or allocation number `at` of those that read the markers. True if there
+/// were as many. The promoted set starts from that marker, whether the first
+/// call succeeded or the one after an error.
+fn promoteUnread(kind: Kind, at: usize) !bool {
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    // The other member with this marker is no longer in the set.
+    try fixture.source.unbind("two");
+    const newest = blk: {
+        var db = try Database.open(fixture.source.main);
+        defer db.deinit();
+        const main = try standby_tests.markerTxn(&db, "main");
+        try testing.expect(main > try standby_tests.markerTxn(&db, "one"));
+        break :blk main;
+    };
+    const bytes = try fixture.source.cut();
+    defer testing.allocator.free(bytes);
+    var handle = try replication.Standby.open(testing.allocator, fixture.main);
+    {
+        errdefer handle.close();
+        try handle.receive(bytes);
+    }
+    marker_failure = kind;
+    marker_at = at;
+    marker_reached = false;
+    cwal.test_delay.point_hook = failMarkers;
+    defer cwal.test_delay.point_hook = null;
+    const promoted = handle.promote();
+    cwal.test_delay.point_hook = null;
+    if (!marker_reached) marker_reached = ended(kind);
+    if (promoted) |_| {} else |err| {
+        testing.expect(marker_reached and (err == error.SqliteError or err == error.NoMemory)) catch |failed| {
+            std.debug.print("{t} {d}: {t}\n", .{ kind, at, err });
+            return failed;
+        };
+        var again = try replication.Standby.open(testing.allocator, fixture.main);
+        _ = try again.promote();
+    }
+    const node = (try node_state.read(fixture.main)).?;
+    if (node.marker_floor != newest) {
+        std.debug.print("{t} {d}: floor {d}, marker {d}\n", .{ kind, at, node.marker_floor, newest });
+        return error.MarkerLost;
+    }
+    return marker_reached;
+}
+
+fn promoteUnreadAll(kind: Kind) !void {
+    if (!cwal_set.available) return error.SkipZigTest;
+    if (kind == .memory) try install();
+    var at: usize = 1;
+    while (try promoteUnread(kind, at)) at += if (kind == .memory) 3 else 1;
+    // Something was made to fail.
+    try testing.expect(at > 1);
+}
+
+test "#914 a promotion that cannot read a member's marker does not start from an older one" {
+    try promoteUnreadAll(.memory);
+}
+
+test "#914 a disk error while a promotion reads the markers does not make it start from an older one" {
+    try promoteUnreadAll(any_read);
+}
+
+test "#914 mutation unread-newest-none: the marker that could not be read is lost" {
+    cwal.fault.mutate = "unread-newest-none";
+    defer cwal.fault.mutate = "";
+    try testing.expectError(error.MarkerLost, promoteUnreadAll(.memory));
 }
