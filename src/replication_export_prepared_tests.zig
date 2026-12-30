@@ -590,6 +590,47 @@ test "#890 standby create: a bootstrap file that cannot be read is a read error,
     try src_fx.resolve(&other, xid, true);
 }
 
+/// Reading a damaged file again does not help: the standby needs another
+/// bootstrap. The file's first page is damaged behind its header, or all its
+/// other pages are (`damaged-store-unread` reports a read error).
+pub fn checkDamagedStore() !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var db = try fx.open(set.main);
+    defer db.deinit();
+    var other = try fx.open(set.main);
+    defer other.deinit();
+    const xid = xidOf(22);
+    try src_fx.prepare(&other, .vec, xid, 702);
+    _ = try db.exportBootstrap(set.bootstrap, null);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var store_buffer: [16]u8 = undefined;
+    const store = try std.fmt.bufPrint(&store_buffer, "{d}.zova", .{(try db.storeView(.vector, "vec")).slot});
+    const path = try pathIn(&buffer, set.bootstrap, store);
+    const whole = try readFile(path);
+    defer testing.allocator.free(whole);
+    const broken = try testing.allocator.dupe(u8, whole);
+    defer testing.allocator.free(broken);
+    const header_len = 100;
+    for ([_][2]usize{ .{ header_len, page_size }, .{ page_size, whole.len } }) |range| {
+        @memcpy(broken, whole);
+        @memset(broken[range[0]..range[1]], 0xee);
+        try writeFile(path, broken);
+        try testing.expectError(error.ReplicationNeedsBootstrap, replication.Standby.create(set.standby, set.bootstrap));
+    }
+    try writeFile(path, whole);
+    try replication.Standby.create(set.standby, set.bootstrap);
+    try expectStandbyOpen(set.standby, &.{xid});
+    try src_fx.resolve(&other, xid, true);
+}
+
+test "#890 standby create: a damaged bootstrap file gives ReplicationNeedsBootstrap" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try checkDamagedStore();
+}
+
 // -- Kills ------------------------------------------------------------------
 
 /// The points of an export a process is killed at: before `prepared` is

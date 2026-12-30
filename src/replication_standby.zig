@@ -272,8 +272,8 @@ fn checkStore(m: format.PreparedMemberView, incarnation: u64, store_id: ?[32]u8)
 
 /// The store id in the member file at `path`, which no connection has open
 /// (closing a file drops this process's locks on it); null if there is no
-/// file or it holds none. A read that failed is an error: it does not show
-/// another store (#890).
+/// file, it holds none, or it is damaged. A read that failed is an error: it
+/// does not show another store (#890).
 fn fileStoreId(path: [:0]const u8) Error!?[32]u8 {
     var db = filesystem.openImmutable(path) catch |err| return if (err == error.NotZovaDatabase or isMissingPath(path)) null else error.Sqlite;
     defer db.deinit();
@@ -285,11 +285,11 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db)) null else error.Sqlite;
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
     switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {},
         c.SQLITE_DONE => return null,
-        else => return error.Sqlite,
+        else => return if (damaged(db)) null else error.Sqlite,
     }
     const text = columnText(statement, 0);
     if (text.len == 0 and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOMEM) return error.Sqlite;
@@ -297,6 +297,12 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     if (text.len != 2 * id.len) return null;
     _ = std.fmt.hexToBytes(&id, text) catch return null;
     return id;
+}
+
+/// Whether the statement that `db` just failed to run failed because the file
+/// is damaged: a repeated read finds the same, only another file helps.
+fn damaged(db: ?*c.sqlite3) bool {
+    return c.sqlite3_errcode(db) & 0xff == c.SQLITE_CORRUPT and !cwal.fault.mutated("damaged-store-unread");
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
