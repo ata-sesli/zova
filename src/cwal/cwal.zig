@@ -7465,9 +7465,9 @@ pub const Conn = struct {
 
     fn syncRecord(fd: c_int, modelled: bool) Error!void {
         const cell = if (hooks) raw_file.Cell("own") else struct {};
-        if (modelled and !cell.syncing(fd)) return error.Io;
+        if (hooks and modelled and !cell.syncing(fd)) return error.Io;
         os.sync(fd, .full) catch return error.Io;
-        if (modelled) cell.synced(fd);
+        if (hooks and modelled) cell.synced(fd);
     }
 
     /// Write `id` as the record of the store at `path`, and share the claim
