@@ -907,7 +907,9 @@ static void zovaSkipChanges(VdbeOp *aOp, int nOp){
       break;
     case OP_Insert:
     case OP_Delete:
-      if( aOp[i].p4type==P4_TABLE ) aOp[i].p4type = P4_NOTUSED;
+      if( aOp[i].p4type!=P4_TABLE ) break;
+      aOp[i].p4type = P4_NOTUSED;
+      aOp[i].p4.pTab = 0;
   }
 }
 
