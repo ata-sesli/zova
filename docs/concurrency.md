@@ -592,7 +592,10 @@ Commits cost the same as without the protocol, and opening a database costs more
   fails to open with `MemberOwned`, names the store and loses nothing. To use
   it again, unbind the store from the other database and put a backup of the
   store at its path, or copy the rest with `zova salvage`, which names the
-  store as left out.
+  store as left out. Two limits apply to such a bind: a prepared transaction
+  of the moved database that holds the store can no longer be committed, and
+  the new owner may see the store's part of a commit that a crash of the moved
+  database interrupted.
 - **A store that is being bound.** From the moment a bind has found the store
   free until it has recorded the new owner, nothing shows whose the store is.
   An open, `zova relocate-stores`, another bind, or a handle that attaches the
@@ -606,7 +609,10 @@ Commits cost the same as without the protocol, and opening a database costs more
   bind or a finished unbind still names it, and fails with `MemberOwned`
   otherwise. If the database that claimed the store last is no longer at its
   path and the store does not show whose it is, the open fails with
-  `CommitSetNeedsRepair`, names the store and changes nothing. 2.0.0-alpha.1
+  `CommitSetNeedsRepair`, names the store and changes nothing. If the
+  `-cwal-own` file is missing or was damaged by a power loss, the store's own
+  content decides: a database whose list shows an older bind of it than the
+  store does leaves it alone in the same way. 2.0.0-alpha.1
   let a second database bind a listed store. If that bind did not finish, the
   first database opens with all its commits if it was closed and its files
   were not moved or written since. Otherwise it fails with

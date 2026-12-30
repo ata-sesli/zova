@@ -437,6 +437,7 @@ fn peekStore(path: [:0]const u8, owner: ?*sqlite.c.sqlite3, out: *cwal.Peek) cwa
     // The owner's connection stays the engine's.
     var db: sqlite.Database = if (owner) |handle| .{ .handle = handle } else openImmutable(path) catch return error.Sqlite;
     defer if (owner == null) db.deinit();
+    errdefer out.damaged = sqlite.c.sqlite3_errcode(db.handle) & 0xff == sqlite.c.SQLITE_CORRUPT;
     out.marker = try cwal.markerOf(db.handle);
     var stmt = db.prepare("select value from _zova_meta where key = 'bound_set_id'") catch {
         // Not a store: it has no binding.

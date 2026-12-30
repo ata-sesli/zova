@@ -4495,6 +4495,9 @@ pub const Peek = struct {
     /// Null if it was never bound. An unbind leaves the id.
     binding: ?BindingId = null,
     marker: Marker = .{},
+    /// The file could not be read because its content is damaged, as a power
+    /// loss during a checkpoint leaves it. Set with the error.
+    damaged: bool = false,
 };
 
 /// Fill `out` from the store at `path`: through `owner` (`ownMember`) if its
@@ -7194,8 +7197,11 @@ pub const Conn = struct {
     /// no file.
     /// `ProtocolViolation`, with the store in `unclaimed`, when nothing shows
     /// whose the store is.
+    ///
+    /// Without a record, which a power loss can take, the store's own binding
+    /// decides: another set may have bound it since (#917).
     fn mayTake(conn: *Conn, path: [:0]const u8, claim: Claim, recorded: Recorded, fd: c_int) Error!Taking {
-        if (recorded == .none and claim != .key) return .yes;
+        if (recorded == .none and claim != .key and fault.mutated("unrecorded-row-taken")) return .yes;
         switch (claim) {
             .any => return .yes,
             // `acquireMemberOnce` decides it.
@@ -7205,8 +7211,15 @@ pub const Conn = struct {
             .file => return .no,
             .row => |row| {
                 const binding = row.binding;
-                const found = (try conn.peekStore(path)).seen.binding;
-                if (binding == null or found == null) return if (recorded == .gone) .yes else .no;
+                var store: Peeked = .{};
+                conn.peekInto(path, &store) catch |err| {
+                    // A binding that cannot be read is not another one.
+                    // Recovery may restore the file, and the open checks it.
+                    if (recorded == .none and (store.seen.damaged or err == error.MemberOwned) and !fault.mutated("unread-binding-refused")) return .yes;
+                    return err;
+                };
+                const found = store.seen.binding;
+                if (binding == null or found == null) return if (recorded != .other) .yes else .no;
                 if (!std.mem.eql(u8, &found.?, &binding.?)) return .no;
                 // This set was moved, or main is a file copy of the one that
                 // the record names, and a commit here would be torn there.
@@ -7220,7 +7233,8 @@ pub const Conn = struct {
                 // (`prepareStore`), and only its activation writes frames.
                 const store = try conn.peekStore(path);
                 if (!store.frames and store.seen.marker.txn != 0) return .no;
-                if (recorded == .none) return .yes;
+                // Frames with a binding can be another set's commits.
+                if (recorded == .none) return if (store.frames and store.seen.binding != null and !fault.mutated("unrecorded-key-taken")) .no else .yes;
                 if (!store.frames and (!store.protected or store.seen.binding == null)) return .yes;
                 conn.log("{s}: listed by a dead bind, last claimed by a database that is gone", .{path});
                 unclaimed.set(path);
@@ -7253,15 +7267,21 @@ pub const Conn = struct {
         return shares(conn, path, &own, bufPrintZ(&buf, "{s}", .{other}) catch return error.Io);
     }
 
-    const Peeked = struct { seen: Peek, frames: bool, protected: bool };
+    const Peeked = struct { seen: Peek = .{}, frames: bool = false, protected: bool = false };
 
     /// Read the store at `path`, which nobody holds, without changing its
     /// files.
     fn peekStore(conn: *Conn, path: [:0]const u8) Error!Peeked {
+        var out: Peeked = .{};
+        try conn.peekInto(path, &out);
+        return out;
+    }
+
+    /// `peekStore`, for a caller that asks why it failed.
+    fn peekInto(conn: *Conn, path: [:0]const u8, out: *Peeked) Error!void {
         const peek = conn.peek orelse return error.ProtocolViolation;
         const state = try protect.inspect(path);
-        var out: Peeked = .{
-            .seen = .{},
+        out.* = .{
             .frames = @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size,
             .protected = state.protected,
         };
@@ -7273,7 +7293,6 @@ pub const Conn = struct {
             if (owner == null) return error.MemberOwned;
         }
         try peek(path, owner, &out.seen);
-        return out;
     }
 
     /// `acquireMemberOnce`, repeated for `os.remnant_ms` while another set owns
