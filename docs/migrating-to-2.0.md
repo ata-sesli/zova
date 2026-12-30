@@ -3,8 +3,9 @@
 This guide is for applications that use Zova 1.5 or 1.6. It lists what to do
 with existing databases and what to change in code. The release notes of
 [2.0.0-alpha.1](../.github/release-notes/v2.0.0-alpha.1.md),
-[2.0.0-alpha.2](../.github/release-notes/v2.0.0-alpha.2.md) and
-[2.0.0-alpha.3](../.github/release-notes/v2.0.0-alpha.3.md) list the new features.
+[2.0.0-alpha.2](../.github/release-notes/v2.0.0-alpha.2.md),
+[2.0.0-alpha.3](../.github/release-notes/v2.0.0-alpha.3.md) and
+[2.0.0-alpha.4](../.github/release-notes/v2.0.0-alpha.4.md) list the new features.
 
 2.0 is in pre-release. Its API, ABI and storage format can still change before
 2.0.0, so keep your 1.x databases and backups.
