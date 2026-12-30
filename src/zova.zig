@@ -1562,9 +1562,7 @@ pub const Database = struct {
     /// it; ordinary handles open it read-only until `Standby.promote`
     /// (#365) renames the directory.
     fn refuseWritableStandby(path: []const u8) Error!void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const dir = std.fmt.bufPrint(&buffer, "{s}-standby", .{path}) catch return;
-        ensurePathExists(dir) catch return;
+        if (!try cwal_set.hasStandbyDir(path)) return;
         filesystem.setDetail(error.ReplicationStandby, "the database is a replication standby; open it read-only or promote it", .{});
         return error.ReplicationStandby;
     }
@@ -1665,17 +1663,14 @@ pub const Database = struct {
     /// report. A protected file's page 1 is transformed (#359) and only a
     /// CWAL set, all in WAL mode, protects one.
     /// `moves` are the new files of moved stores.
-    fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove) Error!void {
+    fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove, look: *cwal_set.Look) Error!void {
         if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path, "rollback");
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         if (moves.len > 0) try store_routing.attachMoves(&db, path, moves);
         var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| return if (mayBeTorn(err)) {} else err;
         defer rows.deinit(std.heap.c_allocator);
-        for (rows.items) |row| {
-            if (!filesystem.canAccess(row.path, .{}) or try cwal_set.isProtected(row.path)) continue;
-            if (!try wal_mode.fileIsWal(row.path)) return wal_mode.refuseMemberOutOfWal(row.path, "rollback");
-        }
+        for (rows.items) |row| try cwal_set.refuseStoreOutOfWal(path, row.path, look);
     }
 
     /// Experimental: open a CWAL set whose open was refused with
@@ -1840,7 +1835,7 @@ pub const Database = struct {
     /// With `drop`, for `dropLostStores`: the stores it names have no file.
     /// Both, if that call also names moved stores.
     fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *cwal_set.Look) cwal_set.OpenError!Database {
-        if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{});
+        if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{}, look);
         const conn = try cwal_set.open(path, options, relocation, drop, look);
         var raw = cwal_set.connection(conn);
         errdefer cwal_set.close(conn, &raw);
@@ -2271,7 +2266,9 @@ pub const Database = struct {
     /// that file away. So does a file or directory of the set that this
     /// process cannot write (`ReadOnly`, with a detail naming it), and so does
     /// a bind that died and cannot be undone now, because a prepared
-    /// transaction holds main (`Busy`, with a detail naming the store).
+    /// transaction holds main (`Busy`, with a detail naming the store), and
+    /// so does a failed check whether the set has a history already
+    /// (`CantOpen`): call it again.
     /// Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
@@ -2280,11 +2277,11 @@ pub const Database = struct {
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        var left_wal = false;
-        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
+        var not_begun = false;
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &not_begun) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or left_wal;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or not_begun;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -2298,17 +2295,19 @@ pub const Database = struct {
     /// `enableReplication`, and `Busy` while a prepared transaction is
     /// outstanding. A file or directory of the set that this process cannot
     /// write fails it before anything changes (`ReadOnly`, with a detail
-    /// naming it). Nothing to do on a set without replication.
+    /// naming it), and so does a failed check of the state file (`CantOpen`):
+    /// call it again. Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
         try self.requireReplicable();
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
+        var not_begun = false;
+        cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db, &not_begun) catch |err| {
             // `Busy` after the disable began (Windows, a file another program
             // keeps open): the next read-write open finishes it.
-            const refused = err == error.Busy or err == error.ReadOnly;
+            const refused = err == error.Busy or err == error.ReadOnly or not_begun;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -5107,8 +5106,8 @@ pub const Database = struct {
         // stores already bound.
         const both = Footprint.main.write | Footprint.member(slot).write;
         try self.sqlite_db.beginDeclared(.{ .read = cwal_set.presentMembers(conn) | both, .write = both });
-        var committed = false;
-        errdefer if (!committed) self.sqlite_db.rollback() catch {};
+        var ended = false;
+        errdefer if (!ended) self.sqlite_db.rollback() catch {};
         try self.checkCwalBind(kind, name, mode);
         const copied = if (mode == .split) try storage.counts(&self.sqlite_db, .main) else std.mem.zeroes(@FieldType(storage.SplitResult, "copied"));
         const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
@@ -5134,11 +5133,23 @@ pub const Database = struct {
             if (!std.meta.eql(copied, try storage.counts(&self.sqlite_db, schema))) return error.BoundStoreInvalid;
         }
         cwal_set.setMemberOp(conn, true, slot, "bind-window");
-        // Once the commit is published, a failure is a failed commit, not
-        // an undo: fence recovery keeps or drops the activation (4.6).
+        // A commit that fails can have reached some of the files. Main's
+        // list says whether the store is bound, once that commit is finished
+        // or rolled back there; only then is the bind undone (4.6).
         undo = false;
-        try self.sqlite_db.commit();
-        committed = true;
+        cwal_set.commitBind(&self.sqlite_db) catch |err| {
+            self.sqlite_db.rollback() catch {};
+            ended = true;
+            switch (cwal_set.settleFailedBind(conn, slot)) {
+                .bound => {},
+                .unbound => {
+                    undo = true;
+                    return err;
+                },
+                .unknown => return err,
+            }
+        };
+        ended = true;
         cwal_set.hit("bind-committed");
 
         // Step 9.

@@ -1252,11 +1252,18 @@ pub const Cwal1WriterLock = struct {
 
     /// After the copy: `Busy` if a 1.6.0 writer opened the set meanwhile. It
     /// makes the lock file before it writes and never deletes it, so without
-    /// a file there was no writer.
+    /// a file there was no writer. `CantOpen` if the system does not say.
     pub fn requireNoWriter(self: *const Cwal1WriterLock, main_path: []const u8) Error!void {
         if (self.file != null) return;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        if (pathExists(try lockPath(&buffer, main_path))) return error.Busy;
+        const path = try lockPath(&buffer, main_path);
+        std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| {
+            if (err == error.FileNotFound) return;
+            // The copy may lack what a writer wrote meanwhile (#920).
+            @import("filesystem.zig").setDetail(error.CantOpen, "the system did not say whether {s} exists, so Zova cannot tell whether Zova 1.6.0 wrote to the source during the copy; nothing was migrated; try again", .{path});
+            return error.CantOpen;
+        };
+        return error.Busy;
     }
 
     pub fn release(self: *Cwal1WriterLock) void {

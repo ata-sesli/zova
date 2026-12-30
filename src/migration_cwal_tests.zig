@@ -741,9 +741,14 @@ const LockFileWriter = struct {
     set: *Set,
     writes: bool,
     seen: bool = false,
+    /// After the last copy, the source's folder cannot be searched.
+    hides: bool = false,
 
     fn report(context: ?*anyopaque, event: zova.Progress) zova.Error!void {
         const self: *LockFileWriter = @ptrCast(@alignCast(context.?));
+        if (self.hides and event.member == .vector_store and event.phase == .migrate) {
+            @import("zova_test_support.zig").testingChmod(self.set.dir, 0) catch return error.SqliteError;
+        }
         if (self.seen or event.member != .object_store or event.phase != .migrate) return;
         self.seen = true;
         if (self.writes) self.write() catch return error.SqliteError;
@@ -786,5 +791,35 @@ test "migrate of a cwal-1 set sees a 1.6.0 writer where it can make no lock file
             try set.expectUnchanged();
         }
         try std.testing.expect(writer.seen);
+    }
+}
+
+test "#920 migrate of a cwal-1 set fails when it cannot check for a 1.6.0 writer" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows cannot hide a folder's files from the process that owns them.
+    if (@import("builtin").os.tag == .windows or std.c.getuid() == 0) return error.SkipZigTest;
+    const chmod = @import("zova_test_support.zig").testingChmod;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ false, true }) |writes| {
+        var set = try setUp(&tmp, "hidden-" ++ (if (writes) "writer" else "quiet"), .{ .stem = "cwal1-clean", .stores = &.{ objects, vectors }, .cwal1 = true }, &.{});
+        defer set.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const destination = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/out-{}.zova", .{ tmp.sub_path[0..], writes }, 0);
+        try chmod(set.dir, 0o555);
+        defer chmod(set.dir, 0o755) catch {};
+        var writer: LockFileWriter = .{ .set = &set, .writes = writes, .hides = true };
+        const options: zova.MigrateOptions = .{ .progress = .{ .context = &writer, .report = LockFileWriter.report } };
+        const result = zova.migrateDatabase(set.main, destination, options);
+        try chmod(set.dir, 0o555);
+        try std.testing.expectError(error.CantOpen, result);
+        const detail = zova.takeErrorDetail(error.CantOpen) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, "-cwal-writer") != null);
+        try std.testing.expect(!exists(destination));
+        if (writes) continue;
+        // The next try works.
+        try set.expectUnchanged();
+        writer.hides = false;
+        try zova.migrateDatabase(set.main, destination, options);
     }
 }

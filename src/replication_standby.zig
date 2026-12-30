@@ -113,7 +113,8 @@ pub const memberPath = map_module.memberPath;
 /// record store gets them, and its apply record names them (#416).
 ///
 /// Neither `main_path` (nor its `-wal`, `-shm` or prepared sidecars,
-/// `-prep`) nor `<main>-standby` may exist (`DestinationExists`). The files
+/// `-prep`) nor `<main>-standby` may exist (`DestinationExists`; `Io` if the
+/// system does not say whether one of the first four does). The files
 /// are copied and synced first, the apply record is written last (#302): a
 /// crash or an error before it (`Busy` too, on Windows, from a file another
 /// program keeps open) leaves a standby that needs a bootstrap, which the
@@ -130,7 +131,8 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
         // Test mutation: sidecars of an older set at this path are kept.
         if (std.mem.eql(u8, suffix, cwal.Conn.sidecar_dir_suffix) and cwal.fault.mutated("create-prep-leftover-ok")) continue;
-        if (os.exists(name)) return error.DestinationExists;
+        // A file that is there after all would become the new standby's (#920).
+        if (cwal.certain.exists(name, "new-standby") catch |err| return cwal.ioOrBusy(err)) return error.DestinationExists;
     }
     try Sidecar.createDir(main_path);
 
@@ -272,8 +274,8 @@ fn checkStore(m: format.PreparedMemberView, incarnation: u64, store_id: ?[32]u8)
 
 /// The store id in the member file at `path`, which no connection has open
 /// (closing a file drops this process's locks on it); null if there is no
-/// file or it holds none. A read that failed is an error: it does not show
-/// another store (#890).
+/// file, it holds none, or it is damaged. A read that failed is an error: it
+/// does not show another store (#890).
 fn fileStoreId(path: [:0]const u8) Error!?[32]u8 {
     var db = filesystem.openImmutable(path) catch |err| return if (err == error.NotZovaDatabase or isMissingPath(path)) null else error.Sqlite;
     defer db.deinit();
@@ -285,11 +287,11 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db)) null else error.Sqlite;
+    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
     switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {},
         c.SQLITE_DONE => return null,
-        else => return error.Sqlite,
+        else => return if (damaged(db)) null else error.Sqlite,
     }
     const text = columnText(statement, 0);
     if (text.len == 0 and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOMEM) return error.Sqlite;
@@ -297,6 +299,12 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     if (text.len != 2 * id.len) return null;
     _ = std.fmt.hexToBytes(&id, text) catch return null;
     return id;
+}
+
+/// Whether the statement that `db` just failed to run failed because the file
+/// is damaged: a repeated read finds the same, only another file helps.
+fn damaged(db: ?*c.sqlite3) bool {
+    return c.sqlite3_errcode(db) & 0xff == c.SQLITE_CORRUPT and !cwal.fault.mutated("damaged-store-unread");
 }
 
 fn readBootstrapPosition(path: [:0]const u8) Error!Record {
@@ -963,7 +971,8 @@ pub const Applier = struct {
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
             var buffer: [max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
-            if (os.exists(name)) try sidecar_module.cellUnlink("member", name);
+            // A WAL that stays would lie beside the new file (#920).
+            if (cwal.certain.exists(name, "member") catch |err| return cwal.ioOrBusy(err)) try sidecar_module.cellUnlink("member", name);
         }
         const fd = try sidecar_module.cellCreate("member", path);
         defer os.close(fd);
@@ -979,6 +988,7 @@ pub const Applier = struct {
 
     /// Open the applier's connection on the apply record's members, with
     /// the map at the record's k as its member list (`applierResolver`).
+    // badbox-ignore zig/images-keep-schema: the applier writes members only as page images, never through a table
     fn openConn(self: *Applier) Error!void {
         cwal_set.ensureRegistered();
         const cut = &self.applied.cut;
@@ -989,8 +999,8 @@ pub const Applier = struct {
             const path = try memberPath(&path_buffers[i], self.main_path, member.slot, member.incarnation);
             // Before recovery changes any member.
             if (member.slot == 0) {
-                filesystem.refuseEmptied(path, error.NotZovaDatabase) catch return error.NotZovaDatabase;
-            } else filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch return error.CommitSetNeedsRepair;
+                filesystem.refuseEmptied(path, error.NotZovaDatabase) catch |err| return if (err == error.CantOpen) error.Io else error.NotZovaDatabase;
+            } else filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |err| return if (err == error.CantOpen) error.Io else error.CommitSetNeedsRepair;
             paths[i] = path;
             slots[i] = member.slot;
         }

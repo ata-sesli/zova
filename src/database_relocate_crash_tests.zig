@@ -1300,6 +1300,113 @@ test "mutations relocate-taken-refused and relocate-taken-wal: right names are r
     if (renamed.expectWhole(1)) |_| return error.TestUnexpectedResult else |_| {}
 }
 
+/// Stores took each other's names while their WALs stayed behind. Relocate
+/// while checks of recorded paths fail: the `at`th, and with `sticky` all after
+/// it. Whether one failed.
+fn relocateUnsure(renamed: *Renamed, at: u64, sticky: bool) !bool {
+    var before = try relocate_tests.Snapshot.take(&renamed.set);
+    defer before.deinit();
+    const fault = &cwal.fault;
+    fault.fail_tag = "check-old-path";
+    fault.fail_at = at;
+    fault.fail_sticky = sticky;
+    fault.fail_seen = 0;
+    defer {
+        fault.fail_tag = null;
+        fault.fail_at = 0;
+        fault.fail_sticky = false;
+    }
+    // The checks that see the wrong WAL refuse in their own words.
+    if (renamed.relocate("")) |_| return error.NotRefused else |err| {
+        if (err != error.CommitSetNeedsRepair) try testing.expectEqual(error.BoundStoreInvalid, err);
+    }
+    try before.expectSame(&renamed.set);
+    return fault.failSeen() >= at;
+}
+
+test "#920 swapped stores whose WALs stayed behind are refused whatever a check of a recorded path says" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Only rows in the WALs, which then do not say whose they are. Without
+    // the record of the salts nothing else does either.
+    for ([_][]const [2][]const u8{ &Renamed.twins, &Rows.taken }) |names| for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |record| {
+        errdefer std.debug.print("rows to {s}, replicated: {}, record: {}\n", .{ names[2][1], replicated, record });
+        var renamed = try Rows.init(names, replicated);
+        defer renamed.set.deinit();
+        if (!record) try delete(&renamed.set, "main.zova-cwal-snap");
+        try renamed.rename("", false);
+        for ([_]bool{ false, true }) |sticky| {
+            var at: u64 = 1;
+            while (try relocateUnsure(&renamed, at, sticky)) at += 1;
+            // With the record, the WALs are refused before these checks.
+            try testing.expect(at > 1 or record);
+        }
+        // The names as they were bring everything back.
+        try renamed.rename("", true);
+        try testing.expect(try Rows.whole(&renamed));
+    };
+    for (Renamed.all, 0..) |names, n| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("arrangement {d}, replicated: {}\n", .{ n, replicated });
+        var renamed = try Renamed.init(names, replicated, 1);
+        defer renamed.set.deinit();
+        try renamed.rename("", false);
+        for ([_]bool{ false, true }) |sticky| {
+            var at: u64 = 1;
+            while (try relocateUnsure(&renamed, at, sticky)) at += 1;
+        }
+        try renamed.rename("", true);
+        {
+            var db = try Database.open(renamed.set.main);
+            db.deinit();
+        }
+        try renamed.renameAll(false);
+        try renamed.relocate("");
+        try renamed.expectWhole(1);
+    };
+}
+
+/// Two stores moved to other names, whose old ones can then not be checked.
+const away_names = [_][2][]const u8{ .{ "objects.zova", "o.zova" }, .{ "stores/images.zova", "i.zova" } };
+
+test "#920 stores are moved off paths that can never be checked again, as from a dead disk" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const fault = &cwal.fault;
+    defer {
+        fault.fail_tag = null;
+        fault.fail_at = 0;
+        fault.fail_sticky = false;
+    }
+    for ([_]bool{ false, true }) |replicated| for ([_]bool{ false, true }) |lost| {
+        errdefer std.debug.print("replicated: {}, a third store is lost: {}\n", .{ replicated, lost });
+        var renamed = try Renamed.init(&away_names, replicated, 2);
+        defer renamed.set.deinit();
+        try renamed.renameAll(false);
+        if (lost) for (Renamed.suffixes) |suffix| {
+            var buffer: [32]u8 = undefined;
+            delete(&renamed.set, try std.fmt.bufPrint(&buffer, "more.zova{s}", .{suffix})) catch |err| if (err != error.FileNotFound) return err;
+        };
+        fault.fail_tag = "check-old-path";
+        fault.fail_at = 1;
+        fault.fail_sticky = true;
+        fault.fail_seen = 0;
+        if (lost) {
+            var dropped = try Database.dropLostStores(a, renamed.set.main, &.{.{ .kind = .object, .name = "more" }}, .{ .confirm_data_loss = true, .moves = renamed.moves[0..renamed.count] });
+            dropped.deinit(a);
+        } else try renamed.relocate("");
+        try testing.expect(fault.failSeen() > 0);
+        if (!lost) {
+            try renamed.expectWhole(2);
+            continue;
+        }
+        var db = try Database.open(renamed.set.main);
+        defer db.deinit();
+        for ([_][]const u8{ "c0", "c1" }) |name| {
+            try testing.expect(try (try (try db.storeView(.vector, "images")).vectors()).hasVectorCollection(name));
+            var object = try db.getObject(a, zova.objectId(name));
+            object.deinit(a);
+        }
+    };
+}
+
 test "mutations relocate-wal-owners and relocate-linked-wal: a store does not have its own rows" {
     if (!cwal_set.available) return error.SkipZigTest;
     {

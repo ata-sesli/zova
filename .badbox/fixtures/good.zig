@@ -313,3 +313,28 @@ fn beginOverCurrentRead(conn: *Conn) Error!void {
     _ = adoptStatementRead(conn);
     conn.declare(null);
 }
+
+fn activate(self: *Database, conn: *Conn, slot: u8) Error!void {
+    var undo = true;
+    errdefer if (undo) cwal_set.undoBind(conn, slot);
+    cwal_set.setMemberOp(conn, true, slot, "bind-window");
+    undo = false;
+    self.sqlite_db.commit() catch |err| {
+        undo = cwal_set.settleFailedBind(conn, slot) == .unbound;
+        return err;
+    };
+}
+
+fn walSize(wal: [:0]const u8) Error!i64 {
+    const fd: c_int = os.open(wal, .{ .access = .read_write }) catch |err| if (err == error.NotFound) -1 else return error.Io;
+    return if (fd >= 0) fileSize(fd) orelse error.Io else 0;
+}
+
+fn layoutCertain(all: bool, state_file: [:0]const u8) Error!Layout {
+    return if (all and try cwal.certain.exists(state_file.ptr, "state")) .enabled else .interrupted;
+}
+
+fn undoCertain(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
+    const protected = !try cwal.certain.exists(path, "dead-bind") or try claimed(conn, path);
+    return try undoPendingBind(conn, slot, path, protected);
+}

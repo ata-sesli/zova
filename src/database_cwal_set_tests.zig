@@ -1778,6 +1778,9 @@ test "a second copy with store files to the name of a deleted one succeeds (#756
         try tmp.dir.access(io, "copy.vectors.default.zova-cwal-own", .{});
         try tmp.dir.deleteFile(io, "copy.zova");
         try tmp.dir.deleteFile(io, "copy.vectors.default.zova");
+        // Else the next copy of main can look like this one, and its store
+        // like one that was changed.
+        try @import("zova_test_support.zig").testingNextFileTime();
     };
 }
 
