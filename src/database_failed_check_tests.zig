@@ -1,0 +1,268 @@
+//! A check whether a file exists that fails, on a disk error or for lack of
+//! memory, says nothing about the file (#920). Where "missing" makes Zova
+//! delete or overwrite something, or take a set for another kind, the call must
+//! fail and leave the files as they are. Built with CWAL's test hooks (build.zig:
+//! test-cwal-membership).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const node_state = @import("cwal/node_state.zig");
+const support = @import("zova_test_support.zig");
+const Set = @import("database_moved_store_tests.zig").Set;
+
+const Database = zova.Database;
+const testing = std.testing;
+const a = testing.allocator;
+
+/// Which checks fail: the `at`th, and with `on` every later one.
+const Fails = struct {
+    at: u64,
+    on: bool = false,
+
+    const once: Fails = .{ .at = 1 };
+    const second: Fails = .{ .at = 2 };
+    const always: Fails = .{ .at = 1, .on = true };
+    const all = [_]Fails{ once, second, .{ .at = 2, .on = true }, always };
+
+    fn arm(fails: Fails, comptime what: []const u8) void {
+        cwal.fault.fail_tag = "check-" ++ what;
+        cwal.fault.fail_at = fails.at;
+        cwal.fault.fail_sticky = fails.on;
+        cwal.fault.fail_seen = 0;
+    }
+
+    /// Whether one failed.
+    fn disarm(fails: Fails) bool {
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        cwal.fault.fail_sticky = false;
+        return cwal.fault.failSeen() >= fails.at;
+    }
+};
+
+/// `result` failed because a check did, and says so.
+fn expectUnsure(result: anyerror!void) !void {
+    try testing.expectError(error.CantOpen, result);
+    const detail = zova.takeErrorDetail(error.CantOpen) orelse return error.NoDetail;
+    errdefer std.debug.print("detail: {s}\n", .{detail});
+    try testing.expect(support.testingDetailHas(detail, "the system did not say"));
+    try testing.expect(support.testingDetailHas(detail, "nothing was changed"));
+}
+
+/// `result` with a mutation `unsure-...`, for which a failed check means
+/// missing, as before #920: a failure.
+fn expectCaught(result: anyerror!void) !void {
+    cwal.fault.mutate = "";
+    _ = Fails.always.disarm();
+    if (result) |_| return error.MutationMissed else |_| {}
+}
+
+fn open(path: [:0]const u8, read_only: bool) anyerror!void {
+    var db = try Database.openWithOptions(path, .{ .read_only = read_only });
+    db.deinit();
+}
+
+// ---------------------------------------------------------------------------
+// The state file of the replication history
+// ---------------------------------------------------------------------------
+
+/// A closed set that replicates, and its history.
+const Source = struct {
+    set: Set,
+    history: [16]u8,
+    state: []const u8,
+
+    fn init() !Source {
+        var self: Source = .{ .set = try Set.init(), .history = undefined, .state = undefined };
+        errdefer self.set.deinit();
+        var db = try Database.open(self.set.main);
+        defer db.deinit();
+        try db.enableReplication(.{ .policy = .retain });
+        self.history = (try node_state.read(self.set.main)).?.current.?;
+        self.state = try self.set.path("main.zova-repl/state");
+        return self;
+    }
+
+    /// The set has the history it began with, and replicates.
+    fn expectKept(self: *Source) !void {
+        try testing.expect((try node_state.read(self.set.main)).?.role == .enabled);
+        for ([_]bool{ true, false }) |read_only| {
+            var db = try Database.openWithOptions(self.set.main, .{ .read_only = read_only });
+            defer db.deinit();
+            try testing.expect(db.replicationEnabled());
+            try testing.expectEqualSlices(u8, &self.history, &(try node_state.read(self.set.main)).?.current.?);
+            try expectRows(&db, 1);
+        }
+    }
+};
+
+fn expectRows(db: *Database, want: i64) !void {
+    var stmt = try db.sqlite_db.prepare("select count(*) from t");
+    defer stmt.deinit();
+    try testing.expect(try stmt.step() == .row);
+    try testing.expectEqual(want, stmt.columnInt64(0));
+}
+
+fn openSource(fails: Fails, read_only: bool, store_read_only: bool) !void {
+    var source = try Source.init();
+    defer source.set.deinit();
+    if (store_read_only) try support.testingSetReadOnly(source.set.objects, true);
+    defer if (store_read_only) support.testingSetReadOnly(source.set.objects, false) catch {};
+    fails.arm("state");
+    const result = open(source.set.main, read_only);
+    const failed = fails.disarm();
+    if (failed) try expectUnsure(result) else try result;
+    if (fails.at == 1) try testing.expect(failed);
+    if (store_read_only) {
+        try support.testingSetReadOnly(source.set.objects, false);
+        // SQLite gives a new -shm the store's permissions.
+        const shm = try source.set.path("objects.zova-shm");
+        if (cwal.os.exists(shm)) try support.testingSetReadOnly(shm, false);
+    }
+    try source.expectKept();
+}
+
+test "#920 an open whose check for the replication state fails keeps the history" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (Fails.all) |fails| for ([_]bool{ false, true }) |read_only| for ([_]bool{ false, true }) |store_read_only| {
+        errdefer std.debug.print("#920 {any}, reader {}, read-only store {}\n", .{ fails, read_only, store_read_only });
+        try openSource(fails, read_only, store_read_only);
+    };
+}
+
+fn enableAgain(fails: Fails) !void {
+    var source = try Source.init();
+    defer source.set.deinit();
+    {
+        var db = try Database.open(source.set.main);
+        defer db.deinit();
+        fails.arm("state");
+        const result = db.enableReplication(.{});
+        const failed = fails.disarm();
+        if (failed) try expectUnsure(result) else try result;
+        if (fails.at == 1) try testing.expect(failed);
+        // One failed check leaves the handle as it was.
+        if (fails.at == 1 and !fails.on) try db.exec("update t set x = 2");
+    }
+    try source.expectKept();
+}
+
+test "#920 an enable of a set that replicates keeps its history when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (Fails.all) |fails| {
+        errdefer std.debug.print("#920 {any}\n", .{fails});
+        try enableAgain(fails);
+    }
+}
+
+test "#920 a disable whose check fails leaves replication on, and works once repeated" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Fails{ .once, .always }) |fails| {
+        errdefer std.debug.print("#920 {any}\n", .{fails});
+        var source = try Source.init();
+        defer source.set.deinit();
+        {
+            var db = try Database.open(source.set.main);
+            defer db.deinit();
+            fails.arm("state");
+            const result = db.disableReplication();
+            try testing.expect(fails.disarm());
+            try expectUnsure(result);
+            if (!fails.on) try db.exec("update t set x = 2");
+        }
+        try source.expectKept();
+        var db = try Database.open(source.set.main);
+        defer db.deinit();
+        try db.disableReplication();
+        try testing.expect(!db.replicationEnabled());
+        try testing.expect(!cwal.os.exists(@ptrCast(source.state.ptr)));
+    }
+}
+
+test "#920 an interrupted enable or disable is finished whatever a check says" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    inline for (.{ .repl_enable_switch, .repl_enable_checkpoints, .repl_enable_protect_store, .repl_enable_protect_main }) |step| {
+        errdefer std.debug.print("#920 {t}\n", .{@as(@TypeOf(cwal_set.test_stop.?), step)});
+        var set = try Set.init();
+        defer set.deinit();
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            cwal_set.test_stop = step;
+            try testing.expectError(error.Interrupt, db.enableReplication(.{}));
+        }
+        try finished(&set);
+    }
+    inline for (.{ .repl_disable_role, .repl_disable_state, .repl_disable_checkpoints, .repl_disable_unprotect_store, .repl_disable_unprotect_main }) |step| {
+        errdefer std.debug.print("#920 {t}\n", .{@as(@TypeOf(cwal_set.test_stop.?), step)});
+        var source = try Source.init();
+        defer source.set.deinit();
+        {
+            var db = try Database.open(source.set.main);
+            defer db.deinit();
+            cwal_set.test_stop = step;
+            try testing.expectError(error.Interrupt, db.disableReplication());
+        }
+        try finished(&source.set);
+    }
+}
+
+/// The next read-write open finishes the transition and has replication off.
+fn finished(set: *Set) !void {
+    const fails: Fails = .always;
+    fails.arm("state");
+    var db = Database.open(set.main) catch |err| {
+        _ = fails.disarm();
+        return err;
+    };
+    defer db.deinit();
+    _ = fails.disarm();
+    try testing.expect(!db.replicationEnabled());
+    try testing.expect(!cwal.os.exists(try set.path("main.zova-repl")));
+    try expectRows(&db, 1);
+}
+
+test "#920 a set without replication does not depend on the check" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var source = try Source.init();
+    defer source.set.deinit();
+    {
+        var db = try Database.open(source.set.main);
+        defer db.deinit();
+        try db.disableReplication();
+    }
+    // Not a directory: the check for the file in it fails.
+    try source.set.tmp.dir.writeFile(testing.io, .{ .sub_path = "main.zova-repl", .data = "the user's" });
+    for ([_]bool{ false, true }) |read_only| {
+        Fails.always.arm("state");
+        const result = open(source.set.main, read_only);
+        try testing.expect(!Fails.always.disarm());
+        try result;
+    }
+}
+
+test "#920 a set whose replication state is gone is still switched off" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var source = try Source.init();
+    defer source.set.deinit();
+    try source.set.tmp.dir.deleteFile(testing.io, "main.zova-repl/state");
+    // While the system does not say so, nothing changes.
+    Fails.always.arm("state");
+    const result = open(source.set.main, false);
+    try testing.expect(Fails.always.disarm());
+    try expectUnsure(result);
+    try testing.expect((try node_state.read(source.set.main)).?.role == .enabled);
+    var db = try Database.open(source.set.main);
+    defer db.deinit();
+    try testing.expect(!db.replicationEnabled());
+}
+
+test "#920 mutation unsure-state is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "unsure-state";
+    try expectCaught(openSource(.always, false, false));
+    cwal.fault.mutate = "unsure-state";
+    try expectCaught(enableAgain(.once));
+}

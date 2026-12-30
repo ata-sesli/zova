@@ -2271,7 +2271,9 @@ pub const Database = struct {
     /// that file away. So does a file or directory of the set that this
     /// process cannot write (`ReadOnly`, with a detail naming it), and so does
     /// a bind that died and cannot be undone now, because a prepared
-    /// transaction holds main (`Busy`, with a detail naming the store).
+    /// transaction holds main (`Busy`, with a detail naming the store), and
+    /// so does a failed check whether the set has a history already
+    /// (`CantOpen`): call it again.
     /// Nothing to do on an enabled set. A crash at any step is rolled back by the
     /// next read-write open (database/cwal_set.zig `enableReplication`).
     pub fn enableReplication(self: *Database, options: ReplicationOptions) Error!void {
@@ -2280,11 +2282,11 @@ pub const Database = struct {
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        var left_wal = false;
-        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &left_wal) catch |err| {
+        var not_begun = false;
+        cwal_set.enableReplication(self.cwal_conn.?, &self.sqlite_db, options.settings(), &not_begun) catch |err| {
             // Refused before anything changed, or undone: the handle stays
             // writable.
-            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or left_wal;
+            const refused = err == error.Busy or err == error.PreparedMemberChanged or err == error.ReadOnly or not_begun;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };
@@ -2298,17 +2300,19 @@ pub const Database = struct {
     /// `enableReplication`, and `Busy` while a prepared transaction is
     /// outstanding. A file or directory of the set that this process cannot
     /// write fails it before anything changes (`ReadOnly`, with a detail
-    /// naming it). Nothing to do on a set without replication.
+    /// naming it), and so does a failed check of the state file (`CantOpen`):
+    /// call it again. Nothing to do on a set without replication.
     pub fn disableReplication(self: *Database) Error!void {
         try self.requireReplicable();
         // First: once the transition has begun, the handle has no tracker.
         const path = try self.mainPathAlloc();
         defer std.heap.c_allocator.free(path);
         const reopen = try self.beginReplicationTransition();
-        cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db) catch |err| {
+        var not_begun = false;
+        cwal_set.disableReplication(self.cwal_conn.?, &self.sqlite_db, &not_begun) catch |err| {
             // `Busy` after the disable began (Windows, a file another program
             // keeps open): the next read-write open finishes it.
-            const refused = err == error.Busy or err == error.ReadOnly;
+            const refused = err == error.Busy or err == error.ReadOnly or not_begun;
             if (refused and !cwal_set.transitionUnfinished(self.cwal_conn.?, &self.sqlite_db)) self.attachTracker() else self.sqlite_db.setQueryOnly(true) catch {};
             return err;
         };

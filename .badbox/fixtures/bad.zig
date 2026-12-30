@@ -266,3 +266,7 @@ fn beginOverRead(conn: *Conn) void {
     _ = adoptStatementRead(conn);
     conn.declare(null);
 }
+
+fn layoutUnsure(all: bool, state_file: [:0]const u8) Layout {
+    return if (all and protect.exists(state_file.ptr)) .enabled else .interrupted;
+}

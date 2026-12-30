@@ -1113,7 +1113,7 @@ pub fn build(b: *std.Build) void {
         // a job's 60 minutes (#644).
         for ([_][]const []const u8{
             &.{ "database_cwal_membership_tests", "database_relocate_crash_tests" },
-            &.{ "database_drop_lost_crash_tests", "database_copy_crash_tests" },
+            &.{ "database_drop_lost_crash_tests", "database_copy_crash_tests", "database_failed_check_tests" },
             // What runs beside other statements, in four parts: this and the
             // next two, and part 8.
             &.{ "database_cwal_dead_commit_tests", "database_cwal_lost_writes_tests" },

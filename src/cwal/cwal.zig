@@ -3303,6 +3303,24 @@ pub fn fileId(path: [*:0]const u8) ?FileId {
     return os.fileId(path) catch null;
 }
 
+/// Checks of a path whose "nothing is there" makes the caller delete or
+/// overwrite something, or take a set for another kind. Only the system's own
+/// "not found" counts as that, any other error is returned: after a disk error
+/// `os.exists` and `fileId` answer the same as for a missing file (#920).
+/// `what` is the check for tests: the tag `check-<what>` makes it fail.
+pub const certain = struct {
+    pub fn exists(path: [*:0]const u8, comptime what: []const u8) os.Error!bool {
+        const checked = if (fault.shouldFail("check-" ++ what)) error.Io else os.access(path);
+        checked catch |err| return if (isMissing(err, what)) false else err;
+        return true;
+    }
+
+    // Test mutations unsure-<what>: any error means missing, as before #920.
+    fn isMissing(err: os.Error, comptime what: []const u8) bool {
+        return err == error.NotFound or fault.mutated("unsure-" ++ what);
+    }
+};
+
 /// A file's identity, size and change times. Equal stamps mean nothing
 /// wrote the file in between, up to the file system's timestamp
 /// granularity: a same-size write within one tick goes unseen.

@@ -3685,12 +3685,22 @@ pub fn replicationLayout(conn: *Conn, db: *sqlite.Database) Error!ReplicationLay
         all = all and protected;
     }
     const role: node_state.Role = if (node) |n| n.role else .disabled;
+    var buffer: [std.c.PATH_MAX]u8 = undefined;
+    const state_file = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{conn.paths[0]}, 0) catch return error.CantOpen;
     return switch (role) {
-        .enabled => if (all and try stateFileExists(conn.paths[0])) .enabled else .interrupted,
+        // An `interrupted` set loses its history, so a check that fails must
+        // not say it (#920).
+        .enabled => if (all and try certainlyExists(state_file, "state", "replication was being switched off")) .enabled else .interrupted,
         .enabling, .disabling => .interrupted,
         // A promoted standby is an ordinary set with replication off.
-        .disabled, .standby, .promoting, .promoted => if (any or try stateFileExists(conn.paths[0])) .interrupted else .disabled,
+        .disabled, .standby, .promoting, .promoted => if (any or leftStateFile(state_file)) .interrupted else .disabled,
     };
+}
+
+/// Whether a set without replication still has a state file. A check that
+/// fails loses nothing: the set opens as it is, and a later open removes it.
+fn leftStateFile(path: [:0]const u8) bool {
+    return protect.exists(path.ptr);
 }
 
 /// Whether the set this handle has open is replication-enabled. Main is
@@ -3701,10 +3711,15 @@ pub fn replicationEnabled(conn: *const Conn) bool {
     return cwal.memberProtected(conn, 0);
 }
 
-fn stateFileExists(main_path: []const u8) Error!bool {
-    var buffer: [std.c.PATH_MAX]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buffer, "{s}" ++ repl_state.dir_suffix ++ "/" ++ repl_state.file_name, .{main_path}, 0) catch return error.CantOpen;
-    return protect.exists(path.ptr);
+/// `cwal.certain.exists`. If the check fails: `CantOpen`, or `Busy` on
+/// Windows for a file that is being deleted, with a detail that says what
+/// Zova cannot tell without it.
+fn certainlyExists(path: [:0]const u8, comptime what: []const u8, comptime untold: []const u8) Error!bool {
+    return cwal.certain.exists(path.ptr, what) catch |err| {
+        const refused = mapError(cwal.ioOrBusy(err));
+        filesystem.setDetail(refused, "the system did not say whether {s} exists, so Zova cannot tell whether " ++ untold ++ "; nothing was changed; try again", .{path});
+        return refused;
+    };
 }
 
 /// The detail of an `unprotect` that a WAL with frames refused. A plain
@@ -3775,20 +3790,24 @@ fn setProtection(conn: *Conn, db: *sqlite.Database, slot: usize, on: bool) Error
 /// (`ReplicationLayout.interrupted`). No prepare file has changed by then,
 /// so the holds and the prepares stay as they were.
 ///
-/// `left_wal` is set when step 1 refused a deleted database's WAL (#705):
-/// the enable has not begun, and the handle may go on writing.
-pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings, left_wal: *bool) Error!void {
+/// `not_begun` is set when step 1 refused a deleted database's WAL (#705) or
+/// could not tell the layout (#920): the enable has not begun, and the handle
+/// may go on writing.
+pub fn enableReplication(conn: *Conn, db: *sqlite.Database, settings: ReplicationSettings, not_begun: *bool) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     // Writes no held member, and a write of one is still refused.
     if (!(conn.holdAloneOverPrepares() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    const layout = try replicationLayout(conn, db);
+    const layout = replicationLayout(conn, db) catch |err| {
+        not_begun.* = true;
+        return err;
+    };
     if (layout == .enabled) return;
     if (layout == .disabled and !mutated("enable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .enable);
     if (layout == .interrupted) try rollBackReplication(conn, db);
-    try refuseLeftReplicationWals(conn, left_wal);
+    try refuseLeftReplicationWals(conn, not_begun);
     try checkOutstandingPrepares(conn, .enable);
     // Retired sidecars of an earlier history (#411).
     cwal.Conn.removeRetired(conn.paths[0]);
@@ -4782,13 +4801,17 @@ pub fn commitToken(conn: *Conn) Error!HistoryPosition {
 /// replication on and the store named, if it cannot now.
 ///
 /// `ReadOnly`, with replication on, if this process cannot write a file the
-/// disable writes (`requireTransitionFiles`).
-pub fn disableReplication(conn: *Conn, db: *sqlite.Database) Error!void {
+/// disable writes (`requireTransitionFiles`). `not_begun` as for
+/// `enableReplication`.
+pub fn disableReplication(conn: *Conn, db: *sqlite.Database, not_begun: *bool) Error!void {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.role != .writer) return error.ReadOnly;
     if (!(conn.holdAlone() catch |err| return mapError(err))) return error.Busy;
     defer conn.releaseAlone() catch {};
-    const layout = try replicationLayout(conn, db);
+    const layout = replicationLayout(conn, db) catch |err| {
+        not_begun.* = true;
+        return err;
+    };
     if (layout == .disabled) return;
     if (layout == .enabled and !mutated("disable-keeps-dead-bind")) try undoDeadBind(conn);
     try requireTransitionFiles(conn, .disable);

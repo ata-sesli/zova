@@ -652,7 +652,8 @@ fn checkOthersRefuse() !void {
     {
         var db = try set.open();
         defer db.deinit();
-        try testing.expectError(error.Busy, cwal_set.disableReplication(db.cwal_conn.?, &db.sqlite_db));
+        var not_begun = false;
+        try testing.expectError(error.Busy, cwal_set.disableReplication(db.cwal_conn.?, &db.sqlite_db, &not_begun));
         try testing.expectError(error.Busy, db.unbindNamedStore(.vector, "a"));
         try expectHeld(&db);
     }
