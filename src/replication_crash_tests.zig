@@ -4514,7 +4514,7 @@ test "#414 mutations: each check of a bootstrap's prepared file, turned off, is 
     }
 }
 
-test "#414 mutations: an export pinned late, a pin ignored, shared, kept or never reclaimed, an export without its open set, and an importer that accepts a missing prepared file or drops open prepares are caught" {
+test "#414 mutations: an export pinned late, a pin ignored, shared, kept or never reclaimed, an export without its open set, and an importer that accepts a missing prepared file, drops open prepares or reports a damaged store as a read error are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     // Each check passes without its mutation.
     try export_prepared_fx.checkRacingResolution();
@@ -4522,6 +4522,7 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
     try export_prepared_fx.checkExporterDeath();
     try export_prepared_fx.checkPinRelease();
     try export_prepared_fx.checkImport();
+    try export_prepared_fx.checkDamagedStore();
     defer cwal.fault.mutate = "";
     const cases = [_]struct { mutation: []const u8, check: *const fn () anyerror!void }{
         .{ .mutation = "export-pin-late", .check = export_prepared_fx.checkRacingResolution },
@@ -4532,6 +4533,7 @@ test "#414 mutations: an export pinned late, a pin ignored, shared, kept or neve
         .{ .mutation = "export-pin-kept", .check = export_prepared_fx.checkPinRelease },
         .{ .mutation = "bootprep-absent-ok", .check = export_prepared_fx.checkImport },
         .{ .mutation = "bootprep-open-dropped", .check = export_prepared_fx.checkImport },
+        .{ .mutation = "damaged-store-unread", .check = export_prepared_fx.checkDamagedStore },
     };
     for (cases) |case| {
         cwal.fault.mutate = case.mutation;

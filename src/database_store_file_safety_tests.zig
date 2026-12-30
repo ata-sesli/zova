@@ -1245,12 +1245,15 @@ test "#631 a store written under another name opens after a kill or a power loss
     }
 }
 
-test "#631 mutation forgotten-unsynced: a power loss brings the stamps from before the other name back" {
+test "#631 mutations forgotten-unsynced and snap-clean-unsynced: a power loss brings the stamps from before the other name back" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // The first event comes after the new record and before recovery.
-    for (0..24) |seed| try testing.expect(try elsewhereEnds("", 1, seed));
+    // Once the store's record is written. Either sync of `-cwal-snap` before
+    // that is enough: the one with the void stamps, or that of recovery.
+    for ([_][]const u8{ "", "forgotten-unsynced", "snap-clean-unsynced" }) |mutation| {
+        for (0..12) |seed| try testing.expect(try elsewhereEndsAt(mutation, "claim-recorded", 2, seed, true));
+    }
     for (0..24) |seed| {
-        _ = elsewhereEnds("forgotten-unsynced", 1, seed) catch |err| {
+        _ = elsewhereEndsAt("forgotten-unsynced,snap-clean-unsynced", "claim-recorded", 2, seed, true) catch |err| {
             try testing.expectEqual(error.CommitSetNeedsRepair, err);
             return;
         };
@@ -1259,15 +1262,16 @@ test "#631 mutation forgotten-unsynced: a power loss brings the stamps from befo
 }
 
 /// End the first open after `underAnotherName` at the `nth` time it is at
-/// `point`, by a kill or a power loss. False if it finished first. `one`:
-/// the set has no other store than the object store.
-fn elsewhereEndsAt(mutation: []const u8, point: []const u8, nth: usize, power_loss: bool, one: bool) !bool {
+/// `point`, by a kill or, with a `seed`, a power loss. False if it finished
+/// first. `one`: the set has no other store than the object store.
+fn elsewhereEndsAt(mutation: []const u8, point: []const u8, nth: usize, seed: ?u64, one: bool) !bool {
     var buffer: [40]u8 = undefined;
+    var number: [24]u8 = undefined;
     const env = [_][2][]const u8{
         .{ "CWAL_MUTATE", mutation },
         .{ "CWAL_KILL", try std.fmt.bufPrint(&buffer, "{s}:{d}", .{ point, nth }) },
         .{ "CWAL_POWERLOSS", "1" },
-        .{ "CWAL_SEED", "3" },
+        .{ "CWAL_SEED", try std.fmt.bufPrint(&number, "{d}", .{seed orelse 0}) },
     };
     var set = try Set.init();
     defer set.deinit();
@@ -1277,7 +1281,7 @@ fn elsewhereEndsAt(mutation: []const u8, point: []const u8, nth: usize, power_lo
         try db.unbindNamedStore(.vector, "images");
     }
     try underAnotherName(&set);
-    var child = try cwal_child.spawn(commitObjectAt, .{ set.main, "back" }, .{ .env = env[0..if (power_loss) 4 else 2] });
+    var child = try cwal_child.spawn(commitObjectAt, .{ set.main, "back" }, .{ .env = env[0..if (seed != null) 4 else 2] });
     const outcome = try cwal_child.outcome(&child);
     try testing.expect(outcome != .failed);
     try testing.expect(try hasObject(&set, "there"));
@@ -1294,23 +1298,16 @@ fn commitObjectAt(main: [:0]const u8, text: []const u8) !void {
 
 test "#631 a store written under another name opens after an end between the stamps and the records" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |power_loss| for ([_]bool{ false, true }) |one| {
+    for ([_]?u64{ null, 3 }) |seed| for ([_]bool{ false, true }) |one| {
         // The stamps are made void once, before the first store's record.
         // Main records itself too.
         for ([_][]const u8{ "claim-forgotten", "claim-recorded" }, [_]usize{ 1, if (one) 2 else 3 }) |point, times| {
             for (1..times + 1) |nth| {
-                errdefer std.debug.print("#631 ended at {s}:{d}, power loss {}, one store {}\n", .{ point, nth, power_loss, one });
-                try testing.expect(try elsewhereEndsAt("", point, nth, power_loss, one));
+                errdefer std.debug.print("#631 ended at {s}:{d}, seed {?d}, one store {}\n", .{ point, nth, seed, one });
+                try testing.expect(try elsewhereEndsAt("", point, nth, seed, one));
             }
         }
     };
-}
-
-test "#631 mutation forgotten-late: the store's record is there before the stamps are void" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |power_loss| {
-        try testing.expectError(error.CommitSetNeedsRepair, elsewhereEndsAt("forgotten-late", "claim-recorded", 2, power_loss, true));
-    }
 }
 
 /// The path that a store's record names.
@@ -1335,9 +1332,9 @@ test "#631 an open that another store refuses after one was claimed back refuses
             for (0..2) |_| try testing.expect(std.meta.isError(Database.open(set.main)));
         }
         var buf: [1300]u8 = undefined;
-        const first = std.mem.startsWith(u8, held, "stores");
         const path = try recordedPath(&set, "objects.zova-cwal-own", &buf);
-        try testing.expectEqualStrings(if (first) "main.zova" else "away.zova", std.fs.path.basename(path));
+        // A refused open writes no record (#894).
+        try testing.expectEqualStrings("away.zova", std.fs.path.basename(path));
         try testing.expect(try hasObject(&set, "there"));
         try commitAll(set.main);
         try expectRows(set.main, 2);

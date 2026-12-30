@@ -2127,6 +2127,16 @@ fn endCommit(context: *anyopaque) void {
     if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) conn.declared = declared;
 }
 
+/// SQL writes into a store that this handle has attached and main does not
+/// list, only a bind's key (#911).
+const unfinished_bind_error: sqlite.Error = error.BoundStoreNotFound;
+
+fn unfinishedBind(conn: *const Conn) sqlite.Error {
+    const slot = conn.unbound_refused;
+    filesystem.setDetail(unfinished_bind_error, "the store \"{s}\" at {s} is not bound: its bind has not finished, or it failed; this statement changed nothing, and what its transaction changed before stays", .{ conn.schemas[slot], conn.paths[slot] });
+    return unfinished_bind_error;
+}
+
 /// A cross-file commit that did not come through `prepareCommit` or
 /// `prepareOpenWrite` (one statement that autocommits writes to two members)
 /// carries no markers: `Misuse`, run it in a transaction.
@@ -2143,6 +2153,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
         .conflict, .moved => error.Conflict,
         .busy, .held, .peer_fence => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
+        .unbound => unfinishedBind(conn),
         .backpressure => error.ReplicationBackpressure,
         .none => if (conn.isBroken()) error.CommitSetBroken else error.Constraint,
     };
@@ -2184,6 +2195,7 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
         .held => error.Busy,
         // A statement's own fence it could not recover (#598).
         .fenced => error.Busy,
+        .unbound => unfinishedBind(connFrom(context)),
         else => null,
     };
 }
@@ -2392,6 +2404,7 @@ pub fn lockGate(conn: *Conn) Error!void {
 
 pub fn unlockGate(conn: *Conn) void {
     if (!available) unreachable;
+    conn.binding = null;
     conn.unlockGate();
 }
 
@@ -3081,12 +3094,53 @@ fn unprotectCandidate(conn: *Conn, slot: u8, path: []const u8) bool {
     return true;
 }
 
-/// Bind step 7: add `slot` to the set as pending, and attach it here.
+/// Bind step 7: add `slot` to the set as pending, and attach it here. This
+/// handle may write the store then, until it gives up the gate.
 pub fn grow(conn: *Conn, slot: u8) Error!void {
     if (!available) unreachable;
     conn.changeMembers(.{ .grow = @as(u32, 1) << @intCast(slot) });
     conn.refreshMembers(true) catch |err| return mapError(err);
     if (!conn.has(slot)) return error.BoundStoreInvalid;
+    conn.binding = slot;
+}
+
+/// The last commit of a bind. The test failure "bind-commit-unreported" is
+/// that of one which is whole in the files.
+pub fn commitBind(db: *sqlite.Database) Error!void {
+    if (!available) unreachable;
+    hit("bind-committing");
+    try db.commit();
+    if (cwal.fault.shouldFail("bind-commit-unreported")) return error.SqliteError;
+}
+
+/// What became of a bind whose last commit failed.
+pub const FailedBind = enum {
+    /// Main does not list the store: the bind is to be undone.
+    unbound,
+    /// Main lists it: recovery kept the commit.
+    bound,
+    /// Main could not be read or recovered now. The store stays attached, as
+    /// one that is not bound: no handle writes it, and the next bind, unbind
+    /// or open by a writer finishes or undoes the bind.
+    unknown,
+};
+
+/// After the rollback of a bind's last commit, with the gate held: finish or
+/// roll back that commit, then ask main's list (#911).
+pub fn settleFailedBind(conn: *Conn, slot: u8) FailedBind {
+    if (!available) unreachable;
+    if (mutated("failed-bind-unsettled")) return .unknown;
+    const unread: FailedBind = if (mutated("failed-bind-detaches")) .unbound else .unknown;
+    if (sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return unread;
+    hit("bind-commit-failed");
+    conn.settleMain() catch return unread;
+    var listing: cwal.Listing = .{};
+    defer listing.deinit();
+    const page = conn.listMembers(&listing) catch return unread;
+    const bit = @as(u32, 1) << @intCast(slot);
+    if (listing.paths[slot] == null or listing.pending & bit != 0) return .unbound;
+    if (page.pending & bit != 0) conn.changeMembers(.{ .activate = bit });
+    return .bound;
 }
 
 /// Undo a bind that failed between its prepare and its activation, outside

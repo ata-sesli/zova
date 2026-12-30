@@ -267,6 +267,19 @@ fn beginOverRead(conn: *Conn) void {
     conn.declare(null);
 }
 
+fn activate(self: *Database, conn: *Conn, slot: u8) Error!void {
+    var undo = true;
+    errdefer if (undo) cwal_set.undoBind(conn, slot);
+    cwal_set.setMemberOp(conn, true, slot, "bind-window");
+    undo = false;
+    try self.sqlite_db.commit();
+}
+
+fn walSize(wal: [:0]const u8) Error!i64 {
+    const fd: c_int = os.open(wal, .{ .access = .read_write }) catch -1;
+    return if (fd >= 0) fileSize(fd) orelse error.Io else 0;
+}
+
 fn layoutUnsure(all: bool, state_file: [:0]const u8) Layout {
     return if (all and protect.exists(state_file.ptr)) .enabled else .interrupted;
 }
