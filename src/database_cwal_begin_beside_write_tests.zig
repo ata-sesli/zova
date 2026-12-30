@@ -12,9 +12,6 @@ const membership = @import("database_cwal_membership_tests.zig");
 const c = sqlite.c;
 const Database = zova.Database;
 const Dir = membership.Dir;
-const setMutation = membership.setMutation;
-
-const forgotten = "open-write-savepoint-forgotten";
 
 pub const Place = enum { memory, file, store };
 
@@ -182,15 +179,6 @@ test "#839: a transaction that starts beside an open write keeps its rows when a
     };
 }
 
-test "#839: the test sees the loss when the open write's savepoint is forgotten" {
-    setMutation(forgotten);
-    defer setMutation("");
-    for (std.enums.values(Place)) |place| for (std.enums.values(Start)) |how| for ([_]Undo{ .insert, .savepoint_call }) |undo| {
-        errdefer std.debug.print("{t}, {t}, {t}\n", .{ place, how, undo });
-        try std.testing.expect(!try saved(place, how, .query_of_ended_transaction, undo));
-    };
-}
-
 test "#839: with rows of the write read before and after the transaction starts, in either order of ending" {
     for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |query_first| for ([_]bool{ false, true }) |inside| for ([_]Beside{ .query, .query_of_ended_transaction }) |beside| {
         var case: Case = undefined;
@@ -299,51 +287,4 @@ test "#839: change tracking keeps the keys of the rows that are saved" {
         defer page.deinit();
         try std.testing.expectEqual(@as(usize, 7), page.entries.len);
     };
-}
-
-/// Whether a transaction that cannot start, since the open write's savepoint
-/// does not close, reports that. Everything is rolled back then.
-fn failureTold(place: Place, how: Start) !bool {
-    var case: Case = undefined;
-    try case.init(place);
-    defer case.deinit();
-    const db = &case.db;
-    try db.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
-    _ = try db.registerTrackingConsumer("t", "reader", .{});
-    var other = try case.openBeside(.write);
-    var write = try case.open("insert into t values (20, 1), (21, 1) returning id");
-    // Closing the savepoint writes the keys to the log.
-    db.tracker.?.acc.flush_bytes = 1;
-    db.tracker.?.acc.fail_next_flush = true;
-    const told = if (case.start(how)) false else |_| true;
-    try std.testing.expect(!db.tracker.?.acc.fail_next_flush);
-    try std.testing.expect(autocommit(db));
-    // The caller has no transaction, so nothing waits for a rollback.
-    try case.run("insert into t values (30, 1)");
-    for ([_]*sqlite.Statement{ &other, &write }) |lost| {
-        if (lost.step()) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(@as(anyerror, if (place == .memory) error.SqliteError else error.Conflict), err);
-        lost.finalize() catch {};
-    }
-    try std.testing.expect(try case.holds("1 30"));
-    try case.start(how);
-    try case.run("insert into t values (31, 1)");
-    try db.commit();
-    try std.testing.expect(try case.holds("1 30 31"));
-    return told;
-}
-
-const ways = [_]Start{ .begin, .begin_immediate, .exec, .exec_immediate, .statement, .statement_immediate };
-
-test "#841: a transaction that cannot start beside an open write says so" {
-    for ([_]Place{ .memory, .file }) |place| for (ways) |how| {
-        errdefer std.debug.print("{t}, {t}\n", .{ place, how });
-        try std.testing.expect(try failureTold(place, how));
-    };
-    setMutation("begin-failure-dropped");
-    defer setMutation("");
-    // On files, Zova runs every one of them itself.
-    for (ways) |how| {
-        errdefer std.debug.print("dropped, {t}\n", .{how});
-        try std.testing.expect(!try failureTold(.file, how));
-    }
 }

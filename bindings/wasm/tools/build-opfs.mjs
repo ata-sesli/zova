@@ -15,39 +15,37 @@ const run = (args) => {
   const result = Bun.spawnSync(args, { stdout: "inherit", stderr: "inherit" });
   if (result.exitCode !== 0) throw new Error(`Command failed: ${args[0]}`);
 };
-const sqlite = join(root, "vendor/sqlite3.53.4");
+const sqlite = join(root, "vendor/sqlite3.55.0");
 const sourceId = readFileSync(join(source, "manifest.uuid"), "utf8").trim();
-if (readFileSync(join(source, "VERSION"), "utf8").trim() !== "3.53.4" ||
+if (readFileSync(join(source, "VERSION"), "utf8").trim() !== "3.55.0" ||
     !readFileSync(join(sqlite, "sqlite3.h"), "utf8").includes(sourceId) || sourceId.length !== 64)
-  throw new Error("SQLite adapter source must match the bundled 3.53.4 source ID");
+  throw new Error("SQLite adapter source must match the bundled 3.55.0 source ID");
 const emcc = process.env.EMCC || "emcc";
 if (Bun.spawnSync([emcc,"-dumpversion"]).stdout.toString().trim().replace(/-git$/, "") !==
     readFileSync(join(root,"bindings/wasm/emscripten-version.txt"),"utf8").trim()) throw new Error("Pinned Emscripten required");
 run(["cc", "-O0", join(wasm, "libcmpp.c"), join(sqlite, "sqlite3.c"), "-I" + sqlite,
   "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_THREADSAFE=0", '-DCMPP_DEFAULT_DELIM="//#"',
   "-DCMPP_MAIN", "-DCMPP_OMIT_D_MODULE", "-DCMPP_OMIT_D_PIPE", "-o", join(output, "c-pp")]);
-const inputs = ["api/sqlite3-api-prologue.js", "common/whwasmutil.js", "jaccwabyt/jaccwabyt.js",
+const inputs = ["api/sqlite3-api-prologue.c-pp.js", "common/whwasmutil.c-pp.js", "jaccwabyt/jaccwabyt.c-pp.js",
   "api/sqlite3-api-glue.c-pp.js", "api/sqlite3-vfs-helper.c-pp.js", "api/sqlite3-vfs-opfs-sahpool.c-pp.js"];
 let glue = "Module.zovaOpfsBootstrap = async function() {\n";
 for (const [index, input] of inputs.entries()) {
   const dest = join(output, `glue-${index}.js`);
-  run([join(output, "c-pp"), "-o", dest, "-Dtarget=esm", join(wasm, input)]);
+  // SQLite preprocesses its files together and sets canonical-sqlite3 in the
+  // first. Without it, the helpers put their names into globalThis.
+  run([join(output, "c-pp"), "-o", dest, "-Dcanonical-sqlite3", "-Dtarget:es6-module", join(wasm, input)]);
   let text = readFileSync(dest, "utf8");
   if (input.endsWith("sqlite3-vfs-opfs-sahpool.c-pp.js")) {
     const cleanup = "await thePool.removeVfs().catch(()=>{});";
     if (text.split(cleanup).length !== 2) throw new Error("Upstream failure cleanup changed; review required");
     text = text.replace(cleanup, "try { thePool.releaseAccessHandles(); } catch {} /* Preserve files on failed initialization. */");
-    // The dedicated worker owns this pool exclusively. Report its actual lock
-    // state so a new worker can recognize an abandoned rollback journal.
-    const reservedLock = "      wasm.poke32(pOut, 1);";
-    if (text.split(reservedLock).length !== 2) throw new Error("Upstream reserved-lock check changed; review required");
-    text = text.replace(reservedLock,
-      "      const file = pool.getOFileForS3File(pFile);\n" +
-      "      wasm.poke32(pOut, file.lockType >= capi.SQLITE_LOCK_RESERVED ? 1 : 0);");
+    // Zova recognizes an abandoned rollback journal by the lock state that
+    // the pool reports.
+    if (text.split("pool.hasReservedLock(file.path) ? 1 : 0").length !== 2) throw new Error("Upstream reserved-lock check changed; review required");
   }
   glue += text + "\n";
 }
-glue += "return globalThis.sqlite3ApiBootstrap({exports: wasmExports, memory: wasmMemory});\n};\n";
+glue += "return sqlite3ApiBootstrap({exports: wasmExports, memory: wasmMemory});\n};\n";
 writeFileSync(join(output, "post.js"), glue);
 run([join(output, "c-pp"), "-Dbare-bones", "-o", join(output, "exports.txt"), join(wasm, "api/EXPORTED_FUNCTIONS.c-pp")]);
 const exports = readFileSync(join(output, "exports.txt"), "utf8").split(/\s+/).filter(Boolean);

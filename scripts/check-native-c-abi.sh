@@ -47,7 +47,7 @@ test -f "$PREFIX/include/zova_plugin.h"
 # Use the actual system linker, which cannot inject Zig's compiler runtime.
 # These existing consumers pull the public ABI and exercise its real behavior.
 echo "linking native C ABI smoke with $CC"
-"$CC" -std=c99 -I "$PREFIX/include" -I "$ROOT/vendor/sqlite3.53.4" \
+"$CC" -std=c99 -I "$PREFIX/include" -I "$ROOT/vendor/sqlite3.55.0" \
     "$ROOT/tests/c_abi_smoke.c" "$LIB" "$@" -o "$TMP/c-smoke"
 echo "running native C ABI smoke"
 "$TMP/c-smoke" "$TMP/c-smoke.zova"

@@ -400,7 +400,7 @@ static void memory(void) {
 
 static void reads(void) {
   static const char *const fail[] = {
-      "BEGIN; INSERT INTO r VALUES(2, 0, 1); INSERT OR ROLLBACK INTO t VALUES(5,'a'),(5,'b')",
+      "BEGIN; INSERT INTO r VALUES(2, 0, 1); INSERT INTO t VALUES(5,'a'); INSERT OR ROLLBACK INTO t VALUES(5,'b')",
       "INSERT INTO r VALUES(2, 0, 1), (2, 0, 1)",
   };
   for (int i = 0; i < 2; i++) {

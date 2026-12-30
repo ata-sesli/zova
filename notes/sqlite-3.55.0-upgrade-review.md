@@ -2,8 +2,8 @@
 
 Refs #924. This is the Q3 review of `src/zova_sqlite_inventory.md` for the move
 from SQLite 3.53.4 to 3.55.0, written before the engine code was changed.
-Everything here comes from reading both amalgamations and Zova's code. What only
-a run can show is in "To be shown by tests", with its result once it has one.
+The review comes from reading both amalgamations and Zova's code. "Shown by
+tests" has what was run since, on the changed code.
 
 | | |
 | --- | --- |
@@ -17,9 +17,10 @@ There is no 3.55.1.
 
 - The WAL's new write order breaks nothing that Zova relies on, after a kill or
   a power loss at any point.
-- Two of Zova's own rules no longer hold as they stand and need a change:
-  S4 item 28 (a write that fails after its first returned row) and S4 item 29
-  (a write that Zova has stopped). Both are described below.
+- Three of Zova's own rules did not hold any more and were changed: S4 item 28
+  (a write that fails after its first returned row), S4 item 29 (a write that
+  Zova has stopped) and #688 (a statement that was refused as busy, now S4 item
+  33). They are described below.
 - The other changed items keep what S1 to S4 say about them.
 
 ## The WAL: page first, then frame header (`walWriteOneFrame`)
@@ -61,7 +62,7 @@ of 0. Zova does not read that field for an empty WAL.
 
 | Item | Inventory | What changed | Verdict |
 | --- | --- | --- | --- |
-| `vdbeCloseStatement` | S4.26, 27 | Now `sqlite3VdbeCloseStatement` itself. The check for an open savepoint moved to `sqlite3VdbeCloseStatementIfNeeded` | Holds: `zovaGiveUpSavepoint` makes the same check before the call. The inventory and the checker take the new names |
+| `vdbeCloseStatement` | S4.26, 27 | Now `sqlite3VdbeCloseStatement` itself. The check for an open savepoint moved to `sqlite3VdbeCloseStatementIfNeeded` | Zova called it only to close the savepoints of open writes early. That code is removed (S4.28 below). The inventory and the checker take the new names |
 | `sqlite3VdbeCloseStatement` | S1 | As above; the caller must know that the savepoint is open and the newest | Holds |
 | `sqlite3VdbeHalt` | S1, S4.25, 28, 31 | A value that is too big undoes the statement, or everything if it has no savepoint. A postponed schema reset runs when no statement is active | S4.25 and 31 hold. S4.28: see below |
 | `OP_ResultRow` | S4.27 | Releases the statement's savepoint at its first row | S4.27 holds: the savepoint may go then. S4.28: see below |
@@ -69,7 +70,7 @@ of 0. Zova does not read that field for an empty WAL.
 | `sqlite3VdbeMakeReady` | S4.28 | A test switch can also ask for a savepoint | Holds |
 | `struct sqlite3` | S2 | `bPendingSchemaReset`, `nSchemaLock` new; `dbOptFlags` wider | Holds, the fields read keep their names and meaning |
 | `struct VdbeOp`, `P4_FUNCCTX` | S2, S4.17 | Two kinds of P4 are gone, others have new numbers | Holds, only names are used |
-| `OP_Transaction` | S4.16, 18, 21, 30 | A busy file ends the statement through the common error path, still as busy. The schema reset leaves the statement itself out | Holds |
+| `OP_Transaction` | S4.16, 18, 21, 30 | A busy file ends the statement through the common error path, still as busy, and its reset reports that again. The schema reset leaves the statement itself out | Does not hold for #688, see S4 item 33 below |
 | `OP_SetCookie` | S4.11, 22, 29 | Refused while a statement is being prepared | Holds: a refused change writes no cookie |
 | `OP_ParseSchema` | S4.29 | Can load a whole schema for `ALTER TABLE`; expires the other statements that use it | Holds for S4.29: it becomes a no-op in a stopped write |
 | `sqlite3FinishCoding` | S4.16, 27 | A flag replaces a pointer | Holds |
@@ -80,26 +81,28 @@ of 0. Zova does not read that field for an empty WAL.
 | `sqlite3PagerCommitPhaseOne` | S4.4 | One more sync of a rollback journal | Holds: not on the WAL path |
 | `dbpageUpdate` | write path | Page numbers are checked in 64 bits | Holds: Zova's module has its own checks |
 
-## Two rules that need a change
+## Three rules that were changed
 
 ### S4 item 28: a write that fails after its first returned row
 
 The savepoint of a write with `RETURNING` now ends at its first row, but
 `usesStmtJournal` stays set. If a later step of that write runs out of memory or
 disk space, or meets a value that is too big, `sqlite3VdbeHalt` chooses to undo
-the statement alone and finds no savepoint. In a transaction the write would
-report an error and keep its rows. `zova_step` prevents that today only for a
-write that waits while another one starts, because until now only Zova ended the
-savepoint early.
+the statement alone and finds no savepoint. The same if the savepoint does not
+close at the first row, because a virtual table fails. In a transaction the
+write would report an error and keep its rows.
 
-Needed: `zova_step` clears `usesStmtJournal` of a write as soon as it has
-returned a row. Such a failure then rolls the whole transaction back, as it
-already does for a write that waits. The savepoint can also fail to close at the
-first row; the transaction has to go then too.
+Now `zova_step` and `zova_reset` roll everything back when a write fails at its
+first row or later. The maintainer has decided so, because a caller can notice:
+with 3.53.4 such a failure undid the write alone if nothing else had been
+written since its first row, and the transaction went on. Now the transaction is
+lost, as it was already in all other cases, and `Conflict` follows until
+`rollback()`. Outside a transaction the write reports its own error, saves
+nothing and leaves nothing behind.
 
-What a caller would notice: today, a failure at a later row of such a write in a
-transaction undoes that write alone, and the transaction goes on. This is a
-question for the maintainer.
+What Zova did for #839 and #841 is no longer needed and was removed: closing the
+savepoints of open writes before another write starts, and keeping their number
+at a `BEGIN`. No open write has a savepoint now.
 
 ### S4 item 29: a write that Zova has stopped
 
@@ -107,14 +110,27 @@ question for the maintainer.
 where it next opens a table or uses a cursor. `OP_TypeCheck`, and `OP_Insert`
 and `OP_Delete` while an update or pre-update hook is set, now look at `expired`
 first and end with `SQLITE_SCHEMA`. `sqlite3_step` answers that by preparing the
-statement again and running it from the start. So a stopped write into a
-`STRICT` table, or on a connection with change capture, would run once more
-instead of failing.
+statement again and running it from the start. So a stopped `UPDATE` of a
+`STRICT` table, or with a hook, and a stopped write into a `STRICT` table
+`WITHOUT ROWID` called the caller's function again. An insert into a table with
+rowids and a delete use their cursor first and stopped as before.
 
-Needed: `zova_stop_writes` takes that check out of the stopped program:
+Now `zova_stop_writes` takes that check out of the stopped program:
 `OP_TypeCheck` does nothing, and `OP_Insert` and `OP_Delete` lose the table that
 they hand to the hook. The next use of the cursor then fails as before. A caller
 notices nothing.
+
+### S4 item 33: a statement that was refused as busy
+
+Until now SQLite left such a statement running, and Zova reset it, so that only
+the refused step reported `Busy` (#688). Now SQLite ends the statement itself.
+Zova saw nothing left to reset, and the next `reset()` reported `Busy` again. A
+cached statement was dropped for the same reason. The #688 tests found this; the
+first version of this review had missed it.
+
+Now Zova resets such a statement also when it has ended (`zova_refused`). A write
+whose commit was refused, and a `RELEASE` or `COMMIT` beside open writes, still
+report their error again at the reset, as before. A caller notices nothing.
 
 ## Other changes that touch Zova
 
@@ -137,13 +153,40 @@ notices nothing.
 - A `CREATE INDEX` or `ALTER TABLE` is refused while another statement of the
   same connection writes to the table. #924 names this for the documentation.
 
-## To be shown by tests
+## What a caller notices
 
-- A write with `RETURNING` that fails at a later row, in a transaction and
-  outside one, and one whose savepoint does not close.
-- A stopped write into a `STRICT` table and one with change capture.
-- Q4: `zig build test-sqlite-page-apply` with and without
-  `-Dsqlite-invariants=true`, and `scripts/check-generated-c-sanitizers.sh`.
-- Crash and failure tests whose points are counted in WAL writes.
-- A busy file at the start of a statement, and a schema that another process
-  changes while a query is open (#824).
+The words for the release notes and `docs/concurrency.md`:
+
+- A write with `RETURNING` that fails after it returned its first row now rolls
+  back the whole transaction. The write reports its own error, and later calls
+  fail with `Conflict` until the program calls `rollback()`. Before, the write
+  was sometimes undone alone and the transaction went on. Without a
+  transaction, nothing of the write is saved, as before.
+- While a write with `RETURNING` still has rows to return, `CREATE INDEX` and
+  `ALTER TABLE ... ADD COLUMN` on the same table fail with `Locked`. `ALTER
+  TABLE ... DROP COLUMN` fails with `Locked` while any other statement of the
+  connection is open. Finish or reset the statement first, then repeat the
+  schema change. The open write and the transaction go on.
+
+## Shown by tests
+
+All on Linux. No Windows or macOS machine has run this yet.
+
+- **Q4:** `test-sqlite-page-apply` passes, also with `-Dsqlite-invariants=true`,
+  and so does `scripts/check-generated-c-sanitizers.sh`.
+- **S4 item 28:** 81 cases of a write with `RETURNING` that fails while others
+  are open or were written: none wrong, and 63 wrong with the rule taken out
+  (`open-write-fails-alone`). A virtual table that refuses to give up the
+  savepoint at the first row is a case of its own.
+- **Crash points:** a test that counts WAL writes finds the torn commit of #555
+  one write later than before, because a frame's page now comes first. What it
+  proves is the same: the commit is there whole or not at all.
+- **Query plans:** the index of an online build's backlog is now used as a
+  covering index.
+- **#863** is gone: its test fails with 3.53.4 and passes now. **#869** and
+  **#883** are still there.
+- **Browser package:** its build called a start function of SQLite's by a name
+  that is no longer global, and preprocesses the JavaScript files with the
+  settings that 3.55.0 needs. The package's tests pass in Chromium and Firefox,
+  the migrations from formats 9 to 15 included.
+- **Speed:** not compared yet.

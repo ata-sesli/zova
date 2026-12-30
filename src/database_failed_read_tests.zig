@@ -2,8 +2,8 @@
 //! about what a file holds: recovery must not take the file for one that lacks
 //! a commit (#900), nor a prepared transaction it for another store (#890).
 //! And a call on a prepared transaction that failed can be repeated on the
-//! same handle (#889). Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership).
+//! same handle (#889). A full-text table reads its counters again (#863).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -587,4 +587,53 @@ test "#914 mutation unread-newest-none: the marker that could not be read is los
     cwal.fault.mutate = "unread-newest-none";
     defer cwal.fault.mutate = "";
     try testing.expectError(error.MarkerLost, promoteUnreadAll(.memory));
+}
+
+// ---- a full-text table whose first read fails
+
+/// Whether an insert into a full-text table that fails at read `at` lets the
+/// next insert on the handle save a right index. Null after the last read.
+fn countersAfter(tag: []const u8, documents: bool, at: usize) !?bool {
+    var dir = membership.Dir.init();
+    defer dir.deinit();
+    const main = try dir.path("main.zova");
+    var other = try Database.create(main);
+    defer other.deinit();
+    try other.exec("create virtual table ft using fts5(x)");
+    if (documents) try other.exec("with recursive n(i) as (values(100) union all select i + 1 from n where i < 299) insert into ft(rowid, x) select i, 'a b' || i from n");
+    if (std.mem.eql(u8, tag, "read-db")) {
+        // The last handle that closes moves everything into the file.
+        other.deinit();
+        other = try Database.open(main);
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_tag = tag;
+    const failed = db.exec("insert into ft(rowid, x) values (9, 'a')");
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+    if (cwal.fault.fail_seen < at) return null;
+    if (failed) |_| {} else |err| {
+        try testing.expectEqual(error.SqliteError, err);
+        try db.exec("insert into ft(rowid, x) values (20, 'b')");
+    }
+    var check = try other.prepare("pragma integrity_check");
+    defer check.deinit();
+    try testing.expect(try check.step() == .row);
+    return std.mem.eql(u8, check.columnText(0), "ok");
+}
+
+test "#863 a full-text table counts right after a failed read" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "read-db", "read-wal" }) |tag| for ([_]bool{ false, true }) |documents| {
+        var at: usize = 1;
+        while (try countersAfter(tag, documents, at)) |right| : (at += 1) {
+            errdefer std.debug.print("^ {s} {d}, documents {}\n", .{ tag, at, documents });
+            try testing.expect(right);
+        }
+        // Something was made to fail.
+        try testing.expect(at > 1);
+    };
 }

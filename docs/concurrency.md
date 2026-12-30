@@ -786,11 +786,10 @@ begins and keeps it until the transaction ends:
     fails: after an I/O error or on a full disk, usually with the same error.
     One that calls `zova_notify(...)` fails with `Conflict`
     ([below](#notifications-and-change-detection)).
-  - A write that runs out of memory or disk space after it has returned a row
-    (`RETURNING`) is undone alone only if no other write and no `BEGIN` ran
-    since that row. Otherwise its rows can no longer be told from what was
-    written later, and the whole transaction goes, also one that a `BEGIN`
-    started while the write was open.
+  - A write with `RETURNING` makes all its changes before it returns its first
+    row. If it fails from then on, for example because memory or disk space
+    runs out, it can't be undone alone: the whole transaction goes, also one
+    that a `BEGIN` started while the write was open.
   - `rollback()` works even while an interrupt is pending, and when it reports
     success no transaction is open. Called by an SQL function while the
     statement that calls it is running, it fails with `Misuse`.
@@ -1026,6 +1025,13 @@ transaction. Outside one, on any database:
   a constraint error, both are undone, also the one that has reported success.
   This happens outside a transaction, and on database files only while no query
   is open.
+- **Some schema changes fail beside an open statement,** inside and outside a
+  transaction. `DROP TABLE`, `DROP INDEX` and `ALTER TABLE … DROP COLUMN` return
+  `Locked` while any other statement on the handle has rows left. `CREATE INDEX`
+  and `ALTER TABLE … ADD COLUMN` return it while a write with rows left
+  (`RETURNING`) changes the same table. Nothing is changed or lost, and waiting
+  does not help: step the other statement to its end or close it, then run the
+  change again.
 - **An SQL function that a write calls cannot write.** While an `INSERT`,
   `UPDATE`, `DELETE` or another write runs, a function of yours that it calls,
   also through a trigger, may read and calculate. On the same handle, every

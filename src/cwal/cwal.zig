@@ -4116,7 +4116,7 @@ fn hdrPages(h: *const [48]u8) u32 {
     return std.mem.readInt(u32, h[20..24], native_endian);
 }
 
-// The wal-index hash tables (SQLite's walHashGet and walFindFrame, 3.53.4):
+// The wal-index hash tables (SQLite's walHashGet and walFindFrame, 3.55.0):
 // 32 KiB regions, each an array of HASHTABLE_NPAGE page numbers and then
 // HASHTABLE_NSLOT u16 slots; region 0's array starts after the 136-byte
 // header, so it holds HASHTABLE_NPAGE_ONE frames.
@@ -6655,18 +6655,13 @@ pub const Conn = struct {
         return @intCast(c.sqlite3_column_int64(stmt, 0));
     }
 
-    /// The mutations that `zova_step` has.
-    fn keepsSavepoints() c_int {
-        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else if (fault.mutated("begin-failure-dropped")) 4 else 0;
-    }
-
     /// Run `sql`. A failure the gate or the commit hook caused returns its
     /// reason (`Busy`, `Conflict`, `Fenced`, `ProtocolViolation`,
     /// `Rebuild`); any other failure returns `Sqlite`.
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
         defer conn.endStatement();
         conn.refused = .none;
-        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr, keepsSavepoints());
+        const rc = zova_exec(conn.db, sql.ptr);
         if (rc != c.SQLITE_OK) {
             conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
@@ -6697,18 +6692,14 @@ pub const Conn = struct {
             _ = c.sqlite3_bind_int64(stmt, 1, p[0]);
             _ = c.sqlite3_bind_int64(stmt, 2, p[1]);
         }
-        var rc = stepKept(stmt);
-        while (rc == c.SQLITE_ROW) rc = stepKept(stmt);
+        var rc = zova_step(stmt, 0);
+        while (rc == c.SQLITE_ROW) rc = zova_step(stmt, 0);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
             conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
-    }
-
-    fn stepKept(stmt: *c.sqlite3_stmt) c_int {
-        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints());
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -15333,10 +15324,10 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
-/// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
-/// may start beside an open write (#839).
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run
+/// beside an open write (#841).
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
-extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
+extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8) c_int;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

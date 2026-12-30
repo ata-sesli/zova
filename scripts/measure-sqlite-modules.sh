@@ -10,8 +10,8 @@ for variant in baseline modules; do
         set -- "$@" -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY -DSQLITE_ENABLE_CARRAY -DSQLITE_ENABLE_MATH_FUNCTIONS
     fi
     echo "building SQLite size probe: $variant"
-    zig cc -O2 -DNDEBUG "$@" -I "$ROOT/vendor/sqlite3.53.4" \
-        "$ROOT/tests/sqlite_size.c" "$ROOT/vendor/sqlite3.53.4/sqlite3.c" \
+    zig cc -O2 -DNDEBUG "$@" -I "$ROOT/vendor/sqlite3.55.0" \
+        "$ROOT/tests/sqlite_size.c" "$ROOT/vendor/sqlite3.55.0/sqlite3.c" \
         -o "$OUT/$variant.exe" -lm
 done
 baseline=$(wc -c < "$OUT/baseline.exe")

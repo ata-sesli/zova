@@ -481,7 +481,7 @@ export declare const packageVersion = "2.0.0-alpha.4";
 /** The storage format this package creates. */
 export declare const formatVersion = "16";
 /** The bundled SQLite version. */
-export declare const sqliteVersion = "3.53.4";
+export declare const sqliteVersion = "3.55.0";
 /** The C ABI version string of the bundled native code, as native `abiVersion`. */
 export declare function abiVersion(): Promise<string>;
 /** The C ABI version as numbers, as native `abiVersionParts`. */

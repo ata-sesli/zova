@@ -1287,7 +1287,7 @@ test "online index: the backlog pops in entry order from its index" {
     defer build.deinit();
     const plan = try build.backlogPlan(testing.allocator);
     defer testing.allocator.free(plan);
-    try testing.expect(std.mem.indexOf(u8, plan, "USING INDEX _zova_ib_chg_") != null);
+    try testing.expect(std.mem.indexOf(u8, plan, "INDEX _zova_ib_chg_") != null);
     try testing.expect(std.mem.indexOf(u8, plan, "TEMP B-TREE") == null);
     try build.run();
 }

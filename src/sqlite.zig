@@ -558,10 +558,14 @@ const Others = enum {
 extern fn zova_rollback(db: *c.sqlite3) c_int;
 extern fn zova_savepoint_depth(db: *c.sqlite3, name: ?[*:0]const u8) c_int;
 
-/// `sqlite3_step`, except that the savepoint of an open write cannot be
-/// mistaken for another statement's (#839 and #841, `zova_sqlite.c`). A test
-/// sets `keep` to take a part of the second fix out.
+/// `sqlite3_step` and `sqlite3_reset`, except that a write that fails after it
+/// has returned a row takes the transaction with it (#841, `zova_sqlite.c`). A
+/// test sets `keep` to take a part of the fix out.
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_reset(statement: *c.sqlite3_stmt, keep: c_int) c_int;
+
+/// Whether the last step was refused as busy before it did anything.
+extern fn zova_refused(statement: *c.sqlite3_stmt) c_int;
 
 /// The parts of `loseAll` in `zova_sqlite.c`.
 extern fn zova_writes_lost(db: *c.sqlite3) void;
@@ -572,8 +576,8 @@ extern fn zova_failed_keeping(statement: *c.sqlite3_stmt) c_int;
 /// Ends a read that no statement or transaction needs (`zova_sqlite.c`).
 extern fn zova_end_reads(db: *c.sqlite3) void;
 
-fn keepsSavepoints() c_int {
-    return if (mutated("open-write-savepoint-kept")) 1 else if (mutated("open-write-fails-alone")) 2 else if (mutated("open-write-loss-unnoticed")) 3 else 0;
+fn stepMutation() c_int {
+    return if (mutated("open-write-fails-alone")) 1 else if (mutated("open-write-loss-unnoticed")) 2 else 0;
 }
 
 /// SQLite can leave a read open that nothing needs after a failure: a virtual
@@ -589,7 +593,7 @@ fn isFailure(rc: c_int) bool {
 }
 
 fn stepRaw(statement: *c.sqlite3_stmt) c_int {
-    const rc = if (mutated("open-write-savepoint-forgotten")) c.sqlite3_step(statement) else zova_step(statement, keepsSavepoints());
+    const rc = zova_step(statement, stepMutation());
     if (isFailure(rc)) endKeptRead(c.sqlite3_db_handle(statement).?);
     return rc;
 }
@@ -597,7 +601,7 @@ fn stepRaw(statement: *c.sqlite3_stmt) c_int {
 /// `sqlite3_reset`, which ends a statement that has rows left or that SQLite
 /// refused as busy.
 fn resetRaw(statement: *c.sqlite3_stmt) c_int {
-    const rc = c.sqlite3_reset(statement);
+    const rc = zova_reset(statement, stepMutation());
     if (isFailure(rc)) endKeptRead(c.sqlite3_db_handle(statement).?);
     return rc;
 }
@@ -2272,6 +2276,7 @@ pub const Statement = struct {
     /// A commit protocol (`co`) may give a query that would read in autocommit
     /// mode a read transaction of its own (a CWAL reader: one view of every
     /// member, which SQLite's per-file lazy reads cannot promise).
+    // badbox-ignore zig/autocommit-is-not-idle: it only tells whether the caller has a transaction; the protocol itself knows the writes that still run (begin_statement_write, prepare_open_write)
     fn stepChecked(self: *Statement, co: ?*Coordinator, others: *Others, frame: *Running, asked: *bool, lost_before: *bool) Error!Step {
         const connection_handle = frame.handle;
         const starts = c.sqlite3_stmt_busy(self.handle) == 0;
@@ -2402,12 +2407,11 @@ pub const Statement = struct {
             // Stopped, or it went on without what is rolled back.
             if (rc == c.SQLITE_DONE or rc == c.SQLITE_ROW or rc & 0xff == c.SQLITE_ABORT) result = transactionLost(connection_handle);
         }
-        // SQLite leaves a statement that it refused as busy running, to be
-        // stepped again. No later write on the connection commits while one
-        // that writes is running, and ending it would undo that write (#688).
-        // Such a statement has returned no row: a new step starts it again,
-        // with its bindings.
-        if (rc != c.SQLITE_DONE and c.sqlite3_stmt_busy(self.handle) != 0) _ = resetRaw(self.handle);
+        // A statement that was refused as busy starts again with the next
+        // step, with its bindings, and only the refused step reports it. One
+        // that still runs must end here: no later write on the connection
+        // commits beside it, and ending it then would undo that write (#688).
+        if (rc != c.SQLITE_DONE and (c.sqlite3_stmt_busy(self.handle) != 0 or zova_refused(self.handle) != 0)) _ = resetRaw(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             others.* = .undone;
             if (saysLess(result, self.handle, frame.pending)) result = err;
