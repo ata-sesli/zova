@@ -12,6 +12,7 @@ const cwal = @import("cwal/cwal.zig");
 const cwal_child = @import("cwal/child.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const node_state = @import("cwal/node_state.zig");
+const replication = @import("replication.zig");
 const standby_tests = @import("replication_standby_tests.zig");
 const support = @import("zova_test_support.zig");
 const test_child = @import("test_child.zig");
@@ -331,6 +332,53 @@ test "#920 mutation unsure-standby writes to a standby" {
     const result = changeStandby(.open, fixture.main, fixture.dir);
     try testing.expect(Fails.once.disarm());
     if (result) |_| {} else |err| try testing.expect(err != error.CantOpen and err != error.ReplicationStandby);
+}
+
+// ---------------------------------------------------------------------------
+// A new standby beside a deleted database's files
+// ---------------------------------------------------------------------------
+
+/// Create a standby beside `left`, which an old database left, while the
+/// check for that name fails.
+fn createBeside(left: []const u8, at: u64, on: bool) !void {
+    var fixture: standby_tests.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buffer, "created.zova{s}", .{left});
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "an old database's" });
+    const main = try std.fmt.allocPrintSentinel(a, "{s}/created.zova", .{fixture.dir}, 0);
+    defer a.free(main);
+    var before = try Files.read(fixture.tmp.dir);
+    defer before.deinit();
+    const fails: Fails = .{ .at = at, .on = on };
+    fails.arm("new-standby");
+    const result = replication.Standby.create(main, fixture.bootstrap);
+    try testing.expect(fails.disarm());
+    // The replication calls' error for a failed read.
+    try testing.expectError(error.SqliteError, result);
+    try testing.expectError(error.DestinationExists, replication.Standby.create(main, fixture.bootstrap));
+    var after = try Files.read(fixture.tmp.dir);
+    defer after.deinit();
+    try before.expectSame(&after);
+}
+
+const left_names = [_][]const u8{ "", "-wal", "-shm", "-prep" };
+
+test "#920 a standby is not created beside a deleted database's files when the check for them fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (left_names, 1..) |left, at| for ([_]bool{ false, true }) |on| {
+        errdefer std.debug.print("#920 created.zova{s}, every later check fails: {}\n", .{ left, on });
+        try createBeside(left, at, on);
+    };
+}
+
+test "#920 mutation unsure-new-standby is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (left_names[1..], 2..) |left, at| {
+        cwal.fault.mutate = "unsure-new-standby";
+        try expectCaught(createBeside(left, at, false));
+    }
 }
 
 // ---------------------------------------------------------------------------

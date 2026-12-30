@@ -113,7 +113,8 @@ pub const memberPath = map_module.memberPath;
 /// record store gets them, and its apply record names them (#416).
 ///
 /// Neither `main_path` (nor its `-wal`, `-shm` or prepared sidecars,
-/// `-prep`) nor `<main>-standby` may exist (`DestinationExists`). The files
+/// `-prep`) nor `<main>-standby` may exist (`DestinationExists`; `Io` if the
+/// system does not say whether one of the first four does). The files
 /// are copied and synced first, the apply record is written last (#302): a
 /// crash or an error before it (`Busy` too, on Windows, from a file another
 /// program keeps open) leaves a standby that needs a bootstrap, which the
@@ -130,7 +131,8 @@ pub fn create(main_path: []const u8, bootstrap_dir: []const u8) Error!void {
         const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ main_path, suffix }, 0) catch return error.Io;
         // Test mutation: sidecars of an older set at this path are kept.
         if (std.mem.eql(u8, suffix, cwal.Conn.sidecar_dir_suffix) and cwal.fault.mutated("create-prep-leftover-ok")) continue;
-        if (os.exists(name)) return error.DestinationExists;
+        // A file that is there after all would become the new standby's (#920).
+        if (cwal.certain.exists(name, "new-standby") catch |err| return cwal.ioOrBusy(err)) return error.DestinationExists;
     }
     try Sidecar.createDir(main_path);
 
