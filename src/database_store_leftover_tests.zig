@@ -409,6 +409,7 @@ fn refusedOpen(how: Unrecorded) !void {
         main = moved;
     } else try write(&d, store, "-cwal-own", "");
     // As a store that lost its WAL before its first commit was copied.
+    try @import("zova_test_support.zig").testingNextFileTime();
     {
         var db = try @import("sqlite.zig").Database.openWithFlags(damaged, .read_write);
         defer db.deinit();

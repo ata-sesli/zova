@@ -2828,6 +2828,8 @@ test "#631 mutation live-incarnation-kept: a standby's slot got another store, a
             var handle = try replication.Standby.open(a, fixture.main);
             handle.close();
         }
+        // The next store's file has a time of its own.
+        try support.testingNextFileTime();
         var files: [2][]u8 = undefined;
         for (&files, [_][]const u8{ "unbind", "bind" }, 0..) |*file, name, i| {
             if (i == 0) try fixture.source.unbind("two") else try fixture.source.bind("three");
@@ -3584,6 +3586,8 @@ fn staleStandbyReader(reuse: bool, keep: bool, mutation: []const u8) !void {
     var fixture: standby_tests.ZovaStandby = undefined;
     try fixture.init(true);
     defer fixture.deinit();
+    // The next store's file has a time of its own.
+    try support.testingNextFileTime();
     var idle = try Database.openWithOptions(fixture.main, .{ .read_only = true });
     var idle_open = true;
     defer if (idle_open) idle.deinit();

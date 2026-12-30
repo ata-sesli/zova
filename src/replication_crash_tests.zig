@@ -1388,7 +1388,9 @@ fn readerRefusedThenListsAgain(mutation: [:0]const u8) !Outcome {
         bytes[300] ^= 1;
         try cwd.writeFile(testing.io, .{ .sub_path = file, .data = bytes });
     }
-    // Store `three` takes the slot that `two` leaves.
+    // Store `three` takes the slot that `two` leaves, and its file has a time
+    // of its own.
+    try @import("zova_test_support.zig").testingNextFileTime();
     try fixture.source.unbind("two");
     try fixture.source.bind("three");
     const envelope = try fixture.source.cut();
