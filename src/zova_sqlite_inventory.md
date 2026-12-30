@@ -384,6 +384,15 @@ S1 functions.
     (`sqlite3ErrStr`), while a commit that `sqlite3VdbeHalt` could not make
     leaves `Vdbe.zErrMsg` empty and a `RELEASE` or `COMMIT` beside open writes
     has a message of its own. The errors of these are still reported again.
+34. `quick_check` and `integrity_check` (in `sqlite3Pragma`, no fingerprint)
+    compare the order of a `WITHOUT ROWID` table's keys, and say "row not in
+    PRIMARY KEY order for " and the table's name for each row out of order.
+    They stop after 100 findings unless given a number. Zova passes over that
+    finding for a key whose collation the application can replace
+    (`UnknownOrders` in `src/database/migration.zig`, `keyOrderTable` in
+    `src/cli/integrity.zig`). An upgrade that changes the words makes healthy
+    files fail; tests with "(#924)" in `src/migration_damaged_source_tests.zig`
+    and `tests/cli.zig` notice it.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

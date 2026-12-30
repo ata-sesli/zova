@@ -5336,6 +5336,59 @@ test "cli check --deep keeps the doubt about a WITHOUT ROWID key in another orde
     try expectContains(check.stderr, "row not in PRIMARY KEY order for t; if the application replaces a function or collation");
 }
 
+test "cli check and doctor pass a WITHOUT ROWID key in the order of an application's NOCASE, and no other damage (#924)" {
+    const Case = struct { now: [:0]const u8, damaged: ?[:0]const u8 = null, refused: bool = false, code: u8 };
+    for ([_]Case{
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .code = 0 },
+        // SQLite checks some of these before `t` and the others after it.
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .damaged = "a", .code = 4 },
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .damaged = "c", .code = 4 },
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .damaged = "e", .code = 4 },
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .damaged = "other", .code = 4 },
+        // `check --deep` is then refused, and checks one table after another.
+        .{ .now = "CREATE TABLE t (body text collate nocase primary key) without rowid", .refused = true, .code = 0 },
+        .{ .now = "CREATE TABLE t (body text collate binary primary key) without rowid", .code = 4 },
+    }, 0..) |case, number| {
+        errdefer std.debug.print("case {d}\n", .{number});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try testingDbPath(&path_buffer, tmp.sub_path[0..], "order.zova");
+        {
+            var db = try zova.Database.create(path);
+            defer db.deinit();
+            try db.exec("create table t (body text collate nocase primary key) without rowid");
+            if (case.code == 0 or case.damaged != null) {
+                try db.exec("drop table t; create table t (body text primary key) without rowid");
+            }
+            // 200 findings, one for each pair; by default, SQLite stops at 100.
+            try db.exec("with recursive n(i) as (select 1 union all select i + 1 from n where i < 200) insert into t select format('%03d', i) || c from n, (select 'a' as c union all select 'B')");
+            if (case.refused) try db.exec("create index i on t (lower(body))");
+            var sql_buffer: [64]u8 = undefined;
+            if (case.damaged) |name| try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "create table {s} (v); insert into {s} values (null)", .{ name, name }, 0));
+        }
+        try rewriteIndex(path, "t", case.now);
+        if (case.refused) try rewriteIndex(path, "i", "CREATE INDEX i on t (app_lower(body))");
+        if (case.damaged) |name| {
+            var sql_buffer: [64]u8 = undefined;
+            try rewriteIndex(path, name, try std.fmt.bufPrint(&sql_buffer, "CREATE TABLE {s} (v not null)", .{name}));
+        }
+        const commands = [_][]const []const u8{
+            &.{ "zova", "check", path },
+            &.{ "zova", "doctor", path },
+            &.{ "zova", "check", "--deep", path },
+        };
+        for (commands, 0..) |command, index| {
+            // The order alone keeps `check --deep` in doubt.
+            const code = if (index == 2 and !case.refused) 4 else case.code;
+            var result = try runCli(command);
+            defer result.deinit();
+            errdefer std.debug.print("{s} {s}: {s}{s}\n", .{ command[1], command[2], result.stdout, result.stderr });
+            try expectCliCode(&result, code);
+        }
+    }
+}
+
 /// Runs once in the middle of a check.
 const DuringCheck = struct {
     path: [:0]const u8 = "",

@@ -4,6 +4,7 @@
 //! without an error, because those indexes were the only sign of it.
 
 const std = @import("std");
+const backup = @import("database/backup.zig");
 const c_api = @import("c_api_internal.zig");
 const filesystem = @import("database/filesystem.zig");
 const migration = @import("database/migration.zig");
@@ -320,6 +321,129 @@ test "a format-16 file without CWAL migrates and is backed up with an applicatio
     var db = try zova.Database.open(paths[1]);
     defer db.deinit();
     try db.backupTo(paths[2], .{});
+}
+
+/// A table whose rows are in the order of its primary key.
+const Keyed = enum {
+    /// In the order of a collation that only the application has.
+    application_order,
+    /// In the order of the application's own `NOCASE`.
+    application_nocase,
+    /// The first one with more rows than SQLite's check reports findings, and with
+    /// a damaged table before and after it.
+    application_order_and_damage,
+    /// Not in the order that the primary key asks for.
+    wrong_order,
+
+    fn healthy(self: Keyed) bool {
+        return self == .application_order or self == .application_nocase;
+    }
+
+    fn add(self: Keyed, path: [:0]const u8) !void {
+        var raw = try sqlite.Database.open(path);
+        defer raw.deinit();
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+        if (self == .application_nocase) {
+            try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(raw.handle, "nocase", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+            return raw.exec("create table keyed (v text collate nocase primary key) without rowid; insert into keyed values ('a'), ('c'), ('b')");
+        }
+        const damaged = self == .application_order_and_damage;
+        if (damaged) try raw.exec("create table ahead (v); insert into ahead values (null)");
+        if (self == .wrong_order) {
+            try raw.exec("create table keyed (v text collate nocase primary key) without rowid; insert into keyed values ('a'), ('B')");
+        } else {
+            try raw.exec("create table keyed (v text collate app_order primary key) without rowid");
+            try raw.exec("with recursive n(i) as (select 1 union all select i + 1 from n where i < 300) insert into keyed select printf('%03d', i) from n");
+        }
+        if (damaged) try raw.exec("create table behind (v); insert into behind values (null)");
+        try raw.exec("pragma writable_schema = on");
+        if (damaged) try raw.exec("update sqlite_schema set sql = replace(sql, '(v)', '(v not null)') where name in ('ahead', 'behind')");
+        if (self == .wrong_order) try raw.exec("update sqlite_schema set sql = replace(sql, ' collate nocase', '') where name = 'keyed'");
+    }
+};
+
+test "a check accepts the order of a collation that only the application has, and no other damage (#924)" {
+    for (std.enums.values(Keyed)) |keyed| for ([_][]const u8{ "", ".objects" }) |file| for ([_]u8{ 11, 15 }) |format| {
+        errdefer std.debug.print("{t}, file \"{s}\", format {d}\n", .{ keyed, file, format });
+        var source = try Source.init(format, file.len != 0);
+        defer source.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        try keyed.add(try source.path(&buffer, file));
+        if (keyed.healthy()) {
+            try source.migrate(true);
+            continue;
+        }
+        const before = try source.state();
+        try std.testing.expectError(error.Corrupt, source.migrate(true));
+        const detail = filesystem.takeDetail(error.Corrupt) orelse return error.TestExpectedDetail;
+        const finding = if (keyed == .wrong_order) "PRIMARY KEY order for keyed" else "NULL value in ";
+        if (std.mem.indexOf(u8, detail, finding) == null) {
+            std.debug.print("no \"{s}\" in: {s}\n", .{ finding, detail });
+            return error.TestUnexpectedDetail;
+        }
+        try std.testing.expectEqual(before, try source.state());
+    };
+}
+
+test "the check of a copy accepts the order of a collation that only the application has, and no other damage (#924)" {
+    for (std.enums.values(Keyed)) |keyed| for ([_]bool{ false, true }) |attached| {
+        errdefer std.debug.print("{t}, attached {}\n", .{ keyed, attached });
+        var source = try Source.init(15, false);
+        defer source.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try source.path(&buffer, "");
+        try keyed.add(path);
+        var db = try sqlite.Database.open(if (attached) ":memory:" else path);
+        defer db.deinit();
+        try migration.acceptAnyCollation(&db);
+        if (attached) {
+            var attach = try db.prepare("attach ?1 as store");
+            defer attach.deinit();
+            try attach.bindText(1, path);
+            try attach.expectDone();
+        }
+        const checked = if (attached) backup.verifyQuickCheckAttached(&db, "store") else backup.verifyQuickCheckMain(&db);
+        if (keyed.healthy()) try checked else try std.testing.expectError(error.Corrupt, checked);
+    };
+}
+
+test "every copy of a set holds an application's table in the order of its collation (#924)" {
+    for ([_]bool{ false, true }) |in_store| {
+        errdefer std.debug.print("in a store {}\n", .{in_store});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [5][std.fs.max_path_bytes]u8 = undefined;
+        var paths: [5][:0]const u8 = undefined;
+        for (&buffers, &paths, [_][]const u8{ "main", "store", "backup", "compact", "restored" }) |*buffer, *path, name| {
+            path.* = try std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/{s}.zova", .{ tmp.sub_path[0..], name }, 0);
+        }
+        var db = try zova.Database.create(paths[0]);
+        defer db.deinit();
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(db.sqlite_db.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+        if (in_store) {
+            try zova.createObjectStore(paths[1]);
+            try db.bindObjectStore(paths[1]);
+        }
+        const schema = if (in_store) "object_store" else "main";
+        var sql_buffer: [200]u8 = undefined;
+        try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "create table {s}.keyed (v text collate app_order primary key) without rowid", .{schema}, 0));
+        try db.exec(try std.fmt.bufPrintSentinel(&sql_buffer, "insert into {s}.keyed values ('a'), ('c'), ('b')", .{schema}, 0));
+        try db.backupTo(paths[2], .{ .store_files = in_store });
+        // Neither other copy is made of a store file with this table.
+        if (!in_store) {
+            try db.compactTo(paths[3], .{});
+            try zova.restoreBackup(paths[2], paths[4], .{});
+        }
+        for (paths[2..if (in_store) 3 else 5]) |path| {
+            var copy = try zova.Database.open(path);
+            defer copy.deinit();
+            try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_create_collation_v2(copy.sqlite_db.handle, "app_order", sqlite.c.SQLITE_UTF8, null, appOrder, null));
+            var rows = try copy.prepare(try std.fmt.bufPrintSentinel(&sql_buffer, "select group_concat(v, '') from (select v from {s}.keyed order by v)", .{schema}, 0));
+            defer rows.deinit();
+            try std.testing.expectEqual(.row, try rows.step());
+            try std.testing.expectEqualStrings("cba", rows.columnText(0));
+        }
+    }
 }
 
 /// Healthy content that SQLite's quick_check cannot be prepared for without

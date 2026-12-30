@@ -867,7 +867,7 @@ pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: 
     }
     if (!verify and rebuilt == 0) return;
     try acceptAnyCollation(staged);
-    expectCheckOk(staged, "pragma quick_check", source_path) catch |err| {
+    expectCheckOk(staged, "pragma quick_check" ++ every_finding, source_path) catch |err| {
         // SQLite cannot run the check of a file that needs a function or a
         // tokenizer of the application. The verification refuses such a
         // file; without it, the tables that a step rebuilds are checked. An
@@ -889,10 +889,15 @@ pub fn checkOpenCopy(staged: *sqlite.Database, source_path: []const u8, verify: 
 fn expectCheckOk(staged: *sqlite.Database, sql: [:0]const u8, source_path: []const u8) Error!void {
     var check = staged.prepare(sql) catch |err| return damagedSource(err, source_path, null);
     defer check.deinit();
-    const step = check.step() catch |err| return damagedSource(err, source_path, null);
-    if (step == .row and std.mem.eql(u8, check.columnText(0), "ok")) return;
-    if (step == .row and unreadPage(check.columnText(0))) return error.SqliteError;
-    return damagedSource(error.Corrupt, source_path, if (step == .row) check.columnText(0) else null);
+    var orders: UnknownOrders = .{ .db = staged };
+    var step = check.step() catch |err| return damagedSource(err, source_path, null);
+    if (step == .done) return damagedSource(error.Corrupt, source_path, null);
+    while (step == .row) : (step = check.step() catch |err| return damagedSource(err, source_path, null)) {
+        const finding = check.columnText(0);
+        if (std.mem.eql(u8, finding, "ok") or try orders.explain(finding)) continue;
+        if (unreadPage(finding)) return error.SqliteError;
+        return damagedSource(error.Corrupt, source_path, finding);
+    }
 }
 
 /// SQLite's checks report a page that they could not read as a finding, an
@@ -907,12 +912,46 @@ fn unreadPage(finding: []const u8) bool {
 }
 
 /// Stand in for every collation that the application registers on its own
-/// connections: SQLite prepares a `quick_check` only with all of them, but
-/// compares no keys in it. Never for a connection that writes or searches the
-/// application's tables, because the order is not theirs.
+/// connections: SQLite prepares a `quick_check` only with all of them. What it
+/// then says about their order means nothing (`UnknownOrders`). Never for a
+/// connection that writes or searches the application's tables, because the
+/// order is not theirs.
 pub fn acceptAnyCollation(db: *sqlite.Database) Error!void {
     if (sqlite.c.sqlite3_collation_needed(db.handle, null, addAnyCollation) != sqlite.c.SQLITE_OK) return error.SqliteError;
 }
+
+/// The argument of a `quick_check` whose findings `UnknownOrders` explains:
+/// SQLite otherwise stops at 100, before it has read every table.
+pub const every_finding = "(2147483647)";
+
+/// Findings of SQLite's check that say no more than that the application has a
+/// collation of its own: a table keeps its rows in that order, and this
+/// connection knows another one (`acceptAnyCollation`), or SQLite's under the
+/// same name, such as `NOCASE`.
+pub const UnknownOrders = struct {
+    db: *sqlite.Database,
+    /// The last finding that was one: there is one for each row of the table.
+    last: [256]u8 = undefined,
+    len: usize = 0,
+
+    pub fn explain(self: *UnknownOrders, finding: []const u8) Error!bool {
+        const table = std.mem.cutPrefix(u8, finding, "row not in PRIMARY KEY order for ") orelse return false;
+        if (std.mem.eql(u8, finding, self.last[0..self.len])) return true;
+        // In any attached file: the check of all of them does not say which.
+        var stmt = try self.db.prepare(
+            \\select 1 from pragma_database_list d join pragma_index_list(?1, d.name) i join pragma_index_xinfo(i.name, d.name) c
+            \\where i.origin = 'pk' and c.key and c.coll <> 'BINARY' collate nocase limit 1
+        );
+        defer stmt.deinit();
+        try stmt.bindText(1, table);
+        if (try stmt.step() == .done) return false;
+        if (finding.len <= self.last.len) {
+            @memcpy(self.last[0..finding.len], finding);
+            self.len = finding.len;
+        }
+        return true;
+    }
+};
 
 fn addAnyCollation(_: ?*anyopaque, db: ?*sqlite.c.sqlite3, encoding: c_int, name: [*c]const u8) callconv(.c) void {
     _ = sqlite.c.sqlite3_create_collation_v2(db, name, encoding, null, compareBytes, null);
