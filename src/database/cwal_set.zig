@@ -291,7 +291,7 @@ fn readMembers(main_path: [:0]const u8, routing: *const store_routing.Routing) E
         // gone. As in `cwal.Conn.addWalListed`, a missing file holds no
         // frame and recovery refuses if a marker names it; the open then
         // requires every store SQL lists to exist (`openCwal`).
-        paths.ensurePathExists(path) catch {
+        (if (cwal.fault.shouldFail("check-listed")) error.CantOpen else paths.ensurePathExists(path)) catch {
             members.missing |= @as(u32, 1) << @intCast(slot);
             continue;
         };
@@ -884,8 +884,9 @@ pub const Look = struct {
     failed_check: bool = false,
     /// An attempt rolled back a commit that a crash had interrupted.
     rolled_back: bool = false,
-    /// The system did not say whether a listed store is there, so the check
-    /// of its journal mode is still to do (`storeMayOpen`).
+    /// The system did not say whether a listed store is there or what its
+    /// header is, so the check of its journal mode is still to do
+    /// (`refuseStoreOutOfWal`).
     mode_unchecked: bool = false,
 
     /// Call before each reading of the set.
@@ -1128,7 +1129,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         defer members.deinit();
         if (look.mode_unchecked and !is_standby) for (members.paths[1..members.len], members.slots[1..members.len]) |store, slot| {
             if (members.pending & @as(u32, 1) << @intCast(slot) != 0) continue;
-            if (!try isProtected(store) and !try wal_mode.fileIsWal(store)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+            if (try isOutOfWal(store, false)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
         };
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
@@ -3739,18 +3740,35 @@ pub fn hasStandbyDir(main_path: []const u8) Error!bool {
     return certainlyExists(dir, "standby", "the database is a replication standby");
 }
 
-/// Whether the store file at `path` is there, for the check of its journal
-/// mode before the open, which would switch it to WAL. If the system does not
-/// say, `openSet` checks the store once it has found it: main's file can still
-/// list one that was unbound, on a disk that died since (#920).
-pub fn storeMayOpen(path: []const u8, look: *Look) bool {
-    if (!available) return filesystem.canAccess(path, .{});
-    const checked = if (cwal.fault.shouldFail("check-journal")) error.InputOutput else std.Io.Dir.cwd().access(paths.defaultIo(), path, .{});
-    checked catch |err| {
-        if (err != error.FileNotFound and !cwal.fault.mutated("unsure-journal")) look.mode_unchecked = true;
-        return false;
+/// Refuse the set of `main` if its listed `store` is not in WAL mode, which
+/// the open would switch. A missing store is the engine's to report.
+pub fn refuseStoreOutOfWal(main: []const u8, store: []const u8, look: *Look) Error!void {
+    var unsure = false;
+    if (available) {
+        const checked = if (cwal.fault.shouldFail("check-journal")) error.InputOutput else std.Io.Dir.cwd().access(paths.defaultIo(), store, .{});
+        checked catch |err| {
+            if (err == error.FileNotFound or cwal.fault.mutated("unsure-journal")) return;
+            // A standby lists the source's stores, and must not depend on them.
+            if (replication_sidecar.exists(main)) return;
+            unsure = true;
+        };
+    } else if (!filesystem.canAccess(store, .{})) return;
+    const refused = isOutOfWal(store, unsure) catch |err| {
+        if (!unsure) return err;
+        // The list can still have a store that was unbound, on a disk that
+        // died since. `openSet` asks again about a store that it finds (#920).
+        look.mode_unchecked = !mutated("journal-unchecked-forgotten");
+        return;
     };
-    return true;
+    if (refused) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+}
+
+/// Whether the header of the store says that it is not in WAL mode. A
+/// protected file's page 1 is transformed (#359), and only a CWAL set, all in
+/// WAL mode, protects one.
+fn isOutOfWal(store: []const u8, unsure: bool) Error!bool {
+    if (unsure and (cwal.fault.shouldFail("check-journal-header") or mutated("journal-header-unread"))) return error.CantOpen;
+    return !try isProtected(store) and !try wal_mode.fileIsWal(store);
 }
 
 /// The detail of an `unprotect` that a WAL with frames refused. A plain

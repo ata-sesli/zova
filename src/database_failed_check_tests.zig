@@ -345,15 +345,22 @@ fn leaveWal(path: [:0]const u8) !void {
     try raw.exec("pragma journal_mode=delete");
 }
 
-/// Open a set with a store out of WAL mode while the check for one of its
-/// stores fails. The second check is the one of the other store.
-fn openOutOfWal(images: bool, read_only: bool, fails: Fails) !void {
+/// What an open asks about a listed store: whether it is there, what its
+/// header says if the system did not answer that, and once more whether it is
+/// there, for the list of members.
+const asked = [_][]const u8{ "journal", "journal,check-journal-header", "journal,check-listed" };
+
+/// Open a set with a store out of WAL mode while questions about its stores
+/// fail. The second one can be about the other store. Without the `record` of
+/// the files, nothing else notices the change.
+fn openOutOfWal(images: bool, read_only: bool, fails: Fails, comptime what: []const u8, record: bool) !void {
     var set = try Set.init();
     defer set.deinit();
     try leaveWal(if (images) set.images else set.objects);
+    if (!record) try set.tmp.dir.deleteFile(testing.io, "main.zova-cwal-snap");
     var before = try Files.read(set.tmp.dir);
     defer before.deinit();
-    fails.arm("journal");
+    fails.arm(what);
     const result = open(set.main, read_only);
     _ = fails.disarm();
     var after = try Files.read(set.tmp.dir);
@@ -365,22 +372,23 @@ fn openOutOfWal(images: bool, read_only: bool, fails: Fails) !void {
 
 test "#920 a store out of WAL mode is not switched when the check for it fails" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |images| for ([_]bool{ false, true }) |read_only| for (Fails.all) |fails| {
-        errdefer std.debug.print("#920 images {}, read-only {}, {any}\n", .{ images, read_only, fails });
-        try openOutOfWal(images, read_only, fails);
+    inline for (asked) |what| for ([_]bool{ false, true }) |record| for ([_]bool{ false, true }) |images| for ([_]bool{ false, true }) |read_only| for (Fails.all) |fails| {
+        errdefer std.debug.print("#920 {s}, record {}, images {}, read-only {}, {any}\n", .{ what, record, images, read_only, fails });
+        try openOutOfWal(images, read_only, fails, what, record);
     };
 }
 
 test "#920 a set whose stores are in WAL mode opens when that check never works" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |read_only| {
+    inline for (asked[0..2]) |what| for ([_]bool{ false, true }) |read_only| {
+        errdefer std.debug.print("#920 {s}, read-only {}\n", .{ what, read_only });
         var set = try Set.init();
         defer set.deinit();
-        Fails.always.arm("journal");
+        Fails.always.arm(what);
         const result = open(set.main, read_only);
         try testing.expect(Fails.always.disarm());
         try result;
-    }
+    };
 }
 
 /// A read-only open of the standby at `main` shows its stores' vectors.
@@ -413,6 +421,13 @@ test "#920 a standby opens while the paths of its source's stores cannot be chec
         try testing.expect(fails.disarm());
         try result;
     }
+    // Nor does it matter what the source's file is like then.
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try leaveWal(try std.fmt.bufPrintSentinel(&buffer, "{s}/one.zova", .{fixture.dir}, 0));
+    Fails.always.arm("journal");
+    const result = readStandby(fixture.main);
+    try testing.expect(Fails.always.disarm());
+    try result;
     if (@import("builtin").os.tag == .windows) return;
     for ([_][]const u8{ "one.zova", "two.zova" }) |name| {
         try cutOff(fixture.tmp.dir, name);
@@ -436,7 +451,12 @@ test "#920 an ordinary set does not open while the system does not say what is a
 test "#920 mutation unsure-journal is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "unsure-journal";
-    try expectCaught(openOutOfWal(false, false, .always));
+    try expectCaught(openOutOfWal(false, false, .always, "journal", true));
+    // Without the header, only the list of members is left to notice it.
+    cwal.fault.mutate = "journal-header-unread";
+    try expectCaught(openOutOfWal(false, false, .always, "journal,check-listed", false));
+    cwal.fault.mutate = "journal-unchecked-forgotten";
+    try expectCaught(openOutOfWal(false, false, .always, "journal,check-journal-header", false));
 }
 
 // ---------------------------------------------------------------------------
