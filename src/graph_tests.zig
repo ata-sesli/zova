@@ -2373,3 +2373,37 @@ test "batch-driven graph statements keep bounded indexed lookups" {
         .in_operator = "_zova_graph_batch_delete_ids",
     });
 }
+
+/// Counts the statements on the graph tables that SQLite had to prepare again.
+fn countPreparedAgain(_: c_uint, context: ?*anyopaque, statement: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    const count: *usize = @ptrCast(@alignCast(context.?));
+    const handle: *sqlite.c.sqlite3_stmt = @ptrCast(@alignCast(statement.?));
+    if (sqlite.c.sqlite3_stmt_status(handle, sqlite.c.SQLITE_STMTSTATUS_REPREPARE, 1) == 0) return 0;
+    const sql = std.mem.span(sqlite.c.sqlite3_sql(handle) orelse return 0);
+    if (std.mem.indexOf(u8, sql, "_zova_graph") == null) return 0;
+    count.* += 1;
+    return 0;
+}
+
+test "a write to the first graph prepares no statement twice (#924)" {
+    var db = try zova.Database.create(":memory:");
+    defer db.deinit();
+    try db.createGraph("g");
+    var count: usize = 0;
+    _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_PROFILE, countPreparedAgain, &count);
+    defer _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+    // The first rounds prepare the cached statements after the last change of
+    // the schema and read their counters; only the last round counts.
+    for ([_][4][]const u8{ .{ "a", "b", "c", "d" }, .{ "e", "f", "g", "h" }, .{ "i", "j", "k", "l" } }) |ids| {
+        count = 0;
+        var keys: [1]i64 = undefined;
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = ids[0], .kind = "k" });
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = ids[1], .kind = "k" });
+        try db.putGraphNodes(&.{.{ .graph_name = "g", .node_id = ids[2], .kind = "k" }});
+        try db.putGraphNodesKeyed(&.{.{ .graph_name = "g", .node_id = ids[3], .kind = "k" }}, &keys);
+        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[1] });
+        try db.putGraphEdges(&.{.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[2] }});
+        try db.putGraphEdgesKeyed(&.{.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[3] }}, &keys);
+    }
+    try std.testing.expectEqual(0, count);
+}

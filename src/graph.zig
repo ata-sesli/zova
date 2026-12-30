@@ -706,6 +706,9 @@ pub const Database = struct {
         );
     }
 
+    /// `graph_key = +?` below: with a plain `?` SQLite prepares the statement a
+    /// second time when the key is 0 or 1, to estimate the rows again, and the
+    /// first graph of a database has the key 1 (#924). The index is the same.
     fn prepareSchema(self: *Database, comptime sql_template: []const u8) Error!sqlite.Statement {
         var sql_buffer: [4096]u8 = undefined;
         return try self.sqlite_db.prepare(try statement_cache.formatSchema(sql_template, self.storage_schema.prefix(), &sql_buffer));
@@ -1384,7 +1387,7 @@ pub const Database = struct {
         var stmt = try self.prepareSchema(
             \\insert into {s}_zova_graph_nodes
             \\  (graph_key, node_id, kind, target_type, target_namespace, target_ref, created_order)
-            \\values (?, ?, ?, ?, ?, ?, coalesce((select max(created_order) + 1 from {s}_zova_graph_nodes where graph_key = ?), 1))
+            \\values (?, ?, ?, ?, ?, ?, coalesce((select max(created_order) + 1 from {s}_zova_graph_nodes where graph_key = +?), 1))
             \\on conflict(graph_key, node_id) do update set
             \\  kind = excluded.kind,
             \\  target_type = excluded.target_type,
@@ -1448,7 +1451,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_nodes
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1518,7 +1521,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_nodes
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1710,7 +1713,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_edges
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1824,7 +1827,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_edges
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
