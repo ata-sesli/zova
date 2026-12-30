@@ -50,14 +50,14 @@ Use the safe crate for normal Rust applications:
 
 ```toml
 [dependencies]
-zova = "2.0.0-alpha.3"
+zova = "2.0.0-alpha.4"
 ```
 
 Use the raw FFI crate only when you want to call the C ABI directly:
 
 ```toml
 [dependencies]
-zova-sys = "2.0.0-alpha.3"
+zova-sys = "2.0.0-alpha.4"
 ```
 
 Both crates contain native code. The default build path compiles Zova's static C

@@ -4,7 +4,7 @@ This document defines Zova's public contract. The `1.0.0` release established
 the compatibility commitments below for 1.x, following the release-candidate
 validation period.
 
-The current `2.0.0-alpha.3` release is a preview of a new major version. Its API,
+The current `2.0.0-alpha.4` release is a preview of a new major version. Its API,
 ABI and storage format may still change before 2.0.0. It keeps the commitments
 below except where it breaks 1.x on purpose:
 
@@ -28,8 +28,9 @@ below except where it breaks 1.x on purpose:
 - The Go module path ends in `/v2`.
 
 The release notes of [2.0.0-alpha.1](.github/release-notes/v2.0.0-alpha.1.md),
-[2.0.0-alpha.2](.github/release-notes/v2.0.0-alpha.2.md) and
-[2.0.0-alpha.3](.github/release-notes/v2.0.0-alpha.3.md) list every change, and [Migrating from Zova 1.x to 2.0](docs/migrating-to-2.0.md) says
+[2.0.0-alpha.2](.github/release-notes/v2.0.0-alpha.2.md),
+[2.0.0-alpha.3](.github/release-notes/v2.0.0-alpha.3.md) and
+[2.0.0-alpha.4](.github/release-notes/v2.0.0-alpha.4.md) list every change, and [Migrating from Zova 1.x to 2.0](docs/migrating-to-2.0.md) says
 what to do about each one and lists every removed symbol. Replication, prepared transactions, change tracking and online
 index builds are alpha surfaces, described below.
 
@@ -354,7 +355,7 @@ authoritative for these stricter rules.
 The bundled-extension lifecycle, manifest validation, ABI minimum enforcement,
 and extension records are supported. Extension minimum ABI values use numeric
 `major.minor.patch`; the release reports numeric ABI components `2.0.0` and
-the full release identity `2.0.0-alpha.3` separately.
+the full release identity `2.0.0-alpha.4` separately.
 
 In published 1.0.0/1.1.0, the experimental bundle-producer CLI and
 application-authored callback surfaces are outside the stable authoring contract.

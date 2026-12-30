@@ -7,7 +7,7 @@ cd "$ROOT"
 usage() {
     cat >&2 <<'EOF'
 usage: scripts/build-release-artifacts.sh <version> <artifact-id> [out-dir]
-example: scripts/build-release-artifacts.sh 2.0.0-alpha.3 macos-arm64 zig-out/artifacts
+example: scripts/build-release-artifacts.sh 2.0.0-alpha.4 macos-arm64 zig-out/artifacts
 
 Builds host-platform release artifacts:
   - CLI archive

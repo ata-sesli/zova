@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /*
- * Zova C ABI, v2.0.0-alpha.3.
+ * Zova C ABI, v2.0.0-alpha.4.
  *
  * This header exposes a C-compatible API over Zova's Zig
  * implementation. The ABI is intentionally conservative: opaque handles,
