@@ -21,6 +21,8 @@ There is no 3.55.1.
   (a write that fails after its first returned row), S4 item 29 (a write that
   Zova has stopped) and #688 (a statement that was refused as busy, now S4 item
   33). They are described below.
+- `quick_check` has become stricter in a way that made Zova call healthy files
+  damaged. Zova's reading of its findings was changed.
 - The other changed items keep what S1 to S4 say about them.
 
 ## The WAL: page first, then frame header (`walWriteOneFrame`)
@@ -132,6 +134,31 @@ Now Zova resets such a statement also when it has ended (`zova_refused`). A writ
 whose commit was refused, and a `RELEASE` or `COMMIT` beside open writes, still
 report their error again at the reset, as before. A caller notices nothing.
 
+## `quick_check` also compares the key order of `WITHOUT ROWID` tables
+
+With 3.53.4 only `integrity_check` compared the primary keys of neighbouring
+rows of a `WITHOUT ROWID` table. Now `quick_check` does it too: "row not in
+PRIMARY KEY order for t", once for each row that is out of order. The new counts
+of partial indexes are in `integrity_check` only.
+
+Such a table is stored in the order of its key's collation. Zova checks files
+without the application: with a stand-in that compares bytes for a collation that
+is not registered, and with SQLite's own `NOCASE` when the application has
+replaced it. So a healthy table looked unordered, and these failed with `Corrupt`
+or a damage report: `migrateDatabase`, the verification of `backupTo`,
+`compactTo`, `restoreBackup` and `convertSqliteToZova`, `zova check`, `zova
+doctor` and `zova salvage`. The first version of this review had missed it; the
+#799 test found it.
+
+Now Zova passes over that finding if the key uses a collation other than
+`BINARY`, which cannot be replaced. For a `BINARY` key it is damage. `quick_check`
+is asked for every finding, because it stops at 100 by default and would not
+reach damage in a later table. `zova check --deep` still says that it cannot
+decide about such an order, as before.
+
+A caller notices one thing: a `BINARY` key in the wrong order is now also found
+by `zova check` without `--deep`, and by the calls above.
+
 ## Other changes that touch Zova
 
 - A schema that is used by a running statement is reset only after that
@@ -165,8 +192,41 @@ The words for the release notes and `docs/concurrency.md`:
 - While a write with `RETURNING` still has rows to return, `CREATE INDEX` and
   `ALTER TABLE ... ADD COLUMN` on the same table fail with `Locked`. `ALTER
   TABLE ... DROP COLUMN` fails with `Locked` while any other statement of the
-  connection is open. Finish or reset the statement first, then repeat the
+  connection has rows left. Finish or reset the statement first, then repeat the
   schema change. The open write and the transaction go on.
+- **Not accepted yet, the maintainer decides:** a single-row `INSERT` in a
+  transaction, in which SQL computes a value, or whose row as a whole is, over
+  SQLite's length limit (1,000,000,000 bytes unless set lower), rolls back the
+  whole transaction. See the table below. The error is the same as before,
+  `SqliteError` with "string or blob too big".
+
+| Too big, in a transaction | 3.53.4 | 3.55.0 |
+| --- | --- | --- |
+| `INSERT` of one row, on disk | Only the insert fails, the rest is committed | All rows of the transaction are gone; the next write and `commit()` fail with `Conflict` until `rollback()` |
+| `INSERT` of one row, in memory | Only the insert fails, the rest is committed | All rows of the transaction are gone, and no transaction is open: later writes are saved one by one |
+| `INSERT` of several rows or with `RETURNING`, `UPDATE`, `DELETE` | Only the statement fails | The same |
+| A value over the limit that is bound to a parameter | The bind fails | The same |
+
+  Outside a transaction nothing changes: the statement fails, saves nothing, and
+  the next write is saved.
+
+  The cause is `sqlite3VdbeHalt`, which now undoes a write for such a value, and
+  undoes everything if the write has no savepoint. An `INSERT` of one row has
+  none. To keep the old result, Zova would have to open one for each of them;
+  its cost has not been measured.
+
+Stricter rules, each measured with both versions:
+
+| Statement | 3.53.4 | 3.55.0 |
+| --- | --- | --- |
+| `Blob.open` for writing, on a column that the `WHERE` of a partial index names | Opens | "cannot open indexed column for writing" |
+| `ALTER TABLE ... RENAME COLUMN` from or to `rowid`, `oid` or `_rowid_`, and `ADD COLUMN` with such a name, on a table with rowids | Works | "cannot rename to rowid alias", "cannot rename from rowid alias", "cannot add rowid alias". `CREATE TABLE` still takes such a column |
+| `ON CONFLICT (b, c)` when the only unique index is on `(b, b)` | Does nothing or updates | "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" |
+| A trigger with more than 65,000 statements | Works | "trigger ... contains too many steps" |
+
+Two more limits come from reading only: 10,000,000 objects in a schema and
+50,000 uses of common table expressions in a statement. 50,001 that are only
+declared still work.
 
 ## Shown by tests
 
@@ -185,6 +245,17 @@ All on Linux. No Windows or macOS machine has run this yet.
   covering index.
 - **#863** is gone: its test fails with 3.53.4 and passes now. **#869** and
   **#883** are still there.
+- **Key order in `quick_check`:** four tests in
+  `src/migration_damaged_source_tests.zig` and one of the CLI fail without the
+  change. Tests also fail if Zova asks for only 100 findings, or passes over the
+  order of every table.
+- **One database, both versions:** a set with a main and three store files was
+  read, written and closed or abandoned in turn by alpha.4's engine with 3.53.4
+  and by this one, ten rounds. It holds a partial index, a `WITHOUT ROWID` table
+  with `NOCASE`, a `STRICT` table, full-text and r-tree tables, objects, vectors
+  and a graph. Each round read all rows of the ones before, also from a WAL that
+  the other version had left. Both versions' `zova check --deep` pass at the end,
+  and the format is still 16.
 - **Browser package:** its build called a start function of SQLite's by a name
   that is no longer global, and preprocesses the JavaScript files with the
   settings that 3.55.0 needs. The package's tests pass in Chromium and Firefox,
