@@ -134,6 +134,24 @@ Now Zova resets such a statement also when it has ended (`zova_refused`). A writ
 whose commit was refused, and a `RELEASE` or `COMMIT` beside open writes, still
 report their error again at the reset, as before. A caller notices nothing.
 
+### S4 item 35: a schema change that failed beside an open statement
+
+When a schema change fails or is rolled back, the parsed schema is no longer the
+one on disk. 3.53.4 dropped it at once. 3.55.0 waits until no running statement
+uses that database. Until then every other statement of the handle failed with
+"database schema has changed", or with `Corrupt` after one failed read of the
+schema. A refused `ALTER TABLE ... ADD COLUMN` beside an open query was enough;
+no failure of the disk or of memory was needed. No data was wrong. The random
+tests found it, and this review had missed it: it had called the reset "only
+later".
+
+Now `zova_reset_schemas` drops that schema before the next statement is prepared
+or stepped, in every place where Zova prepares one. Two kinds of open statement
+still point into the old schema, so it stays while they are open: an `EXPLAIN` of
+a write, and a raw blob handle for writing, which Zova itself does not offer. A
+caller notices only the first: beside such an open `EXPLAIN`, a failed schema
+change still makes other statements fail until it ends.
+
 ## `quick_check` also compares the key order of `WITHOUT ROWID` tables
 
 With 3.53.4 only `integrity_check` compared the primary keys of neighbouring
@@ -161,10 +179,9 @@ by `zova check` without `--deep`, and by the calls above.
 
 ## Other changes that touch Zova
 
-- A schema that is used by a running statement is reset only after that
-  statement. `zova_schema_loads` grows when the reset happens. Until then the
-  parsed schema is the old one and its cookie too, so change capture still sees
-  a schema change when the parsed schema changes (S4 item 11).
+- `zova_schema_loads` grows when a schema is dropped and read again. Until then
+  the parsed schema is the old one and its cookie too, so change capture still
+  sees a schema change when the parsed schema changes (S4 item 11).
 - `sqlite3RollbackAll`, `sqlite3CloseSavepoints`, `OP_AutoCommit`,
   `OP_Savepoint`, `vdbeCommit`, `btreeEndTransaction`, `sqlite3VtabSync`,
   `sqlite3VtabSavepoint` and the r-tree and FTS5 functions of S4 item 31 keep
@@ -182,10 +199,34 @@ by `zova check` without `--deep`, and by the calls above.
 - A statement that compares a column with a parameter, and does not use that
   comparison with every index that it considers, is prepared a second time when
   the parameter changes to or from 0 or 1. The first graph of a database has the
-  key 1, so every write of a node or an edge prepared its lookup of the next
-  order twice. Those five statements compare with `+?` now; their programs are
-  the same, step for step. A program's own SQL can meet this too: once for each
-  statement that it prepares and binds to 0 or 1.
+  key 1, and so has the first tracked table.
+
+## Statements that were prepared twice
+
+SQLite prepares a statement again when a bound value could change its estimate
+of the rows. For `limit ?` and `offset ?` it always did, at every new value. For
+`column = ?` 3.55.0 does it when the value changes to or from 0 or 1. With `+?`
+it does not look at the value.
+
+A build that logs each such second preparation ran 19 test files. All
+parameters that caused one have `+?` now, and the same `limit ?` elsewhere:
+
+| Where | Parameters |
+| --- | --- |
+| Writes of nodes and edges, the next order | `graph_key` |
+| Neighbours, degrees, walks, scans and batches of a graph, also for extensions | graph, node and edge type key, the scan's first position, `limit` |
+| Change tracking: state, consumers, pages, clean-up after an `ack` | tracking id, `limit` |
+| Online index builds | `limit`, `offset`, tracking id |
+| Vector changes, and vectors read by an extension | collection key, `limit` |
+| Key-value scans, `zova inspect` lists | `limit` |
+
+In 31,731 runs of these statements on the tables of the tests, the program was
+the same with `?` and `+?`, apart from the steps that read the limit itself: the
+same tables and indexes, in the same order. After the change the
+same tests log no second preparation of a statement of Zova.
+
+A program's own SQL can meet both cases. The cost is one preparation, and the
+result is the same.
 
 ## What a caller notices
 
@@ -201,7 +242,7 @@ The words for the release notes and `docs/concurrency.md`:
   TABLE ... DROP COLUMN` fails with `Locked` while any other statement of the
   connection has rows left. Finish or reset the statement first, then repeat the
   schema change. The open write and the transaction go on.
-- **Not accepted yet, the maintainer decides:** a single-row `INSERT` in a
+- Accepted by the maintainer on 2026-12-30: a single-row `INSERT` in a
   transaction, in which SQL computes a value, or whose row as a whole is, over
   SQLite's length limit (1,000,000,000 bytes unless set lower), rolls back the
   whole transaction. See the table below. The error is the same as before,
@@ -248,6 +289,10 @@ All on Linux. No Windows or macOS machine has run this yet.
 - **Crash points:** a test that counts WAL writes finds the torn commit of #555
   one write later than before, because a frame's page now comes first. What it
   proves is the same: the commit is there whole or not at all.
+- **A schema change beside an open statement:** `tests/sqlite_rollback.c` runs
+  seven undone changes beside 16 kinds of open statement, and with each of the
+  first 40 memory allocations failing. It fails without the comparison of the
+  cookies, and reads freed memory (address sanitizer) without either exception.
 - **Query plans:** the index of an online build's backlog is now used as a
   covering index.
 - **#863** is gone: its test fails with 3.53.4 and passes now. **#869** and

@@ -26,7 +26,7 @@ lines. The final text goes to `.github/release-notes/`.
   own error, and every call after it fails with `ZOVA_CONFLICT` until you call
   `rollback()`. Before, sometimes only that write was undone and the transaction went on.
   Outside a transaction nothing of the write is saved, as before (#924).
-- WAITING FOR THE USER'S DECISION: If an `insert` of one row in a transaction makes a
+- If an `insert` of one row in a transaction makes a
   value or a row that is over the length limit, which is 1,000,000,000 bytes unless you set
   a lower one, the whole transaction is rolled back. The insert fails with
   `ZOVA_SQLITE_ERROR` ("string or blob too big"), and every call after it with
