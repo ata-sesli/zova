@@ -680,3 +680,83 @@ test "#917 mutations unrecorded-row-taken, unrecorded-key-taken and unread-bindi
         } else |_| {}
     }
 }
+
+// ---------------------------------------------------------------------------
+// Another database bound a store that was moved without its record (#923)
+// ---------------------------------------------------------------------------
+
+/// Where the first database's store is after the second one bound it: at the
+/// new path, or put back at the old one, there with or without the records.
+const After = enum { moved, back, back_with_record, back_without_record, unbound };
+
+/// The first database is refused with `err`, whatever opens it, and the message
+/// has each of `parts`.
+fn expectNamed(err: anyerror, got: anytype, parts: []const []const u8) !void {
+    if (got) |_| return error.NotRefused else |e| try testing.expectEqual(err, e);
+    const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+    errdefer std.debug.print("detail: {s}\n", .{detail});
+    for (parts) |part| try testing.expect(std.mem.indexOf(u8, detail, part) != null);
+}
+
+fn boundByAnother(after: After) !void {
+    errdefer std.debug.print("#923 {t}\n", .{after});
+    var d = Dir.init();
+    defer d.deinit();
+    const first = try d.path("first.zova");
+    const second = try d.path("second.zova");
+    const old = try d.path("store.zova");
+    const new = try d.path("moved.zova");
+    for ([_][:0]const u8{ first, second }) |path| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table main.x(a); insert into main.x values (1)");
+    }
+    try zova.createVectorStore(old);
+    try bindStore(first, old);
+    try d.tmp.dir.rename("store.zova", d.tmp.dir, "moved.zova", testing.io);
+    try bindStore(second, new);
+    const move = [_]zova.StoreMove{.{ .kind = .vector, .name = "img", .path = new }};
+    if (after == .moved) {
+        // Twice: a refused call takes nothing from the second database.
+        for (0..2) |_| try expectNamed(error.MemberOwned, Database.relocateStores(first, &move, .{}), &.{ "moved.zova", "second.zova", "zova salvage" });
+    } else if (after == .unbound) {
+        {
+            var db = try open(second);
+            defer db.deinit();
+            try db.unbindNamedStore(.vector, "img");
+        }
+        // The record and the binding still show that bind.
+        try expectNamed(error.MemberOwned, Database.relocateStores(first, &move, .{}), &.{ "moved.zova", "was bound to another database", "second.zova", "zova salvage" });
+    } else {
+        try d.tmp.dir.rename("moved.zova", d.tmp.dir, "store.zova", testing.io);
+        if (after == .back_with_record) try d.tmp.dir.rename("moved.zova-cwal-own", d.tmp.dir, "store.zova-cwal-own", testing.io);
+        if (after == .back_without_record) try d.tmp.dir.deleteFile(testing.io, "store.zova-cwal-own");
+        const err: anyerror = if (after == .back) error.CommitSetNeedsRepair else error.MemberOwned;
+        const parts: []const []const u8 = switch (after) {
+            .back => &.{ "store.zova", "was changed or replaced outside Zova", "zova relocate-stores" },
+            .back_with_record => &.{ "store.zova", "second.zova", "zova salvage" },
+            else => &.{ "store.zova", "zova salvage" },
+        };
+        for ([_]bool{ true, false, false }) |read_only| try expectNamed(err, Database.openWithOptions(first, .{ .read_only = read_only }), parts);
+        // The advice leads to the reason.
+        const here = [_]zova.StoreMove{.{ .kind = .vector, .name = "img", .path = old }};
+        if (after == .back) try expectNamed(error.BoundStoreInvalid, Database.relocateStores(first, &here, .{}), &.{ "store.zova", "img", "before it was last bound", "another database", "zova salvage", "zova drop-lost-stores" });
+    }
+}
+
+test "#923 the first database says that another one bound its moved store, and which" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(After)) |after| try boundByAnother(after);
+}
+
+test "#923 mutations relocated-recorded-early and relocate-other-unnamed are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setMutation("");
+    for ([_][]const u8{ "relocated-recorded-early", "relocate-other-unnamed" }) |mutation| {
+        setMutation(mutation);
+        if (boundByAnother(.moved)) |_| {
+            std.debug.print("{s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |_| {}
+    }
+}

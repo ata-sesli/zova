@@ -78,7 +78,7 @@ pub const Relocation = struct {
         return false;
     }
 
-    const name_it = "Name it with its present path in the same call. If its file is lost, first move this one, with its -wal and -zwal files, to a name that no store had";
+    const name_it = "Name it with its present path in the same call. If its file is lost, first move this one, with its -wal, -zwal and -cwal-own files, to a name that no store had";
 
     /// Names the other store, if main's file, without its WAL, lists it.
     fn takenDetail(self: *const Relocation, main_path: [:0]const u8, move: StoreMove) !void {
@@ -308,7 +308,7 @@ fn checkTakenName(self: *const Relocation, conn: *cwal.Conn, move: StoreMove, ro
         const wal = try walWithCommits(&wal_buffer, row.path, suffix) orelse continue;
         if (conn.hadWal(taker.slot, wal)) continue;
         const open = if (conn.lost != null) "remove the lost stores without naming new paths" else "open the set, resolve every prepared transaction that is still undecided, and close it";
-        filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" has taken the name of the {s} \"{s}\", and nothing shows whose commits {s} holds; nothing was changed. Put each file back at its recorded path together with its own -wal and -zwal files, {s}, then move the files and relocate the stores again", .{ taker.kind.role(), taker.name, move.kind.role(), move.name, wal, open });
+        filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" has taken the name of the {s} \"{s}\", and nothing shows whose commits {s} holds; nothing was changed. Put each file back at its recorded path together with its own -wal, -zwal and -cwal-own files, {s}, then move the files and relocate the stores again", .{ taker.kind.role(), taker.name, move.kind.role(), move.name, wal, open });
         return error.CommitSetNeedsRepair;
     }
 }
@@ -475,7 +475,11 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
     defer if (set_id) |id| allocator.free(id);
     if (set_id == null) self.engine.unbound = true;
     if ((set_id == null or !std.mem.eql(u8, set_id.?, row.bound_set_id)) and !mutated("relocate-any-bind")) {
-        filesystem.setDetail(error.BoundStoreInvalid, "{s} is a copy of the {s} \"{s}\" from before it was last bound", .{ move.path, move.kind.role(), move.name });
+        if (set_id != null and try cwal_set.namesOther(conn, move.path) and !mutated("relocate-other-unnamed")) {
+            cwal_set.ownedElsewhereDetail(move.path);
+            return error.MemberOwned;
+        }
+        bound_stores.otherBindingDetail(move.kind, move.name, move.path);
         return error.BoundStoreInvalid;
     }
     // Not a path that another moved store has now: `checkTakenName`.

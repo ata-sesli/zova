@@ -17,3 +17,15 @@ it then: the open leaves the store alone, as with a readable record (#917).
   with the same id could decide a transaction that was still prepared (#927).
 - Stores that an earlier alpha bound or unbound: see "Coordinator contract" in
   `docs/concurrency.md`.
+
+## A store that another database bound
+
+- If a store's file was moved without its `-cwal-own` file, another database can
+  bind it. The first database now says so, in an open and in
+  `zova relocate-stores`, and names the other database if its record is beside the
+  store. The relocation fails with `MemberOwned` then, not with
+  `BoundStoreInvalid`, and leaves the record as it was: before, a second open or
+  relocation blamed a file copy, or nothing (#923).
+- `zova salvage` copies the rest of such a database also when the store's file is
+  a copy from before its last bind, and names the store as left out.
+- The advice for moving a store file names the `-cwal-own` file too.

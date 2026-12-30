@@ -557,8 +557,8 @@ database no longer opens until it has their new paths:
   name of the store:
 
   - **Another store had it before:** the command refuses the file, even a correct
-    one. Put every file back at its old name, together with its own `-wal` and
-    `-zwal` files, open and close the database once, and move the files again. A
+    one. Put every file back at its old name, together with its own `-wal`,
+    `-zwal` and `-cwal-own` files, open and close the database once, and move the files again. A
     prepared transaction that is still undecided keeps its WAL: resolve it before
     you close the database.
   - **No store had it before:** the command may accept a WAL of another store, and
@@ -1333,8 +1333,9 @@ tables, rows, indexes, views and triggers an application created in a store
 file, into the salvaged store of the same kind and name; a set whose store
 files hold any is written as a set even when every store is named `default`.
 The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. A listed store that is bound to another database now is not
-copied, and the report names it (`store_of_another_database`).
+copy as skipped. A listed store that is bound to another database now, or is a
+copy from before it was last bound, is not copied, and the report names it
+(`store_of_another_database`).
 
 A store whose file is missing is left out too. The report lists its kind, name
 and path under `missing_stores` and calls the salvage incomplete

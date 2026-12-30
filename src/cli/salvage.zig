@@ -140,9 +140,10 @@ pub fn salvageCommand(
             // file that another set holds may have its commits elsewhere.
             // The other two also say that a store has no file (#630), and
             // then what stops the salvage open is the reason to give.
-            if (err == error.MemberOwned or err == error.NotZovaDatabase or err == error.CantOpen) {
+            // `BoundStoreInvalid`: a store's file is not as main lists it.
+            if (err == error.MemberOwned or err == error.BoundStoreInvalid or err == error.NotZovaDatabase or err == error.CantOpen) {
                 var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err|
-                    return openErrorFormat(stderr, "salvage", parsed.format, if (err == error.MemberOwned) err else salvage_err);
+                    return openErrorFormat(stderr, "salvage", parsed.format, if (err == error.MemberOwned or err == error.BoundStoreInvalid) err else salvage_err);
                 const left_out = leftOutStores(&salvaged) catch 0;
                 if (left_out != 0) break :open_salvage_db salvaged;
                 salvaged.deinit();

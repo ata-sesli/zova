@@ -510,7 +510,7 @@ fn expectAlone(set: *Set, new: usize, moves: *const [2]StoreMove) !void {
 fn expectBothWals(detail: ?[]const u8) !void {
     const text = detail orelse return error.TestUnexpectedResult;
     errdefer std.debug.print("detail: {s}\n", .{text});
-    try testing.expect(std.mem.indexOf(u8, text, "together with every -wal and -zwal file beside it, without overwriting one") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "together with every -wal, -zwal and -cwal-own file beside it, without overwriting one") != null);
 }
 
 fn putBack(set: *Set, names: [2][]const u8) !void {

@@ -479,7 +479,7 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
         const detail = try if (missing)
             std.fmt.allocPrint(allocator, "the {s} \"{s}\" has no file at its recorded path {s}; it was left out, and nothing it held was copied; the other files may disagree about the last commit that wrote more than one file{s}", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3), markers.written() })
         else
-            std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
+            std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} is bound to another database, or is a copy from before it was last bound; it was left out, and nothing it holds was copied", .{ stmt.columnText(1), stmt.columnText(2), stmt.columnText(3) });
         defer allocator.free(detail);
         try addDiagnosticIssue(allocator, report, &issues, .bound_store, if (missing) "store_missing" else "store_of_another_database", detail, null, null, null, null, null);
     }

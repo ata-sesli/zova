@@ -207,7 +207,7 @@ What each of the errors of the commit protocol means:
 | `Busy` from a statement that changes a table, or from the commit of a declared or prepared transaction that does | Another handle's `begin` transaction was still being committed when the busy timeout ended. The change was rolled back; run it again. See "Tables another handle changes meanwhile" under [Several writers](#several-writers-on-a-cwal-set). |
 | `CommitSetBroken` | A cross-file commit failed or crashed after part of it had published, and recovery could not clear the member for this call. Roll back and retry the transaction on the same handle: the next transaction recovers the member while other handles stay open. A single statement outside a transaction is rolled back already, also one with `RETURNING` that has returned rows: ignore those rows and run it again. If it persists, close every handle on the set, then open it again. |
 | `CommitSetNeedsRepair` | The set is in a state Zova cannot resolve alone. Do not retry the same call. If a read-only open failed, open the set read-write once, with no other handle open: that finishes an interrupted promotion (if the message says so, promote the standby again instead), and finishes or rolls back an interrupted enable or disable of CWAL or replication. If the message names prepared transactions of another installation, resolve them on the original installation ([copies](#copies-of-a-set-with-prepared-transactions-fail-closed)). If it names a prepare file in `<main>-prep/` that is damaged or missing, restore the file. If it says a torn commit was already checkpointed, see [a crash that leaves a set unusable](#a-crash-that-leaves-a-set-unusable). If it says that a store was changed or replaced outside Zova, see [a store file that was replaced](#a-store-file-that-was-replaced). If it says that another database's bind reset a store's commit marker, copy out what the files hold with `zova salvage`. If it names a plain header beside a `-zwal` file that still holds frames, a replication disable was interrupted by a power loss in an earlier 2.0 pre-release: copy out what the files hold with `zova salvage`. A deleted database can also have left that file at the same name; if you know that it did, move the file away and open the set again. Otherwise do what the message says, or copy out what the files hold with `zova salvage` from a CWAL build, or the Zig salvage open. Salvage drops prepared transactions, so do not use it for those two cases. |
-| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store is bound to another database, one that bound it since. Close that set first; in the second case, put this database's own copy of the store back (if the copy has another modification time, [accept it](#a-store-file-that-was-replaced) with `zova relocate-stores`), or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
+| `MemberOwned` | A member file belongs to another set: one that has it open, or, if the message says that the store was bound to another database, one that bound it since, whose path the message gives. Close that set first; in the second case, put this database's own copy of the store back (if the copy has another modification time, [accept it](#a-store-file-that-was-replaced) with `zova relocate-stores`), or copy out what this database holds with `zova salvage`, which leaves that store out and names it. If the message says that one database is a file copy of the other, see [a file copy of the main database](#cross-file-commit-protocol). A bind returns it for a store that another database still lists: unbind it there first. |
 | `BoundStoreNotFound` from SQL that writes into a store | The store is attached but not bound: its bind has not finished, failed, or was interrupted by a crash. The error detail names the store. The statement changed nothing; what its transaction changed before stays, and the transaction can go on and commit. If the bind still runs, write again after it has finished. If it failed, bind the store again: that first undoes the failed bind. |
 
 ## Bound stores
@@ -243,8 +243,13 @@ member at one commit. That holds for `BEGIN`, `COMMIT`, `END`, `SAVEPOINT` and
 Every handle that opens the main database attaches the bound stores recorded
 in it, so readers need no extra setup. Open checks each store against main's
 binding record in one read transaction: the path and the store's identity. A
-store of another set at that path makes open fail with `BoundStoreInvalid`, and
-a store file that was never bound to this set with `CommitSetNeedsRepair`. A
+store of another set at that path makes open fail with `BoundStoreInvalid`, or
+with `MemberOwned` if the file `<store>-cwal-own` beside it names that set, and
+a store file that was never bound to this set with `CommitSetNeedsRepair`. It fails
+with `CommitSetNeedsRepair` for any of them if Zova can still see that the file is
+[not the one it left](#a-store-file-that-was-replaced). If the
+file is this set's store, but was bound again since or is a copy from before its
+last bind, the message says so. A
 store's public `epoch` (`listStores`,
 `zova_database_bound_store_info`) is always the store's own counter.
 
@@ -279,6 +284,10 @@ If a relocation was interrupted after it saved the new paths, and you then put a
 store back at its old path, the open fails with `CommitSetNeedsRepair` as well.
 The message names both paths; call `zova relocate-stores` with the present path
 of every store that the relocation moved.
+Move a store file together with every `-wal`, `-zwal` and `-cwal-own` file beside
+it. The last one names the database that has the store: without it, another
+database can bind the store, and this one can then no longer use it. An open or a
+relocation says so, and names the other database if the `-cwal-own` file does.
 While a prepared transaction holds main, it fails with `Busy`; that section says
 how to resolve the transaction first, through symbolic links at the recorded
 paths.

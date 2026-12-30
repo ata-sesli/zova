@@ -7071,7 +7071,9 @@ pub const Conn = struct {
         row: Row,
         /// A store of a relocation, which compares its rows' bindings itself
         /// and says more, with the binding of main's row, if read already.
-        relocated: ?BindingId,
+        /// The record can name the database that bound the store since
+        /// (#923).
+        relocated: Row,
 
         const Row = struct {
             /// Its binding's id.
@@ -7085,8 +7087,9 @@ pub const Conn = struct {
             return switch (claim) {
                 .file => true,
                 .row => |row| row.deferred,
+                .relocated => |row| row.deferred and !fault.mutated("relocated-recorded-early"),
                 .key => |late| late,
-                .any, .bind, .relocated => false,
+                .any, .bind => false,
             };
         }
     };
@@ -7231,7 +7234,7 @@ pub const Conn = struct {
                 // the record names, and a commit here would be torn there.
                 return if (try conn.sharesStore(path, &binding.?, recorded, fd)) .shared else .yes;
             },
-            .relocated => |binding| return if (!fault.mutated("relocate-shared") and try conn.sharesStore(path, if (binding) |*id| id else null, recorded, fd)) .shared else .yes,
+            .relocated => |row| return if (!fault.mutated("relocate-shared") and try conn.sharesStore(path, if (row.binding) |*id| id else null, recorded, fd)) .shared else .yes,
             .key => {
                 if (recorded == .other) return .no;
                 // The database was moved after its bind died, or another one
@@ -7318,8 +7321,8 @@ pub const Conn = struct {
         const as: Claim = switch (claim) {
             .any, .bind, .relocated => claim,
             .key => if (conn.peek == null) .any else claim,
-            .file => if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = null } else claim,
-            .row => |row| if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = row.binding } else claim,
+            .file => if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = .{ .binding = null, .deferred = true } } else claim,
+            .row => |row| if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = row } else claim,
         };
         const opens = as.deferred() and !fault.mutated("own-recovery-busy");
         var beside = false;

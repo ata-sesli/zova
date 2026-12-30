@@ -1315,7 +1315,9 @@ fn checkOwnedElsewhere(conn: *Conn) Error!void {
 }
 
 pub fn ownedElsewhereDetail(path: []const u8) void {
-    filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, is bound to another database; put this database's own copy of the store back, or copy out what this database holds with zova salvage", .{path});
+    var buffer: [1300]u8 = undefined;
+    const recorded = cwal.Conn.recordedOwner(path, &buffer) catch null;
+    filesystem.setDetail(error.MemberOwned, "{s}, which this database lists as its store, was bound to another database{s}{s}; put this database's own copy of the store back, or copy out what this database holds with zova salvage", .{ path, if (recorded == null) "" else ", ", recorded orelse "" });
 }
 
 /// The store at `path` is listed by the database that its record names and
@@ -2701,12 +2703,28 @@ fn sharesStore(conn: *Conn, path: [:0]const u8, binding: ?*const cwal.BindingId,
 /// the database that its record names (`listsStore`), so not this set's.
 pub fn othersStore(conn: *Conn, old: [:0]const u8) Error!bool {
     var buffer: [1300]u8 = undefined;
-    const recorded = (cwal.Conn.recordedOwner(old, &buffer) catch |err| return mapError(err)) orelse return false;
-    if (std.mem.eql(u8, recorded, conn.paths[0])) return false;
-    var other_buffer: [1300]u8 = undefined;
-    const other = std.fmt.bufPrintSentinel(&other_buffer, "{s}", .{recorded}, 0) catch return error.CantOpen;
-    if (cwal.fileId(other)) |file| if (conn.main_id) |main| if (file.same(main)) return false;
+    const other = try recordedOther(conn, old, &buffer) orelse return false;
     return sharesStore(conn, old, null, other) catch |err| mapError(err);
+}
+
+/// The path of another database that the record beside the store at `path`
+/// names, whether or not it is still there.
+fn recordedOther(conn: *const Conn, path: []const u8, buffer: *[1300]u8) Error!?[:0]const u8 {
+    var record: [1300]u8 = undefined;
+    const recorded = (cwal.Conn.recordedOwner(path, &record) catch |err| return mapError(err)) orelse return null;
+    if (std.mem.eql(u8, recorded, conn.paths[0])) return null;
+    const other = std.fmt.bufPrintSentinel(buffer, "{s}", .{recorded}, 0) catch return error.CantOpen;
+    if (cwal.fileId(other)) |file| if (conn.main_id) |main| if (file.same(main)) return null;
+    return other;
+}
+
+/// Whether the record beside the store at `path` names another database that
+/// exists.
+pub fn namesOther(conn: *const Conn, path: []const u8) Error!bool {
+    if (!available) unreachable;
+    var buffer: [1300]u8 = undefined;
+    const other = try recordedOther(conn, path, &buffer) orelse return false;
+    return cwal.fileId(other) != null;
 }
 
 /// Whether the closed or dead database at `main` lists the store at `path`,
