@@ -55,3 +55,12 @@ on such a disk (#922):
 - `zova drop-lost-stores` fails with `CantOpen` and the same advice, and no longer
   says that the store's file is there.
 - `zova salvage` leaves the store out and names it under `missing_stores`.
+
+## An open no longer waits without end
+
+An open waits while another process has the database or a store file to itself, for
+example to recover it, to move a store or to switch replication. If that process
+was stopped, the open waited forever. It now fails with `Busy` after its busy
+timeout, but not before 10 seconds, and says why. The same holds for a bind and for
+switching replication. A recovery by another process that takes longer also ends
+so: an application that has to wait longer sets a longer busy timeout (#918).

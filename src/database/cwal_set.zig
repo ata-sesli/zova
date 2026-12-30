@@ -913,6 +913,14 @@ pub const Look = struct {
     /// header is, so the check of its journal mode is still to do
     /// (`refuseStoreOutOfWal`).
     mode_unchecked: bool = false,
+    /// How long this open still waits for other processes.
+    patience: if (available) cwal.Patience else void,
+    /// The pause before the next attempt.
+    pause_us: u32 = 1000,
+
+    pub fn init(busy_timeout_ms: u32) Look {
+        return .{ .patience = if (available) .init(busy_timeout_ms) else {} };
+    }
 
     /// Call before each reading of the set.
     pub fn begin(_: *Look) void {
@@ -944,6 +952,10 @@ pub const Look = struct {
     /// The error of a call that gives up. Its detail must not say that
     /// nothing was changed after a rollback.
     pub fn gaveUp(self: *const Look, err: OpenError) Error {
+        if (available and self.patience.ended) {
+            filesystem.setDetail(error.Busy, "another process kept the database, or one of its store files, to itself for longer than this open waits, which is the busy timeout but at least {d} seconds; it may be recovering the database, moving a store or switching replication, or it may be stopped; try again, or raise the busy timeout", .{cwal.Patience.least_ms / 1000});
+            return error.Busy;
+        }
         if (self.rolled_back and !mutated("rollback-untold")) filesystem.correctDetail("nothing was changed", "a commit that a crash had interrupted was rolled back, and nothing else was changed");
         return @errorCast(err);
     }
@@ -962,12 +974,12 @@ pub const Look = struct {
         };
         defer os.close(alive);
         while (true) {
-            os.lockFile(gate, .exclusive, .wait) catch break;
+            self.patience.lock(gate) catch break;
             os.lockFile(alive, .shared, .no_wait) catch |err| {
                 if (err != error.Busy) break;
                 // That handle needs the gate to finish.
                 os.unlockFile(gate);
-                os.sleepUs(1000);
+                if (!self.patience.pause(1000)) break;
                 continue;
             };
             self.gate = gate;
@@ -1001,8 +1013,9 @@ pub const Look = struct {
             return true;
         }
         self.confirmed = false;
-        if (available) cwal.os.sleepUs(1000);
-        return true;
+        if (!available) return true;
+        defer self.pause_us = @min(2 * self.pause_us, 10_000);
+        return self.patience.pause(self.pause_us);
     }
 };
 
@@ -1117,7 +1130,7 @@ fn unfinishedPromotion(path: [:0]const u8, look: *Look) OpenError {
     // a moment to take it alone (`cwal.Conn.takeAlone`).
     const gate = if (look.gate >= 0) -1 else Look.openLockFile(path, "gate") orelse return error.Busy;
     defer if (gate >= 0) os.close(gate);
-    if (gate >= 0) os.lockFile(gate, .exclusive, .wait) catch return error.Busy;
+    if (gate >= 0) look.patience.lock(gate) catch return error.Busy;
     const alive = Look.openLockFile(path, "alive") orelse return error.Busy;
     defer os.close(alive);
     os.lockFile(alive, .shared, .no_wait) catch return error.Busy;
@@ -1148,7 +1161,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         cwal.forgetNamed();
         // A standby reader keeps the applier that recovered the standby
         // until its own handle has the set open (`recoverForReader`).
-        var recovery = if (is_standby) standby.recoverForReader(path) catch |err| return standbyError(err) else null;
+        var recovery = if (is_standby) standby.recoverForReader(path, &look.patience) catch |err| return standbyError(err) else null;
         defer if (recovery) |*applier| applier.close();
         var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?, look.gate >= 0);
         defer members.deinit();
@@ -1191,6 +1204,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             .peek = if (is_standby) null else peekStore,
             .shares = if (is_standby) null else sharesStore,
             .rows_unread = members.rows_unread,
+            .patience = &look.patience,
         };
         if (options.busy_timeout_ms != 0) cwal_options.busy_timeout_ms = std.math.cast(c_int, options.busy_timeout_ms) orelse std.math.maxInt(c_int);
         look.release();

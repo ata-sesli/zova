@@ -1510,7 +1510,7 @@ pub const Database = struct {
     /// Open a database file of any name. `without_cwal` says what to do with
     /// one that is not a CWAL set.
     fn openPathAs(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal) Error!Database {
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(requested.busy_timeout_ms);
         defer look.release();
         while (true) return openPathOnce(path, requested, registry, extension_mode, without_cwal, &look) catch |err| {
             // Another handle has the set alone, to relocate a store for
@@ -1692,7 +1692,8 @@ pub const Database = struct {
         try ensurePathExists(path);
         try refuseProtectedSalvage(path);
         // Nothing changes a set that no open accepts.
-        var look: cwal_set.Look = .{ .confirmed = true };
+        var look: cwal_set.Look = .init(0);
+        look.confirmed = true;
         return @errorCast(openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look));
     }
 
@@ -1995,7 +1996,7 @@ pub const Database = struct {
         if (!filesystem.isWritable(path)) return error.ReadOnly;
         try requireCwalFlag(path, options.busy_timeout_ms);
         var relocation: relocate.Relocation = undefined;
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(options.busy_timeout_ms);
         defer look.release();
         // Starts again as an open does; a set that is open is `Busy`.
         var db = while (true) break openRelocated(path, moves, options, &relocation, &look) catch |err| {
@@ -2089,7 +2090,7 @@ pub const Database = struct {
         try requireCwalFlag(path, options.busy_timeout_ms);
         var drop: drop_lost.Drop = undefined;
         var moved: relocate.Relocation = undefined;
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(options.busy_timeout_ms);
         defer look.release();
         // Starts again as an open does; a set that is open is `Busy`.
         var db = while (true) break openWithoutLost(path, stores, options, &drop, &moved, &look) catch |err| {

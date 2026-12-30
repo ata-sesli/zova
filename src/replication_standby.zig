@@ -368,6 +368,8 @@ pub const Applier = struct {
         fail_at: ?FailAt = null,
         /// The most stored envelopes redo applies; 0 means all of them.
         redo_max: usize = 0,
+        /// The caller's patience. Null: the open has its own.
+        patience: ?*cwal.Patience = null,
     };
 
     /// Open the standby whose main file is `main_path` and recover it.
@@ -396,7 +398,7 @@ pub const Applier = struct {
         errdefer applier.map.close();
         removeUnmapped(main_path, &applier.map);
         errdefer if (applier.conn) |conn| conn.close();
-        try applier.openConn();
+        try applier.openConn(options.patience);
         // Under the gate `openConn` kept: the envelope after the record,
         // which an interrupted apply may have committed (recovery keeps it),
         // so that no reader opens at the record with that commit in place.
@@ -990,7 +992,9 @@ pub const Applier = struct {
     /// Open the applier's connection on the apply record's members, with
     /// the map at the record's k as its member list (`applierResolver`).
     // badbox-ignore zig/images-keep-schema: the applier writes members only as page images, never through a table
-    fn openConn(self: *Applier) Error!void {
+    fn openConn(self: *Applier, given: ?*cwal.Patience) Error!void {
+        var own: cwal.Patience = .init(0);
+        const patience = given orelse &own;
         cwal_set.ensureRegistered();
         const cut = &self.applied.cut;
         var path_buffers: [sidecar_module.max_members][max_path_bytes]u8 = undefined;
@@ -1015,6 +1019,7 @@ pub const Applier = struct {
             .resolver = applierResolver,
             .replica = true,
             .hold_gate = true,
+            .patience = patience,
         }) catch |err| {
             if (err != error.OpenAgain) return err;
             // A promotion gave up the lock that this applier has now, and
@@ -1023,7 +1028,7 @@ pub const Applier = struct {
             if ((promoting(self.main_path) or !sidecar_module.exists(self.main_path)) and !cwal.fault.mutated("standby-waits-for-promotion")) return error.Busy;
             // Only this applier's lock lets anyone change what the record
             // says, so nothing has to be read again.
-            os.sleepUs(1000);
+            if (!patience.pause(1000)) return error.Busy;
             continue;
         };
         errdefer conn.close();
@@ -1113,8 +1118,8 @@ fn resolveError(err: Error) cwal.Error {
 /// redid (#363). With an applier open, the standby is consistent at its last
 /// commit and nothing is done (null). Like an ordinary CWAL handle that
 /// finds itself alone, a read-only open can so write to the standby's files.
-pub fn recoverForReader(main_path: []const u8) Error!?Applier {
-    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
+pub fn recoverForReader(main_path: []const u8, patience: *cwal.Patience) Error!?Applier {
+    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1, .patience = patience }) catch |err| switch (err) {
         error.Busy => return null,
         else => return err,
     };

@@ -162,6 +162,7 @@ These errors report a conflict with another handle:
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
 | Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs, or another database recovers one that has no owner recorded | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
+| Busy | An open, `relocateStores`, `dropLostStores`, a bind, or a call that switches replication, while another process keeps the database or one of its store files to itself: it recovers the database, moves a store or switches replication, or it was stopped meanwhile | Yes, and at least 10 seconds | None was started | Retry the call, or raise the busy timeout |
 | Conflict | After a failed call that took your transaction with it ([below](#several-writers-on-a-cwal-set)) | No | Already rolled back; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit, also that of a single write | No | See the second table below | See the second table below |
@@ -556,8 +557,12 @@ Commits cost the same as without the protocol, and opening a database costs more
   with busy timeout 0 waits up to 10 seconds for a lock. While another handle
   has the set to itself, for `zova relocate-stores` or `zova drop-lost-stores`,
   to switch replication on or off, or to promote a standby, an open waits until
-  that call is done, however long it takes. An open of the standby itself,
-  read-only or to apply or promote it, returns `Busy` instead.
+  that call is done, and so it does while another process recovers the set. If
+  that takes longer than the busy timeout, and at least 10 seconds, the open
+  fails with `Busy`: the other process may be stopped. Only the time that the
+  open waits counts, not a recovery of its own. An open of the standby itself,
+  read-only or to apply or promote it, returns `Busy` at once while the standby
+  is promoted.
 - **Writers.** A CWAL set admits 64 read-write handles at once, in any
   number of processes; the next read-write open fails with a busy error that
   names the limit. Read-only handles are unlimited and run beside the

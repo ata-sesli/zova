@@ -963,3 +963,198 @@ test "#795 a bind by a symbolic link of a store that another database lists is r
     try testing.expect(std.mem.indexOf(u8, detail, "which still lists it") != null);
     try testing.expect(start.durationTo(std.Io.Clock.awake.now(testing.io)).toMilliseconds() < 30_000);
 }
+
+// ---------------------------------------------------------------------------
+// Another process that never ends what an open waits for (#918)
+// ---------------------------------------------------------------------------
+
+/// What keeps an open waiting: a lock file of the set or of its store, held as
+/// a process holds it that was stopped at that place.
+const Held = struct {
+    fd: c_int,
+
+    fn take(file: []const u8, comptime name: []const u8) !Held {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const os = @import("cwal/cwal.zig").os;
+        const fd = try os.open(try std.fmt.bufPrintSentinel(&buffer, "{s}-cwal-" ++ name, .{file}, 0), .{ .access = .read_write, .create = true });
+        errdefer os.close(fd);
+        try os.lockFile(fd, .exclusive, .no_wait);
+        return .{ .fd = fd };
+    }
+
+    fn release(self: Held) void {
+        @import("cwal/cwal.zig").os.close(self.fd);
+    }
+};
+
+/// The shortest wait of an open in this process.
+fn setLeast(ms: ?u64) void {
+    @import("cwal/cwal.zig").test_delay.least_wait_ms = ms;
+}
+
+fn nowMs() i64 {
+    return @intCast(@divTrunc(std.Io.Clock.awake.now(testing.io).nanoseconds, std.time.ns_per_ms));
+}
+
+/// The call gave up with `Busy` after `least` ms, and not much later.
+fn expectGaveUp(result: anyerror!void, began: i64, least: i64) !void {
+    const took = nowMs() - began;
+    try testing.expectError(error.Busy, result);
+    errdefer std.debug.print("after {d} ms\n", .{took});
+    try testing.expect(took >= least and took < least + 5_000);
+}
+
+fn openRead(main: [:0]const u8, read_only: bool, busy_timeout_ms: u32) anyerror!void {
+    var db = try Database.openWithOptions(main, .{ .read_only = read_only, .busy_timeout_ms = busy_timeout_ms });
+    db.deinit();
+}
+
+test "#918 an open gives up with Busy if another process keeps the set to itself" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setLeast(null);
+    for ([_]bool{ false, true }) |read_only| {
+        errdefer std.debug.print("^ read_only={}\n", .{read_only});
+        var fixture: Fixture = undefined;
+        try fixture.init(.relocate);
+        defer fixture.deinit();
+        var holder = try cwal_child.spawn(run, .{ Operation.relocate, fixture.main, fixture.moved }, .{ .env = &.{ .{ "CWAL_PAUSE", "alone" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" } } });
+        var holder_open = true;
+        defer if (holder_open) holder.kill();
+        try fixture.reached(&holder, "o.alone");
+        setLeast(300);
+        const began = nowMs();
+        try expectGaveUp(openRead(fixture.main, read_only, 1), began, 300);
+        const detail = zova.takeErrorDetail(error.Busy) orelse return error.NoDetail;
+        try testing.expect(std.mem.indexOf(u8, detail, "another process kept the database") != null);
+        // A longer busy timeout counts.
+        const again = nowMs();
+        try expectGaveUp(openRead(fixture.main, read_only, 900), again, 900);
+        setLeast(null);
+        try fixture.go("o.alone");
+        try testing.expectEqual(.finished, try cwal_child.outcome(&holder));
+        holder_open = false;
+        try openRead(fixture.main, read_only, 1);
+    }
+}
+
+/// Each lock that an open can wait for is held by a process that was stopped.
+fn gateHeld(operation: Operation, comptime name: []const u8, read_only: bool) !void {
+    errdefer std.debug.print("^ {t} {s} read_only={}\n", .{ operation, name, read_only });
+    var fixture: Fixture = undefined;
+    try fixture.init(operation);
+    defer fixture.deinit();
+    var store: [std.fs.max_path_bytes]u8 = undefined;
+    const of_store = comptime std.mem.eql(u8, name, "mgate");
+    const held = try Held.take(if (of_store) try std.fmt.bufPrint(&store, "{s}/objects.zova", .{fixture.dir}) else fixture.main, name);
+    {
+        defer held.release();
+        setLeast(300);
+        defer setLeast(null);
+        const began = nowMs();
+        try expectGaveUp(openRead(fixture.main, read_only, 1), began, 300);
+    }
+    // An interrupted promotion is finished by its own command only.
+    if (operation == .finish_promotion) return testing.expectError(error.CommitSetNeedsRepair, openRead(fixture.main, read_only, 1));
+    try openRead(fixture.main, read_only, 1);
+}
+
+test "#918 an open waits for none of its locks without end" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    inline for (.{ "gate", "mgate" }) |name| for ([_]bool{ false, true }) |read_only| {
+        try gateHeld(.unbind, name, read_only);
+    };
+    // The readers of a standby, and of one whose promotion was interrupted.
+    try gateHeld(.promote, "gate", true);
+    try gateHeld(.finish_promotion, "gate", true);
+}
+
+test "#918 a call on an open handle waits for no lock without end" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setLeast(null);
+    var fixture: Fixture = undefined;
+    try fixture.init(.bind);
+    defer fixture.deinit();
+    var db = try Database.openWithOptions(fixture.main, .{ .busy_timeout_ms = 100 });
+    defer db.deinit();
+    {
+        const held = try Held.take(fixture.main, "gate");
+        defer held.release();
+        setLeast(300);
+        const began = nowMs();
+        try expectGaveUp(db.enableReplication(.{}), began, 300);
+    }
+    {
+        const held = try Held.take(fixture.moved, "mgate");
+        defer held.release();
+        const began = nowMs();
+        try expectGaveUp(db.bindGraphStore(fixture.moved), began, 300);
+    }
+    setLeast(null);
+    try db.bindGraphStore(fixture.moved);
+    _ = try db.hasGraphNode("g", "n");
+    try db.enableReplication(.{});
+}
+
+/// An open whose own work takes longer than it may wait, and which then waits
+/// for a moment.
+fn waitsAfterWork() !void {
+    const cwal = @import("cwal/cwal.zig");
+    const Hook = struct {
+        var held: ?Held = null;
+        var thread: ?std.Thread = null;
+
+        fn point(name: []const u8) void {
+            if (thread != null or !std.mem.eql(u8, name, "open-gate")) return;
+            testing.io.sleep(.fromMilliseconds(700), .awake) catch {};
+            thread = std.Thread.spawn(.{}, letGo, .{}) catch null;
+        }
+
+        fn letGo() void {
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            held.?.release();
+            held = null;
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init(.unbind);
+    defer fixture.deinit();
+    Hook.held = try .take(fixture.main, "gate");
+    Hook.thread = null;
+    setLeast(500);
+    defer setLeast(null);
+    cwal.test_delay.point_hook = Hook.point;
+    defer cwal.test_delay.point_hook = null;
+    defer if (Hook.thread) |thread| thread.join();
+    try openRead(fixture.main, false, 1);
+}
+
+test "#918 only the time that an open waits counts" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try waitsAfterWork();
+    fault.mutate = "own-work-counted";
+    defer fault.mutate = "";
+    try testing.expectError(error.Busy, waitsAfterWork());
+}
+
+test "#918 an open with a short busy timeout waits for another one's recovery" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]u32{ 0, 1 }) |busy_timeout_ms| {
+        var fixture: Fixture = undefined;
+        try fixture.init(.unbind);
+        defer fixture.deinit();
+        var opener = try cwal_child.spawn(openIt, .{ Operation.bind, fixture.main, true }, .{ .env = &.{ .{ "CWAL_PAUSE", "open-gated" }, .{ "CWAL_PAUSE_DIR", fixture.dir }, .{ "CWAL_LABEL", "o" } } });
+        defer opener.kill();
+        try fixture.reached(&opener, "o.open-gated");
+        const Later = struct {
+            fn go(f: *Fixture) void {
+                testing.io.sleep(.fromMilliseconds(2_000), .awake) catch {};
+                f.go("o.open-gated") catch {};
+            }
+        };
+        const began = nowMs();
+        const thread = try std.Thread.spawn(.{}, Later.go, .{&fixture});
+        defer thread.join();
+        try openRead(fixture.main, false, busy_timeout_ms);
+        try testing.expect(nowMs() - began >= 1_500);
+    }
+}

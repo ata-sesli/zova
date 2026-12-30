@@ -2295,6 +2295,8 @@ pub const test_delay = struct {
     /// SQLite maps the wal-indexes: widens the window in which that handle
     /// can die (see aloneAfterMapping).
     pub var alive_delay_us: u32 = 0;
+    /// In place of `Patience.least_ms`.
+    pub var least_wait_ms: ?u64 = null;
     /// Sleep between a commit's two wal-index header copies (`hdr-m`):
     /// widens the window in which another handle sees a live writer's
     /// header as torn (#565).
@@ -2514,6 +2516,7 @@ fn registerHooks() void {
     test_delay.ckpt_open_delay_us = @intCast(envU64("CWAL_CKPT_OPEN_DELAY_US") orelse 0);
     test_delay.ckpt_scan_delay_us = @intCast(envU64("CWAL_CKPT_SCAN_DELAY_US") orelse 0);
     test_delay.alive_delay_us = @intCast(envU64("CWAL_ALIVE_DELAY_US") orelse 0);
+    test_delay.least_wait_ms = envU64("CWAL_LEAST_WAIT_MS");
     test_delay.hdr_delay_us = @intCast(envU64("CWAL_HDR_DELAY_US") orelse 0);
     test_delay.parsePoints();
     if (os.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
@@ -3620,6 +3623,52 @@ fn ownMember(path: [:0]const u8, wait_ms: c_int) Error!?*c.sqlite3 {
     };
 }
 
+/// How long an open, or a call on an open handle, waits in all for other
+/// processes that keep the set or a store file to themselves (#918): the busy
+/// timeout, but not less than `least_ms`. Only the waits count, not what the
+/// call does between them, such as a long recovery.
+pub const Patience = struct {
+    left_ns: u64,
+    /// A wait ended for want of patience: the call fails with `Busy`.
+    ended: bool = false,
+    began_ns: u64,
+
+    /// What an open with busy timeout 0 waits for a lock, too.
+    pub const least_ms = 10_000;
+
+    pub fn init(busy_timeout_ms: u64) Patience {
+        const least = if (hooks) test_delay.least_wait_ms orelse least_ms else least_ms;
+        return .{ .left_ns = @max(busy_timeout_ms, least) *| std.time.ns_per_ms, .began_ns = monotonicNs() };
+    }
+
+    /// Take `fd` exclusively.
+    pub fn lock(self: *Patience, fd: c_int) error{ Busy, Io }!void {
+        var pause_us: u32 = 50;
+        while (true) {
+            os.lockFile(fd, .exclusive, .no_wait) catch |err| {
+                if (err != error.Busy) return error.Io;
+                if (!self.pause(pause_us)) return error.Busy;
+                pause_us = @min(2 * pause_us, 1000);
+                continue;
+            };
+            return;
+        }
+    }
+
+    /// Sleep before another try. False if the time is up.
+    pub fn pause(self: *Patience, us: u32) bool {
+        const start = monotonicNs();
+        if (fault.mutated("own-work-counted")) self.left_ns -|= start - self.began_ns;
+        if (self.left_ns == 0 and !fault.mutated("waits-forever")) {
+            self.ended = true;
+            return false;
+        }
+        os.sleepUs(us);
+        self.left_ns -|= monotonicNs() - start;
+        return true;
+    }
+};
+
 /// Another set, looked at from outside (#716). `end` when done.
 pub const Visit = struct {
     gate: c_int = -1,
@@ -4439,6 +4488,9 @@ pub const Options = struct {
     /// SQLite's busy timeout, and how long a reservation, a read retry or
     /// fence recovery waits.
     busy_timeout_ms: c_int = 10_000,
+    /// What is left of the caller's patience, while the open runs. Null: the
+    /// open has its own.
+    patience: ?*Patience = null,
     /// Schema name of each member, `paths.len` of them, the first `main`.
     /// The handle copies them. Default: `m<slot>` (`main` for slot 0).
     schemas: ?[]const [:0]const u8 = null,
@@ -4971,6 +5023,8 @@ pub const Conn = struct {
     snap: ?*SnapPage = null,
     /// Writer slot (writers only).
     slot: ?u8 = null,
+    /// `Options.patience`, until the open is done.
+    patience: ?*Patience = null,
     /// `Options.busy_timeout_ms`.
     wait_ms: u64 = 0,
     /// `Options.autocheckpoint`.
@@ -5286,6 +5340,7 @@ pub const Conn = struct {
             .present = 0,
             .autocheckpoint = options.autocheckpoint,
             .wait_ms = @intCast(@max(options.busy_timeout_ms, 0)),
+            .patience = options.patience,
             .resolver = options.resolver,
             .synchronous = options.synchronous,
             .cache_pages = options.cache_pages,
@@ -5422,6 +5477,7 @@ pub const Conn = struct {
         }
         conn.relocation = null;
         conn.lost = null;
+        conn.patience = null;
         return conn;
     }
 
@@ -5753,7 +5809,7 @@ pub const Conn = struct {
     fn takeAlone(conn: *Conn, over_prepares: bool) Error!bool {
         if (conn.mode != .cwal) return error.ProtocolViolation;
         // An open that still has the gate keeps it.
-        if (!conn.gate_held and !lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+        if (!conn.gate_held) try conn.lockPatiently(conn.gate_fd);
         defer if (!conn.gate_held) os.unlockFile(conn.gate_fd);
         if (!lock(conn.alive_fd, .exclusive, .no_wait)) {
             if (!lock(conn.alive_fd, .shared, .wait)) return error.Io;
@@ -5817,8 +5873,8 @@ pub const Conn = struct {
         // reach a database file).
         if (!fault.mutated("close-ignores-fence")) conn.opened_alone = false;
         // Unmap the wal-indexes and leave `-alive` under the gate (see
-        // openCoordination).
-        if (conn.gate_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, .exclusive, .wait);
+        // openCoordination). An open that did not get the gate has neither.
+        if (conn.alive_fd >= 0 and !conn.gate_held and !fault.mutated("no-open-gate")) conn.gate_held = lock(conn.gate_fd, .exclusive, .wait);
         // The last handle to close checkpoints on close (SQLite's EXCLUSIVE
         // lock, see ioLock) if no commit is unfinished. A failed conversion
         // drops the shared `-alive` lock, which a closer under the gate may.
@@ -6913,6 +6969,14 @@ pub const Conn = struct {
         return fd;
     }
 
+    /// Take `fd`, which another process can keep for as long as it likes, a
+    /// stopped one for example, exclusively. `Busy` once the patience of the
+    /// open that is running, or else of this call, is at its end.
+    fn lockPatiently(conn: *const Conn, fd: c_int) Error!void {
+        var own: Patience = .init(conn.wait_ms);
+        try (conn.patience orelse &own).lock(fd);
+    }
+
     fn lock(fd: c_int, kind: os.Access, wait: os.Wait) bool {
         return if (os.lockFile(fd, kind, wait)) |_| true else |_| false;
     }
@@ -6935,7 +6999,7 @@ pub const Conn = struct {
         conn.gate_fd = try conn.openLockFile("gate");
         test_delay.hit("open-gate");
         if (!fault.mutated("no-open-gate")) {
-            if (!lock(conn.gate_fd, .exclusive, .wait)) return error.Io;
+            try conn.lockPatiently(conn.gate_fd);
             conn.gate_held = true;
         }
         conn.alive_fd = try conn.openLockFile("alive");
@@ -7532,7 +7596,7 @@ pub const Conn = struct {
         const gate = try openSideFile(path, "mgate");
         // Closing the descriptor releases the gate.
         defer os.close(gate);
-        if (!lock(gate, .exclusive, .wait)) return error.Io;
+        try conn.lockPatiently(gate);
         const fd = try openSideFile(path, "own");
         errdefer os.close(fd);
         const unowned = if (os.lockFile(fd, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
@@ -7601,7 +7665,7 @@ pub const Conn = struct {
         defer allocator.free(full);
         const id = try conn.identity();
         defer allocator.free(id);
-        try writeOwner(fd, full, id, true);
+        try conn.writeOwner(fd, full, id, true);
         // The slot may still show the store that had it before.
         if (!fault.mutated("live-slot-kept")) try conn.liveForget(s, full);
         test_delay.hit("bind-recorded");
@@ -7649,10 +7713,10 @@ pub const Conn = struct {
 
     /// Write `id` as the record of the store at `path`, and share the claim
     /// `fd` of it.
-    fn writeOwner(fd: c_int, path: []const u8, id: []const u8, durable: bool) Error!void {
+    fn writeOwner(conn: *const Conn, fd: c_int, path: []const u8, id: []const u8, durable: bool) Error!void {
         const gate = try openSideFile(path, "mgate");
         defer os.close(gate);
-        if (!lock(gate, .exclusive, .wait)) return error.Io;
+        try conn.lockPatiently(gate);
         var buf: [1300]u8 = undefined;
         const recorded = try readRecord(fd, &buf);
         // Another handle of this set may hold the store too, which then has
@@ -7681,7 +7745,7 @@ pub const Conn = struct {
             if (stores & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
             // Synced so that the next open at the other path finds this one.
             const durable = others or try conn.claimedElsewhere(conn.own_fd[s]);
-            try writeOwner(conn.own_fd[s], conn.paths[s], id, durable);
+            try conn.writeOwner(conn.own_fd[s], conn.paths[s], id, durable);
             if (!others) test_delay.hit("claim-recorded");
             conn.unrecorded &= ~slotBit(s);
             conn.record_due &= ~slotBit(s);
@@ -7719,7 +7783,7 @@ pub const Conn = struct {
         while (true) {
             const gate = try openSideFile(full, "mgate");
             errdefer os.close(gate);
-            if (!lock(gate, .exclusive, .wait)) return error.Io;
+            try conn.lockPatiently(gate);
             const own = try openSideFile(full, "own");
             errdefer os.close(own);
             const free = if (os.lockFile(own, .exclusive, .no_wait)) |_| true else |err| if (err == error.Busy) false else return error.Io;
