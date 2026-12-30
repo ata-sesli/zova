@@ -317,3 +317,8 @@ fn beginOverCurrentRead(conn: *Conn) Error!void {
 fn layoutCertain(all: bool, state_file: [:0]const u8) Error!Layout {
     return if (all and try cwal.certain.exists(state_file.ptr, "state")) .enabled else .interrupted;
 }
+
+fn undoCertain(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
+    const protected = !try cwal.certain.exists(path, "dead-bind") or try claimed(conn, path);
+    return try undoPendingBind(conn, slot, path, protected);
+}

@@ -855,6 +855,7 @@ rule zig/unsure-as-missing for zig {
   where text(callee) matches "\\b(os|protect)\\.exists$"
   where group has any {
     code() `.interrupted`
+    code(conn, slot, path, protected) `undoPendingBind(conn, slot, path, protected)`
   }
   group by nearest callable
   when count > 0
@@ -1256,7 +1257,7 @@ test zig/old-read-adopted "accepts a begin that looks for one" {
 }
 test zig/unsure-as-missing "reports a check whose error undoes something" {
   input "fixtures/bad.zig"
-  expect findings 1
+  expect findings 2
 }
 test zig/unsure-as-missing "accepts a check that returns its error" {
   input "fixtures/good.zig"

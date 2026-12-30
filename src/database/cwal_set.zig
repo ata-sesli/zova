@@ -1360,7 +1360,7 @@ fn undoAbandoned(conn: *Conn, slot: u8, path: [:0]const u8) Error!bool {
     var protected = false;
     if (replicationEnabled(conn) and !mutated("reconcile-keeps-protection")) {
         // The store may be another set's by now (#710).
-        protected = conn.has(slot) or !cwal.os.exists(path) or blk: {
+        protected = conn.has(slot) or !try certainlyExists(path, "dead-bind", "the store of an interrupted bind is another database's now") or blk: {
             claim = conn.claimDeadBind(path) catch |err| {
                 if (err == error.Busy) deadBindDetail(path);
                 return mapError(err);

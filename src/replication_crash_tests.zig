@@ -5449,6 +5449,51 @@ test "#710 a dead bind's store bound to another database since: neither database
     try testing.expectEqual(@as(usize, 0), failed);
 }
 
+/// `deadBindThenOther` of two replicating databases, while the first one's
+/// check for the store fails.
+fn deadBindUnsure(end: OwnerScenario.End, sticky: bool, mutation: []const u8) !void {
+    var s: OwnerScenario = undefined;
+    try s.init(true, true);
+    defer s.deinit();
+    try s.advance(s.b);
+    try s.kill(s.a, "bind-pending");
+    var live = try s.bindB(end);
+    defer if (live) |*db| db.deinit();
+    const before = try storeFiles(testing.allocator, s.store);
+    defer testing.allocator.free(before);
+    {
+        // The bind above resets the hooks.
+        cwal.fault.mutate = mutation;
+        cwal.fault.fail_tag = "check-dead-bind";
+        cwal.fault.fail_at = 1;
+        cwal.fault.fail_sticky = sticky;
+        cwal.fault.fail_seen = 0;
+        defer {
+            cwal.fault.mutate = "";
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            cwal.fault.fail_sticky = false;
+        }
+        const result = export_tests.open(s.a);
+        const after = try storeFiles(testing.allocator, s.store);
+        defer testing.allocator.free(after);
+        try testing.expect(std.mem.eql(u8, before, after));
+        try testing.expect(cwal.fault.failSeen() > 0);
+        try testing.expectError(error.CantOpen, result);
+    }
+    try expectUnchangedByA(&s);
+    try s.checkB(end, if (live) |*db| db else null);
+}
+
+test "#920 a dead bind's store is left alone when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (all_ends) |end| for ([_]bool{ false, true }) |sticky| {
+        errdefer std.debug.print("#920 b {t}, every later check fails: {}\n", .{ end, sticky });
+        try deadBindUnsure(end, sticky, "");
+    };
+    if (deadBindUnsure(.closed, false, "unsure-dead-bind")) |_| return error.MutationMissed else |_| {}
+}
+
 test "#710 an unbound store bound to another database since: the first database's stale list does not touch it" {
     if (!cwal_set.available) return error.SkipZigTest;
     var failed: usize = 0;
