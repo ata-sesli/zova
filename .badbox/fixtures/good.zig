@@ -342,3 +342,9 @@ fn undoCertain(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
 fn openMember(path: [:0]const u8) Error!c_int {
     return os.open(path, .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
 }
+
+// zig/raw-prepare (#924)
+fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
+    var statement: ?*c.sqlite3_stmt = null;
+    return sqlite.zova_prepare(db, sql, -1, 0, &statement, null) == c.SQLITE_OK;
+}

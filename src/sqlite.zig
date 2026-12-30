@@ -564,6 +564,12 @@ extern fn zova_savepoint_depth(db: *c.sqlite3, name: ?[*:0]const u8) c_int;
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
 extern fn zova_reset(statement: *c.sqlite3_stmt, keep: c_int) c_int;
 
+/// `sqlite3_prepare_v3`, after a schema reset that SQLite has put off (#924,
+/// `zova_sqlite.c`). Nothing else prepares a statement.
+pub extern fn zova_prepare(db: ?*c.sqlite3, sql: [*]const u8, len: c_int, flags: c_uint, out: *?*c.sqlite3_stmt, tail: ?*[*c]const u8) c_int;
+/// The reset alone, for a call that reads the parsed schema itself.
+pub extern fn zova_reset_schemas(db: ?*c.sqlite3) void;
+
 /// Whether the last step was refused as busy before it did anything.
 extern fn zova_refused(statement: *c.sqlite3_stmt) c_int;
 
@@ -1375,7 +1381,7 @@ pub const Database = struct {
         while (rest != null and rest[0] != 0) {
             var raw_stmt: ?*c.sqlite3_stmt = null;
             var tail: [*c]const u8 = null;
-            try prepareResult(self.handle, .of(self.handle), c.sqlite3_prepare_v2(self.handle, rest, -1, &raw_stmt, &tail));
+            try prepareResult(self.handle, .of(self.handle), zova_prepare(self.handle, rest, -1, 0, &raw_stmt, &tail));
             rest = tail;
             var stmt: Statement = .{ .db = self, .handle = raw_stmt orelse continue };
             defer stmt.deinit();
@@ -1391,7 +1397,7 @@ pub const Database = struct {
     pub fn execKept(self: *Database, sql: [:0]const u8) Error!void {
         const co = self.coordinator() orelse return self.exec(sql);
         const slot = co.kept_statement(co.context, sql) orelse return self.exec(sql);
-        if (slot.* == null) try prepareResult(self.handle, .of(self.handle), c.sqlite3_prepare_v3(self.handle, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null));
+        if (slot.* == null) try prepareResult(self.handle, .of(self.handle), zova_prepare(self.handle, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null));
         const handle = slot.*.?;
         // As `Statement.deinit`, without finalizing.
         defer {
@@ -1773,7 +1779,7 @@ pub const Database = struct {
     /// with `Statement.deinit` before closing the database.
     pub fn prepare(self: *Database, sql: [:0]const u8) Error!Statement {
         var raw_stmt: ?*c.sqlite3_stmt = null;
-        try prepareResult(self.handle, .of(self.handle), c.sqlite3_prepare_v2(self.handle, sql.ptr, -1, &raw_stmt, null));
+        try prepareResult(self.handle, .of(self.handle), zova_prepare(self.handle, sql.ptr, -1, 0, &raw_stmt, null));
 
         return .{
             .db = self,
@@ -1788,7 +1794,7 @@ pub const Database = struct {
         if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.InvalidArgument;
         var raw_stmt: ?*c.sqlite3_stmt = null;
         var tail: [*c]const u8 = null;
-        try prepareResult(self.handle, .of(self.handle), c.sqlite3_prepare_v2(self.handle, sql.ptr, -1, &raw_stmt, &tail));
+        try prepareResult(self.handle, .of(self.handle), zova_prepare(self.handle, sql.ptr, -1, 0, &raw_stmt, &tail));
         const handle = raw_stmt orelse return error.InvalidArgument;
         errdefer _ = c.sqlite3_finalize(handle);
         // Never prepare rejected trailing SQL: some PRAGMAs have effects even
@@ -1894,6 +1900,7 @@ pub const Blob = struct {
         db.readsSchema(schema_name);
         var raw_blob: ?*c.sqlite3_blob = null;
         const before: Before = .of(db.handle);
+        zova_reset_schemas(db.handle);
         const rc = c.sqlite3_blob_open(
             db.handle,
             schema_name.ptr,

@@ -418,7 +418,7 @@ fn readStoreId(conn: *Conn, s: usize, out: *[32]u8) cwal.Error!bool {
     const sql = std.fmt.bufPrintSentinel(&buf, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{conn.schemas[s]}, 0) catch return error.Io;
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    if (sqlite.c.sqlite3_prepare_v2(conn.db.?, sql.ptr, -1, &statement, null) != sqlite.c.SQLITE_OK)
+    if (sqlite.zova_prepare(conn.db.?, sql.ptr, -1, 0, &statement, null) != sqlite.c.SQLITE_OK)
         return if (cwal.lacksTable(conn.db.?)) false else error.Sqlite;
     switch (sqlite.c.sqlite3_step(statement)) {
         sqlite.c.SQLITE_ROW => {},
@@ -465,7 +465,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     {
         var statement: ?*sqlite.c.sqlite3_stmt = null;
         defer _ = sqlite.c.sqlite3_finalize(statement);
-        if (sqlite.c.sqlite3_prepare_v2(db, "select slot, role, name, path, store_id, bound_set_id from main._zova_bound_stores", -1, &statement, null) == sqlite.c.SQLITE_OK) {
+        if (sqlite.zova_prepare(db, "select slot, role, name, path, store_id, bound_set_id from main._zova_bound_stores", -1, 0, &statement, null) == sqlite.c.SQLITE_OK) {
             while (true) {
                 const rc = sqlite.c.sqlite3_step(statement);
                 if (rc == sqlite.c.SQLITE_DONE) break;
@@ -494,7 +494,7 @@ fn resolveMembers(conn: *Conn, out: *cwal.Listing) cwal.Error!void {
     if (!conn.gate_held and mutated("skip-pending-key")) return;
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    if (sqlite.c.sqlite3_prepare_v2(db, "select value from main._zova_meta where key = '" ++ pending_bind_key ++ "'", -1, &statement, null) != sqlite.c.SQLITE_OK) return error.Sqlite;
+    if (sqlite.zova_prepare(db, "select value from main._zova_meta where key = '" ++ pending_bind_key ++ "'", -1, 0, &statement, null) != sqlite.c.SQLITE_OK) return error.Sqlite;
     const rc = sqlite.c.sqlite3_step(statement);
     if (rc == sqlite.c.SQLITE_DONE) return;
     if (rc != sqlite.c.SQLITE_ROW) return error.Sqlite;
@@ -1810,6 +1810,7 @@ fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
 extern fn zova_temp_write_reads(statement: *sqlite.c.sqlite3_stmt) c_int;
 extern fn zova_prepare_again(statement: *sqlite.c.sqlite3_stmt) c_int;
 extern fn zova_release_ends(db: *sqlite.c.sqlite3, name: ?[*:0]const u8) c_int;
+extern fn zova_step(statement: *sqlite.c.sqlite3_stmt, keep: c_int) c_int;
 
 /// Whether `statement` writes only TEMP tables and may read a member. One
 /// that SQLite prepares again before it runs, because a schema changed, is
@@ -2070,11 +2071,11 @@ fn atStart(context: *anyopaque) bool {
 /// reset of any schema clears the temp schema too, which expires it, so its
 /// step prepares it again and loads them. When all are loaded, it reads
 /// nothing. A failed step falls back to a fresh prepare for its error.
+// badbox-ignore zig/raw-sqlite-operation-bypass: it runs inside a begin, reads no member and needs no read of its own
 fn loadSchemas(coordination: *Coordination, db: *sqlite.Database) sqlite.Error!void {
     const sql = "select 1 from temp.sqlite_schema limit 0";
     if (coordination.schemas) |statement| {
-        // Raw: the statement reads no member, so it needs no read of its own.
-        const rc = sqlite.c.sqlite3_step(statement);
+        const rc = zova_step(statement, 0);
         _ = sqlite.c.sqlite3_reset(statement);
         if (rc == sqlite.c.SQLITE_DONE) return;
         _ = sqlite.c.sqlite3_finalize(statement);
@@ -4232,7 +4233,7 @@ const OverrideRow = enum {
 fn overrideRow(db: *sqlite.c.sqlite3, routing: *const store_routing.Routing, o: *const node_state.Override) Error!OverrideRow {
     var statement: ?*sqlite.c.sqlite3_stmt = null;
     defer _ = sqlite.c.sqlite3_finalize(statement);
-    if (sqlite.c.sqlite3_prepare_v2(db, "select role, name, store_id, bound_set_id, path from main._zova_bound_stores where slot = ?1", -1, &statement, null) != sqlite.c.SQLITE_OK) {
+    if (sqlite.zova_prepare(db, "select role, name, store_id, bound_set_id, path from main._zova_bound_stores where slot = ?1", -1, 0, &statement, null) != sqlite.c.SQLITE_OK) {
         if (std.mem.startsWith(u8, std.mem.span(sqlite.c.sqlite3_errmsg(db)), "no such table")) return .none;
         return error.SqliteError;
     }

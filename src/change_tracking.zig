@@ -485,7 +485,7 @@ pub const Tracker = struct {
         defer ids.deinit(self.allocator);
         {
             var st: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(h, "select id from main._zova_ct_state order by id", -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            if (sqlite.zova_prepare(h, "select id from main._zova_ct_state order by id", -1, 0, &st, null) != c.SQLITE_OK) return error.SqliteError;
             defer _ = c.sqlite3_finalize(st);
             while (true) switch (c.sqlite3_step(st)) {
                 c.SQLITE_ROW => {
@@ -503,7 +503,7 @@ pub const Tracker = struct {
             const sql = std.fmt.bufPrintSentinel(&buf, "select (select count(*) from pragma_table_xinfo('_zova_ct_log_{d}', 'main') where name glob 'k[0-9]')," ++
                 " (select instr(lower(sql), 'without rowid') = 0 from main.sqlite_schema where type = 'table' and name = '_zova_ct_log_{d}')", .{ id, id }, 0) catch unreachable;
             var st: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(h, sql.ptr, -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            if (sqlite.zova_prepare(h, sql.ptr, -1, 0, &st, null) != c.SQLITE_OK) return error.SqliteError;
             defer _ = c.sqlite3_finalize(st);
             if (c.sqlite3_step(st) != c.SQLITE_ROW) return error.SqliteError;
             const key_len = c.sqlite3_column_int64(st, 0);

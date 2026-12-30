@@ -666,6 +666,8 @@ int zova_temp_write_reads(sqlite3_stmt *pStmt){
   return mDo==5;
 }
 
+void zova_reset_schemas(sqlite3 *db);
+
 /* Prepare `pStmt`, which is not running, again on the schemas as the
 ** connection has them now, bindings kept, as `sqlite3_step` does after a
 ** schema change (S4 item 18). SQLITE_BUSY while it runs. */
@@ -674,6 +676,7 @@ int zova_prepare_again(sqlite3_stmt *pStmt){
   sqlite3 *db = p->db;
   int rc;
   sqlite3_mutex_enter(db->mutex);
+  zova_reset_schemas(db);
   rc = p->eVdbeState==VDBE_READY_STATE ? sqlite3Reprepare(p) : SQLITE_BUSY;
   sqlite3_mutex_leave(db->mutex);
   return rc;
@@ -988,6 +991,73 @@ int zova_is_writing(sqlite3 *db){
   return 0;
 }
 
+/* After a schema change that failed or was undone, SQLite 3.55.0 keeps the
+** parsed schema, marked as out of date, while a running statement uses the
+** database (S4 item 35). Until that statement ends, other statements fail on
+** it (#924). Clear it now. A write that waits for a function finds out by
+** `expired` before it uses a table again. Two do not look: an EXPLAIN of a
+** write, which shows the names of tables, and an open blob handle for writing,
+** which has no SQL. What they use stays until they end.
+**
+** Call it before anything that looks at the parsed schema: `zova_step`,
+** `zova_prepare` and `zova_exec` do. */
+void zova_reset_schemas(sqlite3 *db){
+  Vdbe *p;
+  yDbMask used;
+  int i;
+  sqlite3_mutex_enter(db->mutex);
+  if( db->bPendingSchemaReset && db->nSchemaLock==0 && db->init.busy==0 && db->pParse==0 ){
+    DbMaskZero(used);
+    for(p=db->pVdbe; p; p=p->pVNext){
+      if( p->eVdbeState==VDBE_RUN_STATE && !p->readOnly && (p->explain || p->zSql==0) ){
+        DbMaskUnion(used, p->btreeMask);
+      }
+    }
+    sqlite3BtreeEnterAll(db);
+    db->bPendingSchemaReset = 0;
+    for(i=0; i<db->nDb; i++){
+      if( !DbHasProperty(db, i, DB_ResetWanted) ) continue;
+      if( DbMaskTest(used, i) ){
+        db->bPendingSchemaReset = 1;
+      }else{
+        sqlite3ExpireStmtsUsingSchema(db, i, 0);
+        sqlite3SchemaClear(db->aDb[i].pSchema);
+        db->mDbFlags &= ~DBFLAG_SchemaKnownOk;
+      }
+    }
+    sqlite3BtreeLeaveAll(db);
+  }
+  sqlite3_mutex_leave(db->mutex);
+}
+
+/* After a statement failed: SQLite may have undone a schema change on disk but
+** not in the parsed schema, and finds out by the cookie when it prepares the
+** next statement, which then fails if the schema is in use (S4 item 35).
+** Look at the cookies now. Only a database that is being read can have such a
+** schema in use. */
+static void zovaCheckCookies(sqlite3 *db){
+  int i;
+  sqlite3BtreeEnterAll(db);
+  for(i=0; i<db->nDb; i++){
+    Btree *pBt = db->aDb[i].pBt;
+    u32 cookie;
+    if( pBt==0 || !DbHasProperty(db, i, DB_SchemaLoaded) || sqlite3BtreeTxnState(pBt)==SQLITE_TXN_NONE ) continue;
+    sqlite3BtreeGetMeta(pBt, BTREE_SCHEMA_VERSION, &cookie);
+    if( (int)cookie==db->aDb[i].pSchema->schema_cookie ) continue;
+    DbSetProperty(db, i, DB_ResetWanted);
+    DbSetProperty(db, 1, DB_ResetWanted);
+    db->mDbFlags &= ~DBFLAG_SchemaKnownOk;
+    db->bPendingSchemaReset = 1;
+  }
+  sqlite3BtreeLeaveAll(db);
+}
+
+/* `sqlite3_prepare_v3`; with no `flags` it is `sqlite3_prepare_v2`. */
+int zova_prepare(sqlite3 *db, const char *zSql, int nByte, unsigned int flags, sqlite3_stmt **ppStmt, const char **pzTail){
+  zova_reset_schemas(db);
+  return sqlite3_prepare_v3(db, zSql, nByte, flags, ppStmt, pzTail);
+}
+
 /* `sqlite3_step`, except that
 **
 ** - a write that fails at its first row or later takes the whole transaction
@@ -1023,11 +1093,13 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
     sqlite3_mutex_leave(db->mutex);
     return rc;
   }
+  zova_reset_schemas(db);
   writing = db->nVdbeWrite>0 && zova_is_writing(db);
   rc = sqlite3_step(pStmt);
   /* S4 item 27: `cacheCtr` is 1 until the statement's first row. */
   if( keep!=1 ) zovaUndoReturned(db, p->changeCntOn && p->cacheCtr!=1 && p->eVdbeState!=VDBE_RUN_STATE, rc);
   primary = rc & 0xff;
+  if( primary!=SQLITE_ROW && primary!=SQLITE_DONE ) zovaCheckCookies(db);
   if( writing && keep!=2 && primary!=SQLITE_ROW && primary!=SQLITE_DONE && primary!=SQLITE_CONSTRAINT
    && !zova_is_writing(db) ) zova_writes_lost(db);
   sqlite3_mutex_leave(db->mutex);
@@ -1066,7 +1138,7 @@ int zova_exec(sqlite3 *db, const char *zSql){
   sqlite3_mutex_enter(sqlite3_db_mutex(db));
   while( rc==SQLITE_OK && zSql[0] ){
     sqlite3_stmt *pStmt = 0;
-    rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, &zSql);
+    rc = zova_prepare(db, zSql, -1, 0, &pStmt, &zSql);
     /* No statement: a comment or white space. */
     if( rc!=SQLITE_OK || pStmt==0 ) continue;
     while( zova_step(pStmt, 0)==SQLITE_ROW ){}

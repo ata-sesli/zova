@@ -23,13 +23,15 @@ of a write whose function lost the transaction (#859: `zova_stop_writes`),
 whether a failed statement kept its rows (#860: `zova_failed_keeping`), and a
 savepoint for a write that calls a trigram function (#844, #857:
 `zova_savepoint_writes`), and ending a read that no statement needs (#871:
-`zova_end_reads`).
+`zova_end_reads`), and a parsed schema that SQLite keeps after a schema change
+failed beside a running statement (#924: `zova_reset_schemas`,
+`zova_prepare`).
 
 The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
 O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_savepoint_depth`,
 `zova_step`, `zova_exec`, `zova_writes_lost`, `zova_stop_writes`,
-`zova_failed_keeping`, `zova_savepoint_writes` and `zova_end_reads` only. The
-page module and the other helpers stay out, and so do the features that need
+`zova_failed_keeping`, `zova_savepoint_writes`, `zova_end_reads`,
+`zova_reset_schemas` and `zova_prepare` only. The page module and the other helpers stay out, and so do the features that need
 them.
 
 This file lists every SQLite internal the module depends on (S1-S4) and the
@@ -74,7 +76,10 @@ qualification an SQLite upgrade must pass (Q1-Q5). Line numbers refer to the
 | `sqlite3GetVTable` | 166469 | `zova_end_reads`: a virtual table's object on this connection |
 | `nodeBlobReset`, `rtreeRollback` | 225089, 227723 | `zova_end_reads`: close an r-tree's blob handle; tell r-trees from other modules |
 | `sqlite3ValueFree` | 88935 | `zova_end_reads`: drop the error that closing the handle sets |
-| `sqlite3BtreeEnterAll`, `sqlite3BtreeLeaveAll` | 74012, 74024 | `zova_end_reads`: hold every b-tree's mutex |
+| `sqlite3BtreeEnterAll`, `sqlite3BtreeLeaveAll` | 74012, 74024 | `zova_end_reads`, `zova_reset_schemas`: hold every b-tree's mutex |
+| `sqlite3SchemaClear` | 135925 | `zova_reset_schemas` (#924, S4 item 35): drop a parsed schema |
+| `sqlite3ExpireStmtsUsingSchema(db, i, 0)` | 94377 | `zova_reset_schemas`: the statements that use it are prepared again |
+| `sqlite3BtreeGetMeta` | 84656 | `zova_step`: the cookie of a schema after a failure |
 | `sqlite3ErrStr` | 194294 | `zova_refused`: SQLite's own words for an error |
 
 `sqlite3BtreeLastPage`, which `sqlite_dbpage` compares a truncation with, is
@@ -116,6 +121,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `autoCommit`, `pVdbe`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `pResultRow`, `readOnly`, `expired`, `aOp`, `nOp`, `pFrame`, `pProgram`; `struct VdbeFrame` fields `pParent`, `aOp`, `nOp`; `struct SubProgram` fields `aOp`, `nOp`, `pNext`; `struct VdbeOp` field `opcode` | 18976, 25217, 24954 | `zova_stop_writes` (#859): the writes that wait for a function, and their programs (S4 item 29) |
 | `struct sqlite3` fields `nDb`, `aDb`, `nStatement`, `nSavepoint`, `nDeferredCons`, `nDeferredImmCons`; `struct Vdbe` fields `iStatement`, `usesStmtJournal`, `nStmtDefCons`, `nStmtDefImmCons` | 18976, 25217 | `zova_savepoint_writes` (#844, #857): a savepoint for what a trigram function changes (S4 item 30) |
 | `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 25217 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28). `zova_failed_keeping` (#860) reads `rc` and `errorAction`: whether a failed statement kept its rows |
+| `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
 S1 functions.
@@ -393,6 +399,21 @@ S1 functions.
     `src/cli/integrity.zig`). An upgrade that changes the words makes healthy
     files fail; tests with "(#924)" in `src/migration_damaged_source_tests.zig`
     and `tests/cli.zig` notice it.
+35. A schema change that fails or is undone leaves a parsed schema that is not
+    the one on disk. `sqlite3ResetOneSchema` (130100) drops it only once no
+    running statement uses that database (`sqlite3VdbeSchemaInUse`, 92227);
+    until then it sets `bPendingSchemaReset`, and every other statement works
+    with the wrong schema or fails (`schemaIsValid`). A change that only a
+    statement or a savepoint undid is not noticed before the next prepare
+    compares the cookies. `zova_step` compares them after each failure, and
+    `zova_reset_schemas` drops the schema before the next statement is
+    prepared or stepped. That is safe because a statement that goes on
+    looks at `Vdbe.expired` before it uses a table of the schema (S4 item 29,
+    `P4_TABLE`), except an `EXPLAIN` of a write (`sqlite3VdbeDisplayP4` shows
+    `pTab->zName`) and a blob handle for writing (`Incrblob.pTab`, for the
+    pre-update hook). An upgrade that adds a use of the parsed schema to a
+    running statement has to be looked at here. `tests/sqlite_rollback.c`,
+    group "schemas", notices it under the address sanitizer.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
@@ -431,7 +452,9 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `scripts/check-generated-c-sanitizers.sh`:
   - `tests/sqlite_rollback.c`: `zova_rollback` leaves the same behind as
     `ROLLBACK`, also when any of its allocations fails (S4 item 25), and
-    `zova_end_reads` ends only a read that nothing needs (S4 item 31);
+    `zova_end_reads` ends only a read that nothing needs (S4 item 31), and a
+    failed schema change beside a running statement leaves the connection
+    usable (S4 item 35);
   - P-R7 byte replay over E2's corpus (page sizes 4096 and 65536 by
     `auto_vacuum` none, incremental and full): after each envelope every
     page equals the source except page 1 bytes 24-27 and 92-99, and

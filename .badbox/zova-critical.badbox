@@ -917,6 +917,22 @@ rule zig/unopened-as-invalid for zig {
   }
 }
 
+# #924: after a schema change that failed beside an open statement, SQLite keeps
+# the old schema. A statement prepared without a look at it says the file is
+# damaged, or that the schema has changed.
+rule zig/raw-prepare for zig {
+  summary "A statement is prepared by SQLite itself"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_prepare(_v2|_v3)?$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It fails beside an open statement after a schema change that was undone; use Database.prepare or zova_prepare"
+    evidence "statements prepared by SQLite itself"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1335,6 +1351,14 @@ test zig/unopened-as-invalid "reports an open whose error is replaced" {
   expect findings 1
 }
 test zig/unopened-as-invalid "accepts one that looks for a missing file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-prepare "reports a statement that SQLite itself prepares" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-prepare "accepts zova_prepare" {
   input "fixtures/good.zig"
   expect findings 0
 }

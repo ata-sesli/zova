@@ -8,7 +8,8 @@ with the committed list src/zova_sqlite_fingerprints.txt. Any difference
 means the amalgamation changed under the page module: the inventory must be
 reviewed again (Q3) before the list is updated with --update.
 
-Also checks that no new code steps a statement past zova_step (RAW_CALLS).
+Also checks that no new code steps a statement past zova_step (RAW_CALLS), or
+prepares one past zova_prepare (RAW_PREPARES).
 
     python3 scripts/check-sqlite-internals.py            # check
     python3 scripts/check-sqlite-internals.py --update   # rewrite the list
@@ -163,6 +164,16 @@ ITEMS = [
     ("function", "rtreeClose", "S4.31"),
     ("struct", "Rtree", "S2: pNodeBlob, nCursor, inWrTrans"),
     ("struct", "VTable", "S2: pMod, pVtab"),
+    # A schema change that failed beside a running statement (#924).
+    ("function", "sqlite3ResetOneSchema", "S4.35"),
+    ("function", "sqlite3VdbeSchemaInUse", "S4.35"),
+    ("function", "schemaIsValid", "S4.35"),
+    ("function", "sqlite3SchemaClear", "S1, S4.35"),
+    ("function", "sqlite3ExpireStmtsUsingSchema", "S1, S4.35"),
+    ("function", "sqlite3BtreeGetMeta", "S1"),
+    ("function", "sqlite3VdbeDisplayP4", "S4.35"),
+    ("struct", "Incrblob", "S4.35: pTab"),
+    ("macro", "DB_ResetWanted", "S2, S4.35"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
@@ -233,7 +244,6 @@ RAW_CALLS = {
     "src/database/cwal_set.zig": {
         "readStoreId": ("own", "reads, in `prepareTransaction`"),
         "resolveMembers": ("own", "reads, in a begin or an open"),
-        "loadSchemas": ("own", "reads, in a begin"),
         "overrideRow": ("own", "reads"),
     },
     "bindings/wasm/native/bridge.c": {
@@ -243,12 +253,19 @@ RAW_CALLS = {
     },
 }
 
+# S4 item 35: the functions that may call sqlite3_prepare themselves.
+RAW_PREPARES = {
+    ("src/zova_sqlite.c", "zova_prepare"),
+    # A private connection that runs one read.
+    ("bindings/wasm/native/bridge.c", "recover_main"),
+}
 
-def raw_calls():
-    """The functions outside tests that call sqlite3_step or sqlite3_exec."""
+
+def raw_calls(names):
+    """The functions outside tests that call a function of `names`."""
     zig = re.compile(r"\s*(?:pub |export |inline |extern )*fn (\w+)\(")
     native = re.compile(r"(?!typedef|#)\w[\w *]*?\b(\w+)\([^;]*$")
-    call = re.compile(r"\bsqlite3_(?:step|exec)\(")
+    call = re.compile(r"\b(?:" + names + r")\(")
     found = set()
     files = [p for p in (ROOT / "src").rglob("*") if p.suffix in (".zig", ".c")]
     files += (ROOT / "bindings" / "wasm" / "native").glob("*.c")
@@ -358,7 +375,8 @@ def main():
     args = parser.parse_args()
 
     listed = {(name, function) for name, functions in RAW_CALLS.items() for function in functions}
-    found = raw_calls()
+    found = raw_calls("sqlite3_step|sqlite3_exec")
+    prepares = raw_calls(r"sqlite3_prepare\w*")
     for name, function in sorted(found - listed):
         print(f"{name}: {function} calls sqlite3_step or sqlite3_exec; use zova_step, or see RAW_CALLS", file=sys.stderr)
     for name, function in sorted(listed - found):
@@ -366,7 +384,9 @@ def main():
     unanswered = [f"{name}: {function}" for name, functions in RAW_CALLS.items() for function, (where, _) in functions.items() if where not in WHERE]
     for entry in unanswered:
         print(f"{entry}: who notices a lost transaction? See WHERE", file=sys.stderr)
-    if found != listed or unanswered:
+    for name, function in sorted(prepares ^ RAW_PREPARES):
+        print(f"{name}: {function} calls sqlite3_prepare; use zova_prepare, or see RAW_PREPARES", file=sys.stderr)
+    if found != listed or unanswered or prepares != RAW_PREPARES:
         return 1
 
     current, missing = fingerprints(args.sqlite)
