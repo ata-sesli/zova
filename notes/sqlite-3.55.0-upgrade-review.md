@@ -179,6 +179,13 @@ by `zova check` without `--deep`, and by the calls above.
   replaces.
 - A `CREATE INDEX` or `ALTER TABLE` is refused while another statement of the
   same connection writes to the table. #924 names this for the documentation.
+- A statement that compares a column with a parameter, and does not use that
+  comparison with every index that it considers, is prepared a second time when
+  the parameter changes to or from 0 or 1. The first graph of a database has the
+  key 1, so every write of a node or an edge prepared its lookup of the next
+  order twice. Those five statements compare with `+?` now; their programs are
+  the same, step for step. A program's own SQL can meet this too: once for each
+  statement that it prepares and binds to 0 or 1.
 
 ## What a caller notices
 
@@ -260,4 +267,10 @@ All on Linux. No Windows or macOS machine has run this yet.
   that is no longer global, and preprocesses the JavaScript files with the
   settings that 3.55.0 needs. The package's tests pass in Chromium and Firefox,
   the migrations from formats 9 to 15 included.
-- **Speed:** not compared yet.
+- **Instructions:** 47 operations on tables, indexes, full-text and r-tree
+  tables, objects, vectors, graphs, key-values, transactions over four files,
+  checks and backups, with 3.53.4 and 3.55.0, one run each. The ratio of the two
+  is between 0.93 and 1.03; `ALTER TABLE` needs 0.70. Before the change to the
+  graph statements, graph writes stood at 1.14 and commits over four files at
+  1.20.
+- **Time:** not compared yet. It needs a quiet computer.
