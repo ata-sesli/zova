@@ -139,3 +139,7 @@ test "database_cwal_rebound_store_tests suite" {
 test "database_moved_outcome_tests suite" {
     _ = @import("database_moved_outcome_tests.zig");
 }
+
+test "database_recovery_cut_tests suite" {
+    _ = @import("database_recovery_cut_tests.zig");
+}

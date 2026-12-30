@@ -18,6 +18,19 @@ it then: the open leaves the store alone, as with a readable record (#917).
 - Stores that an earlier alpha bound or unbound: see "Coordinator contract" in
   `docs/concurrency.md`.
 
+## A refused open keeps every commit
+
+An open after a crash could drop acknowledged commits from the main database's WAL
+and then be refused, because the file at a store's path was not the store. With the
+store's own file back, those commits were gone. An open now looks at the whole set
+first and changes a file only if the set opens (#930).
+
+After a crash, an open also refuses a store file that another file replaced since
+its bind or since a relocation: `CommitSetNeedsRepair`, with the message that the
+file was changed or replaced outside Zova. Before, such an open could succeed
+without the commits, or without the store, if the store had not been checkpointed
+since. To use the new file, accept it with `zova relocate-stores` (#930).
+
 ## A store that another database bound
 
 - If a store's file was moved without its `-cwal-own` file, another database can

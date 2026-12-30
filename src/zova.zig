@@ -5153,6 +5153,7 @@ pub const Database = struct {
         cwal_set.hit("bind-committed");
 
         // Step 9.
+        cwal_set.checkpointBound(conn, slot);
         _ = cwal_set.checkpointMainFull(conn);
         cwal_set.hit("bind-checkpointed");
         // The store is bound: a failure to read the new list is not the

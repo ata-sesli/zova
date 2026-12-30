@@ -367,7 +367,8 @@ pub const fault = struct {
     /// "not-a-database-no-marker" (recovery takes a member that is no database
     /// for one without the commit, #915).
     /// "relisted-unnamed" (a refusal does not name the store whose path is
-    /// another one in main's WAL than in its file, #820).
+    /// another one in main's WAL than in its file, #820) and
+    /// "relisted-refused-early" (also when that commit is torn, #930).
     /// The unbinds that main's file does not have yet (#895):
     /// "rebound-store-refused" (a store that has another slot in main's WAL),
     /// "listed-twice-refused" (or has both in main's file), "unlisted-counted"
@@ -377,7 +378,11 @@ pub const fault = struct {
     /// rows are read through their index, a page of its own).
     /// "recovered-once" (recovery does not look
     /// at the commits under those that it dropped, #630),
-    /// "recovered-under-main-only" (only if it dropped one of main). Before a removal of
+    /// "recovered-under-main-only" (only if it dropped one of main),
+    /// "cut-each-pass" (it drops them before it looks there, #930),
+    /// "cut-unchecked" (or although another program wrote to the files
+    /// meanwhile), "cut-before-check" (or before it knows that each store is
+    /// the bound one). Before a removal of
     /// a lost store is durable: "lost-checkpointed" (a checkpoint or the
     /// close copies the torn commit), "lost-shared" (another open gets in),
     /// "lost-clean-lost" (a refused open takes away the proof of which files
@@ -1915,6 +1920,82 @@ pub fn flushPending() void {
     if (fault.powerLoss()) overlay.flushAll();
 }
 
+/// The end of a WAL that recovery does not cut: that of the file.
+const whole_wal: i64 = std.math.maxInt(i64);
+
+/// The commits that a recovery has found to drop, and has not dropped yet. It
+/// looks at all of them before it changes a file: a later pass can refuse the
+/// set, for example because a store's file is not the store's, and the commits
+/// must still be there once that is put right (#930). So each pass sees the
+/// WALs end where the passes before it are going to cut them.
+const Cuts = struct {
+    list: std.ArrayList(Cut) = .empty,
+
+    /// The cuts of the recovery that runs on this thread.
+    threadlocal var current: ?*const Cuts = null;
+
+    const Cut = struct {
+        /// The member's database file. Its slot can change between passes.
+        path: [:0]u8,
+        wal: [:0]u8,
+        fd: c_int,
+        keep: i64,
+        /// Both files as they were when the pass checked them.
+        file_stamp: FileStamp,
+        wal_stamp: FileStamp,
+
+        /// Nothing but Zova has written to them since. The passes lock the
+        /// member one after the other, and in between another program can.
+        fn asChecked(cut: *const Cut) bool {
+            const file = os.fileStamp(cut.path.ptr) orelse return false;
+            const wal = os.fileStamp(cut.wal.ptr) orelse return false;
+            return file.same(cut.file_stamp) and wal.same(cut.wal_stamp);
+        }
+    };
+
+    /// Takes `fd`, the WAL of the member at `path`, unless it fails.
+    fn add(cuts: *Cuts, path: []const u8, fd: c_int, keep: i64) Error!void {
+        const allocator = std.heap.c_allocator;
+        var buf: [1100]u8 = undefined;
+        const wal = allocator.dupeSentinel(u8, memberWalPath(&buf, path) catch return error.Io, 0) catch return error.Io;
+        errdefer allocator.free(wal);
+        // This pass did not see the cut of the one before, and the next one
+        // would not see this one either.
+        if (keep >= end(wal)) return error.ProtocolViolation;
+        const file = allocator.dupeSentinel(u8, path, 0) catch return error.Io;
+        errdefer allocator.free(file);
+        cuts.list.append(allocator, .{
+            .path = file,
+            .wal = wal,
+            .fd = fd,
+            .keep = keep,
+            .file_stamp = os.fileStamp(file.ptr) orelse return error.Io,
+            .wal_stamp = os.fileStamp(wal.ptr) orelse return error.Io,
+        }) catch return error.Io;
+    }
+
+    /// Where the WAL named `path`, or the one of the database file `path`,
+    /// ends for this thread.
+    fn end(path: []const u8) i64 {
+        var at: i64 = whole_wal;
+        const cuts = current orelse return at;
+        for (cuts.list.items) |cut| {
+            if (std.mem.eql(u8, cut.wal, path) or std.mem.eql(u8, cut.path, path)) at = @min(at, cut.keep);
+        }
+        return at;
+    }
+
+    fn clear(cuts: *Cuts) void {
+        const allocator = std.heap.c_allocator;
+        for (cuts.list.items) |cut| {
+            os.close(cut.fd);
+            allocator.free(cut.path);
+            allocator.free(cut.wal);
+        }
+        cuts.list.clearAndFree(allocator);
+    }
+};
+
 /// Truncate `fd` (the file at `path`) to `size` and sync it, with fault
 /// events, injectable failures and the power-loss model's volatile
 /// truncation.
@@ -2681,6 +2762,8 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
         .wal => "write-wal",
         .other => "write-other",
     };
+    // What comes after a cut that recovery has still to make would be lost.
+    if (f.kind == .wal and Cuts.end(pathSlice(f)) != whole_wal) return c.SQLITE_IOERR_WRITE;
     fault.event(tag);
     var bytes = @as([*]const u8, @ptrCast(buffer.?))[0..@intCast(amount)];
     var out = buffer;
@@ -2783,6 +2866,9 @@ fn ioFileSize(file: [*c]c.sqlite3_file, out: [*c]c.sqlite3_int64) callconv(.c) c
     if (rc == c.SQLITE_OK and fault.powerLoss()) {
         if (overlay.find(pathSlice(f), false)) |slot| out.* = @max(out.*, overlay.maxEnd(slot));
     }
+    // SQLite takes the frames up to the file's size. Only recovery's own
+    // connections open a member while it has cuts to make.
+    if (rc == c.SQLITE_OK and f.kind == .wal) out.* = @min(out.*, Cuts.end(pathSlice(f)));
     return rc;
 }
 
@@ -3087,15 +3173,16 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// are accepted as SQLite's WAL recovery accepts them: the header is valid,
 /// and each frame carries the header salts and continues the checksum
 /// chain. Null if the WAL holds no valid commit.
-fn walLastCommit(fd: c_int, page: u32) ?LastCommit {
+fn walLastCommit(fd: c_int, limit: i64, page: u32) ?LastCommit {
     var unread = false;
-    return walScan(fd, page, &unread);
+    return walScan(fd, limit, page, &unread);
 }
 
 /// `walLastCommit`; sets `unread` if a failure ended the search early, if the
 /// header is not one of a WAL, or if the search met a frame of this WAL that
-/// is damaged or cut short: it can have been a commit.
-fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
+/// is damaged or cut short: it can have been a commit. The WAL ends at `limit`
+/// if the file is longer (`Cuts.end`).
+fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
     unread.* = true;
     if (os.pread(fd, &header, header.len, 0) != header.len) return null;
@@ -3121,7 +3208,7 @@ fn walScan(fd: c_int, page: u32, unread: *bool) ?LastCommit {
     var group_frame: i64 = 0;
     var last_frame: i64 = 0;
     var offset: i64 = wal_header_size;
-    while (true) : (offset += @intCast(frame_size)) {
+    while (offset < limit) : (offset += @intCast(frame_size)) {
         const n = os.pread(fd, frame.ptr, frame_size, offset);
         if (n < 0 or fault.shouldFail("scan-wal")) unread.* = true;
         if (n < 16 or unread.*) break;
@@ -3173,8 +3260,9 @@ const WalTail = struct {
 
 /// The valid commits of the WAL behind `fd` past the header `saved` that a
 /// dead commit's window saved, or all of them without one. If the WAL was
-/// restarted since `saved`, they start at its first frame.
-fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
+/// restarted since `saved`, they start at its first frame. `limit`: as for
+/// `walScan`.
+fn walTail(fd: c_int, limit: i64, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
     var tail: WalTail = .{};
     var header: [wal_header_size]u8 = undefined;
     const got = os.pread(fd, &header, header.len, 0);
@@ -3205,7 +3293,7 @@ fn walTail(fd: c_int, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail 
     };
     var start = offset;
     var marked = false;
-    while (true) : (offset += @intCast(frame_size)) {
+    while (offset < limit) : (offset += @intCast(frame_size)) {
         const n = os.pread(fd, frame.ptr, frame_size, offset);
         if (n < 0) return error.Io;
         if (n != frame_size) break;
@@ -4289,6 +4377,11 @@ pub fn ioOrBusy(err: os.Error) error{ Io, Busy } {
 pub const Current = struct {
     context: *anyopaque,
     check: *const fn (context: *anyopaque) Answer,
+    /// Before recovery drops a commit: whether each store that main will list
+    /// then is the bound one. `owners`: recovery's connection to each member,
+    /// null for one that this process cannot write. If false, the caller keeps
+    /// the error, as for `failed`.
+    stores: ?*const fn (context: *anyopaque, conn: *Conn, owners: *const [max_members]?*c.sqlite3) bool = null,
 
     /// `failed`: the caller could not read the set again, for want of a file
     /// descriptor for example. That says nothing about the set, and the caller
@@ -4838,6 +4931,9 @@ pub const Conn = struct {
     /// for `unrecorded`: a refused open changes no record (#894).
     record_due: u32 = 0,
     rows_unread: bool = false,
+    /// The first store that main's WAL lists at another path than its file,
+    /// where nothing is: recovery refuses the set, unless it drops that commit.
+    relisted: ?usize = null,
     /// Main keeps the source history: a commit of its WAL may be in there.
     archives: bool = false,
     /// Slots a dead bind's pending key lists whose store another set claimed
@@ -5588,7 +5684,7 @@ pub const Conn = struct {
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
         const fd = os.open(wal, .{}) catch |err| return if (err == error.NotFound) .{} else error.Io;
         defer os.close(fd);
-        return walTail(fd, saved, num, mask);
+        return walTail(fd, whole_wal, saved, num, mask);
     }
 
     fn releaseGate(conn: *Conn) void {
@@ -7291,7 +7387,7 @@ pub const Conn = struct {
         const peek = conn.peek orelse return error.ProtocolViolation;
         const state = try protect.inspect(path);
         out.* = .{
-            .frames = @max(state.wal_size orelse 0, state.hidden_size orelse 0) > wal_header_size,
+            .frames = @min(@max(state.wal_size orelse 0, state.hidden_size orelse 0), Cuts.end(path)) > wal_header_size,
             .protected = state.protected,
         };
         var owner: ?*c.sqlite3 = null;
@@ -7781,12 +7877,17 @@ pub const Conn = struct {
                 if (std.mem.eql(u8, conn.paths[s], path)) continue;
                 conn.log("slot {d}: main's file lists {s}, its WAL {s}", .{ s, conn.paths[s], path });
                 // A standby's rows name the source's files.
-                if (!conn.replica and std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?) and !fault.mutated("relisted-unnamed")) {
-                    relisted.set(conn.schemas[s]);
-                    relisted_from.set(conn.paths[s]);
-                    relisted_to.set(path);
-                }
-                return error.ProtocolViolation;
+                if (conn.replica or !std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?)) return error.ProtocolViolation;
+                // The store is back at the old path. If the commit that has
+                // the new one is torn, recovery drops it, and the old path
+                // counts again. A file at the new path may be the store's own,
+                // which has the commit.
+                const gone = if (os.fileId(path.ptr)) |_| false else |err| err == error.NotFound;
+                const refuse = !gone or conn.relocation != null and conn.lost == null or fault.mutated("relisted-refused-early");
+                if (refuse or conn.relisted == null) relisted_to.set(path);
+                if (refuse) return conn.refuseRelisted(s);
+                if (conn.relisted == null) conn.relisted = s;
+                continue;
             }
             const file = fileId(path.ptr);
             var head: ?ShmHead = null;
@@ -7848,6 +7949,16 @@ pub const Conn = struct {
                 conn.shm_heads[s] = head orelse readShmHead(conn.paths[s]);
             }
         }
+    }
+
+    /// Main lists the store of slot `s` at `relisted_to`, but it is at the
+    /// path that main's database file has.
+    fn refuseRelisted(conn: *Conn, s: usize) Error {
+        if (!fault.mutated("relisted-unnamed")) {
+            relisted.set(conn.schemas[s]);
+            relisted_from.set(conn.paths[s]);
+        }
+        return error.ProtocolViolation;
     }
 
     /// The members that main, read through its WAL, no longer lists: their
@@ -8257,6 +8368,16 @@ pub const Conn = struct {
         }
     }
 
+    /// After `acceptedSaved`, once main has the new paths, with the set still
+    /// held alone: from here on, another file in the place of one of the taken
+    /// stores is seen, also after a death (#930).
+    pub fn acceptedStamped(conn: *Conn) void {
+        if (fault.mutated("live-accepted-unstamped")) return;
+        for (0..max_members) |i| {
+            if (conn.changed & slotBit(i) != 0 and conn.has(i)) conn.liveSynced(i);
+        }
+    }
+
     /// Write `-cwal-snap`'s mapping to the disk.
     fn syncSnap(conn: *Conn) Error!void {
         if (fault.shouldFail("sync-snap")) return error.Io;
@@ -8270,22 +8391,27 @@ pub const Conn = struct {
     /// if a member of its mask has an older newest marker (`<`); it is then
     /// dropped from the members whose newest commit it is. A dead or failed
     /// commit's members were fenced, so nothing committed on them after it.
-    /// Checks every member before truncating any, so that a refusal leaves
-    /// the set as the crash left it, without what an earlier pass dropped.
-    /// Repeated until nothing is torn. The commit under a dropped one is as a
+    /// Repeated until nothing is torn, and only then are the WALs cut
+    /// (`Cuts`), so that a refusal leaves the set as the crash left it. The commit under a dropped one is as a
     /// rule whole: its members were not fenced when the newer one began. But
     /// the removal of a lost store (`Lost`) can follow a commit that the store
     /// lacks (#630), and a dead bind can hide that the store has another set
     /// (#710). Once such a commit of main is dropped, main's list has the
     /// store again. A pass takes back only what a member lacks: dropping a
     /// member's newest commit never puts its marker under a commit it has.
-    /// So a crash between two passes changes nothing: each one is what the
-    /// next open would do. Idempotent, so a crash during recovery leaves it to
+    /// So a crash between two cuts changes nothing: the next open finds the
+    /// rest of them. Idempotent, so a crash during recovery leaves it to
     /// be run again. Returns the newest marker number found.
     fn recover(conn: *Conn, clean: bool) Error!u64 {
         var max_txn: u64 = 0;
         var began_clean = clean;
-        while (try conn.recoverOnce(began_clean, &max_txn)) {
+        var cuts: Cuts = .{};
+        defer cuts.clear();
+        // Another set's recovery can run inside this one (`shares`).
+        const outer = Cuts.current;
+        Cuts.current = &cuts;
+        defer Cuts.current = outer;
+        while (try conn.recoverOnce(began_clean, &cuts, &max_txn)) {
             test_delay.pause("recover-again");
             test_delay.hit("recover-again");
             began_clean = false;
@@ -8294,10 +8420,12 @@ pub const Conn = struct {
         return max_txn;
     }
 
-    /// Whether it dropped a commit, so that the members must be listed and
-    /// checked again. `clean`: the set was closed cleanly (`began_clean`).
-    fn recoverOnce(conn: *Conn, clean: bool, max_txn: *u64) Error!bool {
+    /// Whether it added a commit to `cuts`, so that the members must be listed
+    /// and checked again without it. If it finds none, it makes the cuts.
+    /// `clean`: the set was closed cleanly (`began_clean`).
+    fn recoverOnce(conn: *Conn, clean: bool, cuts: *Cuts, max_txn: *u64) Error!bool {
         conn.taken = 0;
+        conn.relisted = null;
         fault.event("recover-begin");
         test_delay.pause("recover-begin");
         test_delay.hit("recover-begin");
@@ -8328,7 +8456,7 @@ pub const Conn = struct {
         // checkpointed changes the member's stamp. The page's counter, of the
         // current layout, is past every marker number, so `recoverAlone`
         // needs no maximum from the members.
-        if (conn.relocation) |r| if (!conn.recovery_cut) {
+        if (conn.relocation) |r| if (cuts.list.items.len == 0 and !conn.recovery_cut) {
             r.unchanged = if (clean) conn.sameContent(&conn.snap.?.stamps) else 0;
         };
         last_recovery_read_markers = conn.relocation != null or conn.lost != null or conn.owned_elsewhere != 0 or !(clean and !conn.anyWalFrames() and conn.membersUnchanged(&conn.snap.?.stamps));
@@ -8454,12 +8582,12 @@ pub const Conn = struct {
                         recovery_unopened = @intCast(i);
                         return conn.refuseRecovery("no WAL", n);
                     };
-                    const last = walLastCommit(fds[i], markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
+                    const last = walLastCommit(fds[i], Cuts.end(wal), markers[i].root) orelse return conn.refuseRecovery("no commit in WAL", n);
                     // A commit from outside the protocol on top of the torn
                     // one: that one is not the last, and dropping it would
                     // delete the other. One that writes every page (VACUUM)
                     // writes the marker's root page too, with its number.
-                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], null, n, mask)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
+                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
                     // A torn commit is never checkpointed: its members are
                     // fenced. A connection outside the protocol may have
                     // checkpointed it, and may then have written a commit of
@@ -8502,21 +8630,54 @@ pub const Conn = struct {
             l.refused = true;
             return conn.refuseRecovery("a lost store is not bound", max_txn.*);
         };
-        if (again) conn.recovery_cut = true;
+        const only_under_main = fds[0] < 0 and fault.mutated("recovered-under-main-only");
+        for (&fds, 0..) |*fd, i| {
+            if (fd.* < 0) continue;
+            try cuts.add(conn.paths[i], fd.*, keep[i]);
+            fd.* = -1;
+        }
+        const next = again and !only_under_main and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");
+        if (!next) if (conn.relisted) |s| return conn.refuseRelisted(s);
+        // Test mutation: each pass cuts what it found, as before #930.
+        if (next and !fault.mutated("cut-each-pass")) return true;
+        if (!next and cuts.list.items.len != 0 and !fault.mutated("cut-before-check")) try conn.requireBound(members, &markers, &owners);
+        try conn.cutAll(cuts, if (owning) &owners else null);
+        return next;
+    }
+
+    /// Refuse a set with a file that is not the bound store: the open would do
+    /// it after recovery, and the commits that this file lacks would be gone.
+    fn requireBound(conn: *Conn, members: u32, markers: *const [max_members]Marker, owners: *const [max_members]?*c.sqlite3) Error!void {
+        if (conn.require_markers) for (markers, 0..) |marker, i| {
+            if (members & slotBit(i) != 0 and marker.root == 0) return conn.refuseRecovery("a member has no marker", 0);
+        };
+        const current = conn.current orelse return;
+        const check = current.stores orelse return;
+        if (!check(current.context, conn, owners)) return error.Io;
+    }
+
+    /// Drop the commits of `cuts`, in the order in which they were found, so
+    /// that a death in between leaves the next open the rest of them.
+    fn cutAll(conn: *Conn, cuts: *Cuts, owners: ?*const [max_members]?*c.sqlite3) Error!void {
+        for (cuts.list.items) |*cut| {
+            const owned = for (0..max_members) |i| {
+                if (conn.has(i) and std.mem.eql(u8, conn.paths[i], cut.path)) break if (owners) |o| o[i] != null else true;
+            } else false;
+            if (owned and cut.asChecked() or fault.mutated("cut-unchecked")) continue;
+            conn.log("recover {s}: used by another program meanwhile", .{cut.path});
+            return error.Busy;
+        }
         test_delay.pause("recover-truncate");
         test_delay.hit("recover-truncate");
-        for (0..max_members) |i| {
-            if (!conn.has(i) or fds[i] < 0) continue;
-            var buf: [1100]u8 = undefined;
-            const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-            try truncateDurably(fds[i], wal, keep[i], "recover");
+        if (cuts.list.items.len != 0) conn.recovery_cut = true;
+        for (cuts.list.items) |*cut| {
+            try truncateDurably(cut.fd, cut.wal, cut.keep, "recover");
+            recovery_dropped = true;
         }
-        if (again) recovery_dropped = true;
+        cuts.clear();
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
-        try conn.resetShms(if (owning) &owners else null);
-        if (fds[0] < 0 and fault.mutated("recovered-under-main-only")) return false;
-        return again and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");
+        try conn.resetShms(owners);
     }
 
     /// Whether a bind of another set put the marker of member `i` back to 0
@@ -8555,7 +8716,7 @@ pub const Conn = struct {
         // list says whose it is.
         try conn.addWalListed(&owners);
         if (fault.mutated("reset-without-record")) conn.unrecorded = conn.present & ~@as(u32, 1);
-        if (conn.unrecorded == 0) return;
+        if (conn.unrecorded == 0 or conn.relisted != null) return;
         const stamps = &conn.snap.?.stamps;
         if (!fault.mutated("reset-unclean")) for (0..max_members) |i| {
             if (!conn.has(i) or conn.unrecorded & slotBit(i) != 0) continue;
@@ -8765,10 +8926,10 @@ pub const Conn = struct {
     pub fn walHoldsCommits(wal: [:0]const u8) bool {
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
-        if ((fileSize(fd) orelse return true) <= wal_header_size) return false;
+        if (@min(fileSize(fd) orelse return true, Cuts.end(wal)) <= wal_header_size) return false;
         if (fault.mutated("leftovers-as-commits")) return true;
         var unread = false;
-        return walScan(fd, 1, &unread) != null or unread;
+        return walScan(fd, Cuts.end(wal), 1, &unread) != null or unread;
     }
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
@@ -8783,7 +8944,7 @@ pub const Conn = struct {
         const fd = os.open(wal, .{}) catch |err| return err != error.NotFound;
         defer os.close(fd);
         const size = fileSize(fd) orelse return true;
-        return size > wal_header_size;
+        return @min(size, Cuts.end(wal)) > wal_header_size;
     }
 
     fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {

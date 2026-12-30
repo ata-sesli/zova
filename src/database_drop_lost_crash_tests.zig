@@ -990,8 +990,9 @@ fn moveFiles(set: *Set, comptime name: []const u8, away: bool) !void {
     if (away) try deleteAny(set, name ++ ".zova-shm");
 }
 
-/// A call after the dead removal of an `Under`, which it rolls back before it
-/// is refused, unless it is a relocation, which rolls nothing back.
+/// A call after the dead removal of an `Under`. Recovery rolls that back, but
+/// not if it refuses the call itself (#930), and a relocation rolls nothing
+/// back.
 const Refused = enum {
     /// Another lost store: `fresh` is lost as well.
     unnamed,
@@ -1004,6 +1005,10 @@ const Refused = enum {
     /// `fresh` came back changed.
     relocation,
     open,
+
+    fn rollsBack(self: Refused) bool {
+        return self == .undecidable or self == .in_the_way;
+    }
 
     fn run(self: Refused, set: *Set) !void {
         const fresh: zova.LostStore = .{ .kind = .vector, .name = "fresh" };
@@ -1051,11 +1056,11 @@ const Refused = enum {
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             errdefer std.debug.print("detail: {s}\n", .{detail});
             const told = std.mem.indexOf(u8, detail, "a commit that a crash had interrupted was rolled back, and nothing else was changed") != null;
-            try testing.expectEqual(mutation.len == 0 and self != .relocation, told);
+            try testing.expectEqual(mutation.len == 0 and self.rollsBack(), told);
             try testing.expectEqual(!told, std.mem.indexOf(u8, detail, "nothing was changed") != null);
         }
         // The next refusal has nothing left to roll back.
-        if (self == .undecidable or self == .in_the_way) {
+        if (self.rollsBack()) {
             try testing.expectError(err, self.run(&set));
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             errdefer std.debug.print("second detail: {s}\n", .{detail});
@@ -1076,7 +1081,7 @@ test "a call that is refused after it rolled a dead removal back says so" {
 
 test "mutation rollback-untold: a refusal that claims that nothing was changed is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Refused{ .undecidable, .open }) |refused| try refused.expect("rollback-untold");
+    for ([_]Refused{ .undecidable, .in_the_way }) |refused| try refused.expect("rollback-untold");
 }
 
 test "a commit under a dead removal: whole or absent when the removal is killed again at any event that changes a file" {
@@ -1938,6 +1943,14 @@ test "a removal that resolves prepared transactions, killed at any event that ch
     if (!cwal_set.available) return error.SkipZigTest;
     var crash: Crash = .{ .files = true };
     try sweepListed(&crash);
+}
+
+test "mutation relisted-refused-early: a dead removal that keeps a store that was put back out of its set is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "relisted-refused-early";
+    defer cwal.fault.mutate = "";
+    var crash: Crash = .{ .files = true };
+    try testing.expectError(error.CommitSetNeedsRepair, sweepListed(&crash));
 }
 
 test "a removal that resolves prepared transactions and that a power loss ends: all of it or nothing" {

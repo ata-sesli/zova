@@ -857,6 +857,30 @@ const Unlocked = struct {
         return if (same) .same else .changed;
     }
 
+    /// `cwal.Current.stores` (#930). An open checks the same once more when
+    /// SQL sees the stores.
+    fn stores(context: *anyopaque, conn: *Conn, owners: *const [cwal.max_members]?*sqlite.c.sqlite3) bool {
+        const self: *Unlocked = @ptrCast(@alignCast(context));
+        checkStores(conn, owners) catch |err| {
+            self.failed = err;
+            return false;
+        };
+        return true;
+    }
+
+    fn checkStores(conn: *Conn, owners: *const [cwal.max_members]?*sqlite.c.sqlite3) Error!void {
+        // The connections stay the engine's.
+        var main: sqlite.Database = .{ .handle = owners[0] orelse return };
+        var rows = try bound_stores.loadBoundStoreRows(allocator, &main);
+        defer rows.deinit(allocator);
+        for (rows.items) |*row| {
+            if (!conn.has(row.slot)) continue;
+            var store: sqlite.Database = if (owners[row.slot]) |owner| .{ .handle = owner } else try openQuietly(conn.paths[row.slot]);
+            defer if (owners[row.slot] == null) store.deinit();
+            try bound_stores.validateStoreAlone(&store, row, conn.paths[row.slot]);
+        }
+    }
+
     fn unchanged(self: *const Unlocked) Error!bool {
         try failReading("open-check-");
         // A standby's members are its applier's (`standbyListMoved`), until
@@ -1163,7 +1187,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             .missing = members.missing,
             .relocation = if (relocation) |r| &r.engine else null,
             .lost = if (drop) |d| &d.engine else null,
-            .current = .{ .context = &unlocked, .check = Unlocked.current },
+            .current = .{ .context = &unlocked, .check = Unlocked.current, .stores = if (is_standby) null else Unlocked.stores },
             .peek = if (is_standby) null else peekStore,
             .shares = if (is_standby) null else sharesStore,
             .rows_unread = members.rows_unread,
@@ -3276,6 +3300,15 @@ pub fn finishUnbind(conn: *Conn, slot: u8) void {
         _ = cwal.missing.take();
     };
     if (conn.has(slot)) conn.detachMember(slot, .until_checkpoint) catch {};
+}
+
+/// The bind of `slot` is committed: copy it into the store's file, which so
+/// gets a stamp (`SnapPage.live`). Without one, a store file that another one
+/// replaces would not be seen after a crash (#930). If the checkpoint fails,
+/// the next one of the store gives the stamp.
+pub fn checkpointBound(conn: *Conn, slot: u8) void {
+    if (!available) unreachable;
+    if (!mutated("bind-unstamped")) _ = conn.checkpointMember(slot) catch false;
 }
 
 /// FULL-checkpoint main, polling up to the busy timeout; false if it could

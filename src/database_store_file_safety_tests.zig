@@ -2854,7 +2854,9 @@ test "#631 an older store that was accepted stays accepted if the relocation die
         errdefer std.debug.print("#631 killed at '{s}'\n", .{kill});
         try acceptedAndDied("", kill);
     }
-    try testing.expectError(error.CommitSetNeedsRepair, acceptedAndDied("live-accepted-kept", "relocate-committed"));
+    // The accepted file's own stamp, which comes next, replaces it too.
+    try acceptedAndDied("live-accepted-kept", "relocate-committed");
+    try testing.expectError(error.CommitSetNeedsRepair, acceptedAndDied("live-accepted-kept,live-accepted-unstamped", "relocate-committed"));
 }
 
 /// Child: a replication source that dies with a commit.
@@ -3363,11 +3365,14 @@ test "#631 mutation live-departed-early: a torn unbind lets an older copy in" {
 
 test "#631 mutation live-leaving-passed: a torn unbind hides the older copy until a commit is lost" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // Each of the two rules is enough alone: the pass that ends after the torn
-    // unbind, and that a store which main no longer lists is no member (#895).
-    _ = try olderAfterUnbind(false, "live-leaving-passed");
-    _ = try olderAfterUnbind(false, "unlisted-counted");
-    if (olderAfterUnbind(false, "live-leaving-passed,unlisted-counted")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
+    // Each of three rules is enough alone: the pass that ends after the torn
+    // unbind, that a store which main no longer lists is no member (#895), and
+    // that nothing is cut before the whole set is checked (#930).
+    const three = [_][]const u8{ "live-leaving-passed", "unlisted-counted", "cut-each-pass" };
+    inline for (0..three.len) |rule| {
+        _ = try olderAfterUnbind(false, three[(rule + 1) % 3] ++ "," ++ three[(rule + 2) % 3]);
+    }
+    if (olderAfterUnbind(false, three[0] ++ "," ++ three[1] ++ "," ++ three[2])) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
 }
 
 /// The older copy is accepted after an open without the store.

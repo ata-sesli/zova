@@ -571,6 +571,7 @@ pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Reloc
         return err;
     };
     conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+    conn.acceptedStamped();
     cwal_set.hit("relocate-committed");
     _ = conn.checkpointMember(0) catch false;
     cwal_set.hit("relocate-checkpointed");

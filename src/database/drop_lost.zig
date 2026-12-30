@@ -235,6 +235,9 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
         try db.commit();
     }
     conn.lostRemoved();
+    // Not before the commit: a death would leave the stamps of the new files
+    // for stores that main still has at the old paths.
+    if (relocation != null) conn.acceptedStamped();
     cwal_set.hit("drop-durable");
     // The stores are removed. What follows also happens at the next open or
     // checkpoint, so a failure is not the caller's.

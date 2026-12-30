@@ -399,8 +399,8 @@ fails with `InvalidArgument`.
 An older copy of a store file, from a file backup for example, has the right
 identity, and nothing in the main file says which commits the store had. Zova
 therefore records the size and the modification time of each file in
-`<main>-cwal-snap`, at each checkpoint of the file and when the last handle of
-the set closes. The first open after that, also after a process that had the
+`<main>-cwal-snap`, at each checkpoint of the file, at the end of a bind and of a
+relocation, and when the last handle of the set closes. The first open after that, also after a process that had the
 set open was killed, fails with `CommitSetNeedsRepair`, names the store and
 changes nothing if the main file is as Zova left it, and the store's file has
 another size or modification time. That also happens when another program
@@ -427,7 +427,15 @@ changes nothing. If the relocation is killed, repeat it.
 
 The check stays until the store is back: an open or a command that fails
 because the file is missing or cannot be used, such as `zova doctor`, does not
-end it.
+end it. One case has no check: a process was killed or the power failed while a
+checkpoint wrote to the store's file, and the file was replaced before the next
+open. Nothing shows then how Zova left the file.
+
+An open after a crash drops a cross-file commit that one of the files lacks. It
+does so only once it knows that the set opens without that commit. If it is
+refused because the file at a store's path is not the store, or lacks what the
+set needs, every commit stays in its WAL: put the store's own file back, together
+with its WAL, and all of them are there again.
 
 If the changed file has a WAL with commits beside it (`<store>-wal`, or
 `<store>-zwal` with replication), at its recorded path or at a new one, the
