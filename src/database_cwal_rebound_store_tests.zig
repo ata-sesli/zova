@@ -28,9 +28,12 @@ const Files = struct {
     q: [:0]const u8,
     /// Where `p` is moved to.
     away: [:0]const u8,
+    /// Where main's objects are split into.
+    objects: [:0]const u8,
 
     /// Of the attached file `path`: its bit in an acknowledgement.
     fn bit(files: Files, path: []const u8) u8 {
+        if (std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(files.objects))) return 8;
         return if (std.mem.eql(u8, std.fs.path.basename(path), std.fs.path.basename(files.q))) 4 else 2;
     }
 };
@@ -39,7 +42,7 @@ const Files = struct {
 /// prepared, or a step that failed.
 const Note = extern struct {
     kind: enum(u8) { committed, prepared, forgotten, failed, ended },
-    /// The files that the transaction wrote: 1 main, 2 `p`, 4 `q`.
+    /// The files that the transaction wrote: 1 main, 2 `p`, 4 `q`, 8 `objects`.
     files: u8 = 0,
     id: u16 = 0,
     step: u8 = 0,
@@ -101,11 +104,13 @@ fn onPoint(name: []const u8) void {
 /// A process: its steps, then its death. The first step that needs one opens
 /// the set.
 ///   r e  open a second handle with a query that stays open; end both
+///   l    close the second handle, and leave its query open
 ///   B U  bind `p` as the default vector store; unbind that store
 ///   Y    bind `q` as the default vector store
 ///   N M  bind `p` as the vector store "nn"; unbind that store
 ///   Q X  bind `q` as the vector store "qq"; unbind that store
 ///   S    split main's own vectors into `p`, which must not exist
+///   A    split main's own objects into `objects`
 ///   W P  commit, or prepare, a transaction in main and every store
 ///   T    commit every prepared transaction
 ///   g G  checkpoint the stores; checkpoint everything
@@ -134,7 +139,7 @@ fn process(files: Files, steps: []const u8, first_id: u16, timeout: u32) !void {
     var it = std.mem.tokenizeScalar(u8, steps, ' ');
     while (it.next()) |step| {
         const result: anyerror!void = run: {
-            if (!open and std.mem.indexOfScalar(u8, "UBYNMQXSWPTEgGZ", step[0]) != null) {
+            if (!open and std.mem.indexOfScalar(u8, "UBYNMQXSAWPTEgGZ", step[0]) != null) {
                 a = Database.openWithOptions(set, .{ .busy_timeout_ms = timeout }) catch |err| break :run err;
                 open = true;
             }
@@ -144,6 +149,7 @@ fn process(files: Files, steps: []const u8, first_id: u16, timeout: u32) !void {
                     query = b.sqlite_db.prepare("select id from t") catch |err| break :run err;
                     _ = query.step() catch |err| break :run err;
                 },
+                'l' => b.deinit(),
                 'e' => {
                     query.deinit();
                     b.deinit();
@@ -158,6 +164,10 @@ fn process(files: Files, steps: []const u8, first_id: u16, timeout: u32) !void {
                 'S' => {
                     _ = a.splitVectorStore(files.p) catch |err| break :run err;
                     break :run a.sqlite_db.exec("create table vector_store.t2(id integer primary key)");
+                },
+                'A' => {
+                    _ = a.splitObjectStore(files.objects) catch |err| break :run err;
+                    break :run a.sqlite_db.exec("create table object_store.t2(id integer primary key)");
                 },
                 'W', 'P' => {
                     const written = write(arena, files, &a, id, step[0] == 'P') catch |err| break :run err;
@@ -343,6 +353,8 @@ const Look = enum {
 
 const Case = struct {
     processes: []const []const u8,
+    /// Main never had a store before the first process.
+    bare: bool = false,
     look: Look = .writer,
     /// The steps that fail, as `Told.failed` lists them; null: any.
     failed: ?[]const u8 = "",
@@ -367,8 +379,9 @@ const Case = struct {
             .p = try d.path("p.zova"),
             .q = try d.path("q.zova"),
             .away = try d.path("away.zova"),
+            .objects = try d.path("objects.zova"),
         };
-        try create(files);
+        try if (case.bare) createBare(files) else create(files);
         var told: Told = .{};
         defer told.deinit();
         var live: ?Database = if (case.look == .live) try Database.open(files.main) else null;
@@ -477,6 +490,24 @@ const Case = struct {
         }
         try db.sqlite_db.exec("create table t(id integer primary key); insert into t values (0)");
         try db.unbindNamedStore(.vector, "qq");
+    }
+
+    /// As `create`, with a main file that never had a store.
+    fn createBare(files: Files) !void {
+        try create(files);
+        {
+            var db = try Database.open(files.main);
+            defer db.deinit();
+            try db.unbindVectorStore();
+        }
+        for (suffixes) |suffix| {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ files.main, suffix });
+            std.Io.Dir.cwd().deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+        }
+        var db = try Database.create(files.main);
+        defer db.deinit();
+        try db.sqlite_db.exec("create table t(id integer primary key); insert into t values (0)");
     }
 
     fn print(case: Case) void {
@@ -764,6 +795,10 @@ test "#895 prepared transactions and splits beside a store that was unbound and 
 /// and with every single one: it can then list a store in two slots or in
 /// none, or two stores under one name.
 fn everyHalfCheckpoint(before: [2][]const u8) !void {
+    return everyHalfCheckpointOf(false, before);
+}
+
+fn everyHalfCheckpointOf(bare: bool, before: [2][]const u8) !void {
     var bad = false;
     for ([_]u8{ 'h', 'H' }) |how| {
         var n: usize = 1;
@@ -771,7 +806,7 @@ fn everyHalfCheckpoint(before: [2][]const u8) !void {
             var buf: [8]u8 = undefined;
             const half = try std.fmt.bufPrint(&buf, "{c}{d}", .{ how, n });
             var told_end = false;
-            runAll(&.{.{ .processes = &.{ before[0], before[1], half }, .last_page = &told_end }}) catch {
+            runAll(&.{.{ .processes = &.{ before[0], before[1], half }, .bare = bare, .last_page = &told_end }}) catch {
                 bad = true;
             };
             if (told_end) break;
@@ -852,4 +887,125 @@ test "#895 mutation unlisted-lacks: a commit is lost that only a store of a torn
 
 test "#895 mutation unlisted-attached: two stores of one name are attached" {
     try found("unlisted-attached", error.SqliteError, &.{ "W r U", "r Y W" });
+}
+
+// While a query is open, a checkpoint can copy the page that names main's
+// store table and not the table's own page, which then has old content in
+// main's file that is no store row.
+test "#908 a store unbound or bound beside an open query, after the first bind was" {
+    const first = [_][]const u8{ "W r B W", "W r B" };
+    const second = [_][]const u8{ "r U", "r U C", "r U W", "r Q W", "r A W" };
+    var cases: [2 * second.len + 12]Case = undefined;
+    var processes: [2 * second.len][2][]const u8 = undefined;
+    for (0..2 * second.len) |i| {
+        processes[i] = .{ first[i / second.len], second[i % second.len] };
+        cases[i] = .{ .processes = &processes[i], .bare = true, .look = if (i % 2 == 0) .writer else .reader };
+    }
+    cases[2 * second.len ..].* = .{
+        // An open beside the handle that unbound the store.
+        .{ .processes = &.{ "W r B W", "r U r" }, .bare = true },
+        .{ .processes = &.{ "W r B W", "r U" }, .bare = true, .look = .live },
+        // Closed, with the query ended and with it left open.
+        .{ .processes = &.{ "W r Q e C", "r X e C" }, .bare = true },
+        .{ .processes = &.{ "W r Q l C", "r X l C" }, .bare = true },
+        .{ .processes = &.{ "W r Q C l", "r X C l" }, .bare = true, .look = .reader },
+        .{ .processes = &.{ "W r B W", "r U W", "r B W" }, .bare = true },
+        .{ .processes = &.{ "W r B W", "r U W", "r N W", "r M W" }, .bare = true },
+        .{ .processes = &.{ "W r B W", "r U W", "r A Y W" }, .bare = true },
+        .{ .processes = &.{ "W r B W", "r kunbind-gate/hdr-m0 U" }, .bare = true, .failed = null },
+        .{ .processes = &.{ "W r B W", "r kunbind-gate/write-m1 U" }, .bare = true, .failed = null },
+        .{ .processes = &.{ "W r B W", "r k/bind-pending Q" }, .bare = true, .failed = null },
+        .{ .processes = &.{ "d W r S W", "r U W", "r Y W" }, .bare = true },
+    };
+    try runAll(&cases);
+}
+
+test "#908 a checkpoint of main that died halfway, after the first bind and an unbind" {
+    try everyHalfCheckpointOf(true, .{ "W r B W", "r U W" });
+}
+
+test "#908 a checkpoint of main that died halfway, after the first two binds" {
+    try everyHalfCheckpointOf(true, .{ "W r B W", "r Q W" });
+}
+
+test "#908 mutation stale-rows-refused: main's old page is taken for a damaged list" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case: Case = .{ .processes = &.{ "W r B W", "r U" }, .bare = true, .mutation = "stale-rows-refused" };
+    try testing.expectError(error.BoundStoreInvalid, case.run());
+}
+
+/// Statements that make a row of main's store table, or the key of a bind,
+/// one that Zova never writes.
+const damages = [_][:0]const u8{
+    "update _zova_bound_stores set slot = 0",
+    "update _zova_bound_stores set slot = 40",
+    "update _zova_bound_stores set slot = 'x'",
+    "update _zova_bound_stores set role = 'x'",
+    "update _zova_bound_stores set name = 'Not a name'",
+    "update _zova_bound_stores set name = printf('%0200d', 1)",
+    "update _zova_bound_stores set path = 'store.txt'",
+    "update _zova_bound_stores set path = 'gone.zova'",
+    "update _zova_bound_stores set store_id = 'x'",
+    "update _zova_bound_stores set bound_set_id = 'x'",
+    "insert into _zova_meta (key, value) values ('cwal_pending_bind', 'x')",
+};
+
+const Where = enum { file, file_and_wal, wal, healed_in_wal };
+
+/// Make a set, damage it with `damage`, and open it with `mutation`: the
+/// error, or null.
+fn openDamaged(damage: [:0]const u8, where: Where, read_only: bool, mutation: []const u8) !?anyerror {
+    var d = membership.Dir.init();
+    defer d.deinit();
+    const main = try d.path("m.zova");
+    try membership.createSet(main, try d.path("p.zova"));
+    {
+        var raw = try sqlite.Database.open(main);
+        defer raw.deinit();
+        _ = sqlite.c.sqlite3_db_config(raw.handle, sqlite.c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        try raw.exec("pragma ignore_check_constraints = on; pragma wal_checkpoint(truncate); create table before_damage as select * from _zova_bound_stores");
+        if (where != .wal) try raw.exec("pragma wal_checkpoint(truncate)");
+        try raw.exec(damage);
+        if (where != .wal) try raw.exec("pragma wal_checkpoint(truncate)");
+        switch (where) {
+            .file, .wal => {},
+            .file_and_wal => try raw.exec("create table later(x)"),
+            .healed_in_wal => try raw.exec("begin; delete from _zova_bound_stores; insert into _zova_bound_stores select * from before_damage; delete from _zova_meta where key = 'cwal_pending_bind'; commit"),
+        }
+    }
+    const outside = cwal.fault.mutate;
+    defer cwal.fault.mutate = outside;
+    cwal.fault.mutate = mutation;
+    var db = Database.openWithOptions(main, .{ .read_only = read_only }) catch |err| return @as(?anyerror, err);
+    defer db.deinit();
+    var stores = try db.listStores(gpa);
+    defer stores.deinit(gpa);
+    try testing.expectEqual(1, stores.items.len);
+    return null;
+}
+
+test "#908 a damaged store list is refused as before" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var bad: usize = 0;
+    for (damages) |damage| for (std.enums.values(Where)) |where| for ([_]bool{ false, true }) |read_only| {
+        // An old page cannot be a whole row with a path that Zova refuses.
+        const healed = where == .healed_in_wal and std.mem.find(u8, damage, "store.txt") == null;
+        const now = try openDamaged(damage, where, read_only, "");
+        const before = if (healed) null else try openDamaged(damage, where, read_only, "stale-rows-refused,rows-by-index");
+        const same = if (now) |a| if (before) |b| a == b else false else before == null;
+        if (same) continue;
+        bad += 1;
+        std.debug.print("{s}, {t}, read-only {}: {t}, not {t}\n", .{ damage, where, read_only, now orelse error.Opened, before orelse error.Opened });
+    };
+    try testing.expectEqual(0, bad);
+}
+
+test "#908 mutation damaged-list-stale: a damaged list is taken for main's old page" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var missed: usize = 0;
+    for (damages) |damage| {
+        const err = try openDamaged(damage, .file, false, "damaged-list-stale");
+        if (err == null or err.? != (try openDamaged(damage, .file, false, "")) orelse error.Opened) missed += 1;
+    }
+    try testing.expect(missed > 0);
 }

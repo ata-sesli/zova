@@ -3433,14 +3433,16 @@ fn noneAttemptedPast(head: ?ShmHead, wal_fd: c_int, keep: i64) bool {
 /// A member's commit marker as SQLite sees the file (database plus valid
 /// WAL frames). Opened through this VFS without a connection id, so the
 /// power-loss model applies but no protocol hook runs; the connection does
-/// not checkpoint on close.
-fn readMarker(path: [:0]const u8) Error!Marker {
+/// not checkpoint on close. Busy if another connection holds the file for
+/// longer than `wait_ms`, as for `ownMember`.
+fn readMarker(path: [:0]const u8, wait_ms: c_int) Error!Marker {
     var db: ?*c.sqlite3 = null;
     defer if (db) |d| {
         _ = c.sqlite3_close(d);
     };
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+    _ = c.sqlite3_busy_timeout(db, wait_ms);
     return markerOf(db);
 }
 
@@ -3771,16 +3773,35 @@ fn lowerPageUncopied(db: ?*c.sqlite3_file, path: [:0]const u8, wal_fd: c_int, en
     return false;
 }
 
+/// Whether the statement that `db` just failed to prepare failed because its
+/// table does not exist or the file is no database. Any other failure, a read
+/// error or low memory, says nothing about what the file holds (#900).
+pub fn lacksTable(db: ?*c.sqlite3) bool {
+    return switch (c.sqlite3_errcode(db) & 0xff) {
+        c.SQLITE_ERROR => std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table"),
+        c.SQLITE_NOTADB => true,
+        else => false,
+    };
+}
+
 pub fn markerOf(db: ?*c.sqlite3) Error!Marker {
     var stmt: ?*c.sqlite3_stmt = null;
-    // No table yet: no cross-file commit has happened.
-    if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) return .{};
+    if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) {
+        // No table yet: no cross-file commit has happened. A marker that
+        // could not be read is not that: recovery would take the member for
+        // one that lacks the commit, and drop the commit everywhere (#900).
+        return if (lacksTable(db) or fault.mutated("unread-marker-none")) .{} else markerUnread(db);
+    }
     defer _ = c.sqlite3_finalize(stmt);
     return switch (c.sqlite3_step(stmt)) {
         c.SQLITE_ROW => .{ .txn = @intCast(c.sqlite3_column_int64(stmt, 0)), .mask = @intCast(c.sqlite3_column_int64(stmt, 1)), .root = @intCast(c.sqlite3_column_int64(stmt, 2)) },
         c.SQLITE_DONE => .{},
-        else => error.Sqlite,
+        else => markerUnread(db),
     };
+}
+
+fn markerUnread(db: ?*c.sqlite3) Error {
+    return if (c.sqlite3_errcode(db) & 0xff == c.SQLITE_BUSY) error.Busy else error.Sqlite;
 }
 
 // ---------------------------------------------------------------------------
@@ -4440,9 +4461,9 @@ pub const PeekFn = *const fn (path: [:0]const u8, owner: ?*c.sqlite3, out: *Peek
 pub const SharesFn = *const fn (conn: *Conn, path: [:0]const u8, binding: ?*const BindingId, other: [:0]const u8) Error!bool;
 
 /// Read the 32-byte id of the store at slot `s` (never main) into `out`, in
-/// `conn`'s open transaction; false when it is missing or unreadable
-/// (`Options.store_id`, #407).
-pub const StoreIdFn = *const fn (conn: *Conn, s: usize, out: *[32]u8) bool;
+/// `conn`'s open transaction; false when it is missing or invalid, an error
+/// when it could not be read (`Options.store_id`, #407, #890).
+pub const StoreIdFn = *const fn (conn: *Conn, s: usize, out: *[32]u8) Error!bool;
 
 /// ZPREP v1 store identity (#407): BLAKE3 in key-derivation mode with the
 /// context string `store_identity_context`, over the 32-byte store id
@@ -4903,7 +4924,6 @@ pub const Conn = struct {
     /// was open; the next begin does (#833).
     held_members: u32 = 0,
     held_later: u32 = 0,
-    page_apply_registered: bool = false,
     /// Called when SQLite has rolled back, whoever asked for it.
     on_rollback: ?*const fn (db: *c.sqlite3) void = null,
     /// The caller's hooks (`setTrackingHooks`, #404).
@@ -8158,7 +8178,7 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             // A standby's markers are the source's: recovery must not roll
             // back an apply by them (report 3.7).
-            markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
+            markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
             max_txn.* = @max(max_txn.*, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
             if (try conn.markerReset(i, owners[i], markers[i])) {
@@ -8359,7 +8379,7 @@ pub const Conn = struct {
         var reset: u32 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i]);
+            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
         if (reset != 0 and !fault.mutated("changed-by-repair")) {
@@ -8409,9 +8429,13 @@ pub const Conn = struct {
         }
     }
 
+    fn busyWait(conn: *const Conn) c_int {
+        return std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int);
+    }
+
     /// `ownMember` of member `i`, logging a refusal and a read-only member.
     fn ownMemberLogged(conn: *Conn, i: usize) Error!?*c.sqlite3 {
-        const owner = ownMember(conn.paths[i], std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int)) catch |err| {
+        const owner = ownMember(conn.paths[i], conn.busyWait()) catch |err| {
             conn.log("recover member {d}: cannot lock out other connections: {s}", .{ i, @errorName(err) });
             return err;
         };
@@ -13939,7 +13963,7 @@ pub const Conn = struct {
         // managed store without a valid one cannot take part (#407).
         for (0..max_members) |m| {
             if (written & slotBit(m) == 0) continue;
-            conn.prep_store[m] = conn.storeIdentityNow(m) orelse {
+            conn.prep_store[m] = try conn.storeIdentityNow(m) orelse {
                 conn.log("prepare: member {d} has no valid store identity", .{m});
                 return error.Misuse;
             };
@@ -14362,27 +14386,29 @@ pub const Conn = struct {
 
     /// Member s's store identity now, in the open transaction (#407): zero
     /// for main and for a caller without `Options.store_id`; null when a
-    /// managed store's id is missing or unreadable, or the digest is the
-    /// zero sentinel.
-    fn storeIdentityNow(conn: *Conn, s: usize) ?[16]u8 {
+    /// managed store's id is missing or invalid, or the digest is the zero
+    /// sentinel. An identity that could not be read is an error: it does not
+    /// show that the store is another one (#890).
+    fn storeIdentityNow(conn: *Conn, s: usize) Error!?[16]u8 {
         return conn.storeIdentityIn(s, true);
     }
 
     /// `storeIdentityNow`, at the slot's incarnation in the source history
     /// or, without `replicated`, at incarnation 0: what a prepare on a set
     /// that does not replicate records.
-    fn storeIdentityIn(conn: *Conn, s: usize, replicated: bool) ?[16]u8 {
+    fn storeIdentityIn(conn: *Conn, s: usize, replicated: bool) Error!?[16]u8 {
         const read = conn.store_id orelse return @splat(0);
         if (s == 0) return @splat(0);
         var id: [32]u8 = undefined;
         const was_internal = conn.internal;
         conn.internal = true;
-        const ok = read(conn, s, &id);
+        const found = read(conn, s, &id);
         conn.internal = was_internal;
-        if (!ok) return null;
+        const valid = found catch |err| if (fault.mutated("unread-identity-other")) false else return err;
+        if (!valid) return null;
         var incarnation: u64 = 0;
         if (conn.repl) |r| if (replicated) {
-            _ = r.lock(true) catch return null;
+            _ = r.lock(true) catch return error.Io;
             defer r.unlock();
             incarnation = r.member(s).incarnation;
         };
@@ -14413,9 +14439,9 @@ pub const Conn = struct {
                 conn.log("prepared {x}: the set has no member {d}", .{ &sc.xid, m.slot });
                 return .other;
             }
-            const now = conn.storeIdentityIn(m.slot, true) orelse return error.Io;
+            const now = try conn.storeIdentityIn(m.slot, true) orelse return error.Io;
             if (std.mem.eql(u8, &now, &m.store)) continue;
-            const original = conn.storeIdentityIn(m.slot, false) orelse return error.Io;
+            const original = try conn.storeIdentityIn(m.slot, false) orelse return error.Io;
             if (std.mem.eql(u8, &original, &m.store)) {
                 found = .original;
             } else if (!fault.mutated("reenable-partial-file")) {
@@ -14438,7 +14464,7 @@ pub const Conn = struct {
     /// moves a prepare's file through incarnation 0 (#489).
     pub fn restampSidecarAt(conn: *Conn, sc: *Sidecar, replicated: bool) Error!void {
         for (sc.members[0..sc.nmembers]) |*m| {
-            m.store = conn.storeIdentityIn(m.slot, replicated) orelse return error.Io;
+            m.store = try conn.storeIdentityIn(m.slot, replicated) orelse return error.Io;
             @memcpy(sc.bytes[m.offset - sidecar_member_size ..][16..32], &m.store);
         }
         const body = sc.bytes[0 .. sc.bytes.len - 4];
@@ -14505,7 +14531,7 @@ pub const Conn = struct {
     fn checkStores(conn: *Conn, sc: *const Sidecar, mask: u32) Error!void {
         for (sc.members[0..sc.nmembers]) |m| {
             if (mask & slotBit(m.slot) == 0) continue;
-            const now = conn.storeIdentityNow(m.slot);
+            const now = try conn.storeIdentityNow(m.slot);
             if (now != null and std.mem.eql(u8, &now.?, &m.store)) continue;
             conn.stats.identity_mismatches += 1;
             conn.log("resolve: member {d} is not the prepare's store", .{m.slot});
@@ -14521,9 +14547,12 @@ pub const Conn = struct {
             pages[m.slot] = try conn.pageCount(m.slot);
             conn.forgetSchema(m.slot);
         }
-        if (!conn.page_apply_registered) {
-            if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite;
-            conn.page_apply_registered = true;
+        // A rollback takes the table back that this transaction made, so ask
+        // for it each time (#889).
+        switch (c.sqlite3_table_column_metadata(conn.db, "temp", "zova_page_apply", null, null, null, null, null, null)) {
+            c.SQLITE_OK => {},
+            c.SQLITE_ERROR => if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite,
+            else => return error.Sqlite,
         }
         conn.internal = true;
         defer conn.internal = false;

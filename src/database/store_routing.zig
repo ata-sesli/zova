@@ -123,10 +123,8 @@ fn destroyRouting(value: ?*anyopaque) callconv(.c) void {
 /// Keep `routing` with the connection `db`, replacing any it had; the
 /// connection frees it when it closes.
 pub fn attach(db: *c.sqlite3, routing: *Routing) Error!void {
-    if (c.sqlite3_set_clientdata(db, clientdata_key, routing, destroyRouting) != c.SQLITE_OK) {
-        routing.deinit();
-        return error.NoMemory;
-    }
+    // SQLite calls `destroyRouting` if this fails, too.
+    if (c.sqlite3_set_clientdata(db, clientdata_key, routing, destroyRouting) != c.SQLITE_OK) return error.NoMemory;
 }
 
 /// Drop the routing kept with `db`; the next `forConnection` reads it again.
