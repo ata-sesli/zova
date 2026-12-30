@@ -3722,6 +3722,16 @@ fn certainlyExists(path: [:0]const u8, comptime what: []const u8, comptime untol
     };
 }
 
+/// Whether the database at `main_path` is a standby by its sidecar
+/// directory (#363).
+pub fn hasStandbyDir(main_path: []const u8) Error!bool {
+    if (!available) return false;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // A path without room for the name has no such directory.
+    const dir = replication_sidecar.dirPath(&buffer, main_path) catch return false;
+    return certainlyExists(dir, "standby", "the database is a replication standby");
+}
+
 /// The detail of an `unprotect` that a WAL with frames refused. A plain
 /// header beside a hidden WAL with frames: a build before #527 synced the
 /// header before the WAL's truncation, and a power loss inside a disable

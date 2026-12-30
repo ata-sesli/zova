@@ -1562,9 +1562,7 @@ pub const Database = struct {
     /// it; ordinary handles open it read-only until `Standby.promote`
     /// (#365) renames the directory.
     fn refuseWritableStandby(path: []const u8) Error!void {
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const dir = std.fmt.bufPrint(&buffer, "{s}-standby", .{path}) catch return;
-        ensurePathExists(dir) catch return;
+        if (!try cwal_set.hasStandbyDir(path)) return;
         filesystem.setDetail(error.ReplicationStandby, "the database is a replication standby; open it read-only or promote it", .{});
         return error.ReplicationStandby;
     }

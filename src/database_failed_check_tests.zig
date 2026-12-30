@@ -9,7 +9,9 @@ const zova = @import("zova.zig");
 const cwal = @import("cwal/cwal.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const node_state = @import("cwal/node_state.zig");
+const standby_tests = @import("replication_standby_tests.zig");
 const support = @import("zova_test_support.zig");
+const Files = @import("database_emptied_file_tests.zig").Files;
 const Set = @import("database_moved_store_tests.zig").Set;
 
 const Database = zova.Database;
@@ -265,4 +267,64 @@ test "#920 mutation unsure-state is caught" {
     try expectCaught(openSource(.always, false, false));
     cwal.fault.mutate = "unsure-state";
     try expectCaught(enableAgain(.once));
+}
+
+// ---------------------------------------------------------------------------
+// A standby
+// ---------------------------------------------------------------------------
+
+const Call = enum { open, relocate, drop };
+
+fn changeStandby(call: Call, main: [:0]const u8, dir: []const u8) anyerror!void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    switch (call) {
+        .open => {
+            var db = try Database.open(main);
+            defer db.deinit();
+            try db.exec("create table written(x)");
+        },
+        .relocate => _ = try Database.relocateStores(main, &.{.{ .kind = .vector, .name = "one", .path = try std.fmt.bufPrintSentinel(&buffer, "{s}/one.zova", .{dir}, 0) }}, .{}),
+        .drop => {
+            var result = try Database.dropLostStores(a, main, &.{.{ .kind = .vector, .name = "one" }}, .{ .confirm_data_loss = true });
+            result.deinit(a);
+        },
+    }
+}
+
+test "#920 a standby is not opened for writing when the check for one fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    var before = try Files.read(fixture.tmp.dir);
+    defer before.deinit();
+    for (std.enums.values(Call)) |call| for ([_]Fails{ .once, .always }) |fails| {
+        errdefer std.debug.print("#920 {t} {any}\n", .{ call, fails });
+        fails.arm("standby");
+        const result = changeStandby(call, fixture.main, fixture.dir);
+        try testing.expect(fails.disarm());
+        try expectUnsure(result);
+        try testing.expectError(error.ReplicationStandby, changeStandby(call, fixture.main, fixture.dir));
+        var after = try Files.read(fixture.tmp.dir);
+        defer after.deinit();
+        try before.expectSame(&after);
+    };
+    // A reader does not ask.
+    Fails.always.arm("standby");
+    const result = open(fixture.main, true);
+    try testing.expect(!Fails.always.disarm());
+    try result;
+}
+
+test "#920 mutation unsure-standby writes to a standby" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    cwal.fault.mutate = "unsure-standby";
+    defer cwal.fault.mutate = "";
+    Fails.once.arm("standby");
+    const result = changeStandby(.open, fixture.main, fixture.dir);
+    try testing.expect(Fails.once.disarm());
+    if (result) |_| {} else |err| try testing.expect(err != error.CantOpen and err != error.ReplicationStandby);
 }
