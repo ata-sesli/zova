@@ -523,3 +523,64 @@ test "#930 mutation cut-before-check: it has dropped commits from both" {
     defer setMutation("");
     try testing.expect(!try otherStoreKeeps());
 }
+
+/// Child: a bind, commits in both files, and an unbind that dies before its
+/// commit (`CWAL_KILL`).
+fn unbindDies(main: [:0]const u8, path: [:0]const u8) !void {
+    var db = try openWaiting(main);
+    try db.bindVectorStore(path);
+    for (0..3) |_| try db.exec("begin; insert into t values (2); insert into vector_store.x values (2); commit");
+    try db.unbindVectorStore();
+}
+
+/// Whether an open refuses an older copy that replaced the store after an
+/// unbind died, and loses nothing.
+fn unbindDeathKeeps(point: []const u8) !bool {
+    errdefer std.debug.print("^ {s}\n", .{point});
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("m.zova");
+    const store = try d.path("s.zova");
+    try membership.createSet(main, store);
+    {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.exec("create table t(x); insert into t values (1), (1); create table vector_store.x(a)");
+        try db.unbindVectorStore();
+    }
+    try d.tmp.dir.copyFile("s.zova", d.tmp.dir, "older.zova", io, .{});
+    var child = try test_child.spawn(unbindDies, .{ main, store }, .{ .env = &.{ .{ "CWAL_MUTATE", cwal.fault.mutate }, .{ "CWAL_KILL", point } } });
+    try testing.expectEqual(test_child.Result.killed, try child.wait());
+    inline for (.{ "", "-wal" }) |suffix| try d.tmp.dir.rename("s.zova" ++ suffix, d.tmp.dir, "away.zova" ++ suffix, io);
+    try d.tmp.dir.rename("older.zova", d.tmp.dir, "s.zova", io);
+    for (0..2) |_| {
+        var db = openWaiting(main) catch |err| {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            const detail = zova.takeErrorDetail(err) orelse return false;
+            if (std.mem.indexOf(u8, detail, "was changed or replaced outside Zova") == null) return false;
+            continue;
+        };
+        db.deinit();
+        return false;
+    }
+    for ([_][]const u8{ "s.zova", "s.zova-wal", "s.zova-shm" }) |name| d.tmp.dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+    inline for (.{ "", "-wal" }) |suffix| try d.tmp.dir.rename("away.zova" ++ suffix, d.tmp.dir, "s.zova" ++ suffix, io);
+    var db = try openWaiting(main);
+    defer db.deinit();
+    try testing.expectEqual(5, try count(&db, "t"));
+    try testing.expectEqual(3, try count(&db, "vector_store.x"));
+    try membership.expectHealthy(&db);
+    return true;
+}
+
+test "#930: an unbind that dies before its commit leaves the check for a replaced store file" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    for ([_][]const u8{ "live-leaving", "unbind-window" }) |point| try testing.expect(try unbindDeathKeeps(point));
+}
+
+test "#930 mutation live-departed-early: it does not" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("live-departed-early");
+    defer setMutation("");
+    try testing.expect(!try unbindDeathKeeps("unbind-window"));
+}
