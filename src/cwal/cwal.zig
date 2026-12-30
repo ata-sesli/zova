@@ -202,7 +202,11 @@ pub const fault = struct {
     /// not count), "occ-no-generation-check" (an
     /// optimistic commit ignores a membership change since its begin),
     /// "no-generation-restart" (a begin keeps the handle's old membership
-    /// generation). Live membership (#295): "skip-pending-key" (handles
+    /// generation), "pending-store-written" (any handle may write a store
+    /// whose bind is not finished), "failed-bind-unsettled" (a bind whose
+    /// commit failed leaves the store attached), "failed-bind-detaches" (it
+    /// detaches the store though it could not read main's list) (all #911).
+    /// Live membership (#295): "skip-pending-key" (handles
     /// that do not hold the gate ignore a bind's pending key, so they do
     /// not attach its store before the activation), "list-raw" (the member
     /// list is read outside a cut), "reconcile-unresolved" (a writer's open
@@ -446,7 +450,8 @@ pub const fault = struct {
     /// database file before it gets a stamp (`Conn.liveSynced`),
     /// scan-wal a read of a frame in the search for commits (`walScan`),
     /// accept-changed the step of `acceptChanged` after a source's history is
-    /// interrupted (#630).
+    /// interrupted (#630), bind-commit-unreported the result of a bind's last
+    /// commit, which is whole (#911).
     pub fn shouldFail(tag: []const u8) bool {
         if (!hooks) return false;
         if (fail_also) |also| {
@@ -4260,7 +4265,7 @@ pub const Current = struct {
 ///
 /// `moved`: another commit ended while a statement waited to write, so it
 /// starts again (`restartStatement`).
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, peer_fence, moved };
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, peer_fence, moved, unbound };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -4743,6 +4748,11 @@ pub const Conn = struct {
     own_prepare: [max_members]?Xid = @splat(null),
     /// The member of the last `footprint` refusal (`takeFootprintRefusal`).
     footprint_refused: ?u8 = null,
+    /// The member of the last `unbound` refusal.
+    unbound_refused: u8 = 0,
+    /// The member whose bind this handle runs, until it gives up the gate: it
+    /// alone may write that store before main lists it (`gateWrite`).
+    binding: ?u8 = null,
     alive_fd: c_int = -1,
     /// Per member, `-cwal-own`, held shared while this handle is open (see
     /// `acquireMembers`).
@@ -6698,7 +6708,7 @@ pub const Conn = struct {
             .busy, .held, .peer_fence => error.Busy,
             .conflict, .moved => error.Conflict,
             .fenced => error.Fenced,
-            .protocol, .footprint => error.ProtocolViolation,
+            .protocol, .footprint, .unbound => error.ProtocolViolation,
             .rebuild => error.Rebuild,
             .backpressure => error.ReplicationBackpressure,
         };
@@ -9136,6 +9146,17 @@ pub const Conn = struct {
     fn gateWrite(conn: *Conn, m: u8) bool {
         conn.refused = .none;
         if (fault.mutated("no-gate")) return true;
+        if (conn.pending & slotBit(m) != 0 and conn.binding != m and conn.ckpt_member == null and !conn.replica and
+            !conn.headerTorn(m) and !fault.mutated("pending-store-written"))
+        {
+            // A store that only a bind's key names is not the set's: the
+            // bind can still be undone, and a commit's marker that names the
+            // store would then stop every recovery (#911).
+            conn.stats.gate_refusals += 1;
+            conn.refused = .unbound;
+            conn.unbound_refused = m;
+            return false;
+        }
         if (conn.alone_held) return conn.aloneWrite(m);
         // A wal-index rebuild only reads the member.
         // With a torn header, SQLite asks for the lock to rebuild the
@@ -9463,6 +9484,8 @@ pub const Conn = struct {
             .backpressure => c.SQLITE_LOCKED,
             // Nor a prepared transaction's hold (#403): `Busy` at once.
             .held => c.SQLITE_LOCKED,
+            // Nor a bind that is not finished: nothing says when it ends.
+            .unbound => c.SQLITE_LOCKED,
             .moved => c.SQLITE_LOCKED,
             // Nor a fence a statement's own death check recorded at its
             // first write: the statement recovers it and runs again

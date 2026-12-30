@@ -5107,8 +5107,8 @@ pub const Database = struct {
         // stores already bound.
         const both = Footprint.main.write | Footprint.member(slot).write;
         try self.sqlite_db.beginDeclared(.{ .read = cwal_set.presentMembers(conn) | both, .write = both });
-        var committed = false;
-        errdefer if (!committed) self.sqlite_db.rollback() catch {};
+        var ended = false;
+        errdefer if (!ended) self.sqlite_db.rollback() catch {};
         try self.checkCwalBind(kind, name, mode);
         const copied = if (mode == .split) try storage.counts(&self.sqlite_db, .main) else std.mem.zeroes(@FieldType(storage.SplitResult, "copied"));
         const store_id_alloc = try kind.validateAttachedAlloc(std.heap.c_allocator, &self.sqlite_db, schema.sqliteName());
@@ -5134,11 +5134,23 @@ pub const Database = struct {
             if (!std.meta.eql(copied, try storage.counts(&self.sqlite_db, schema))) return error.BoundStoreInvalid;
         }
         cwal_set.setMemberOp(conn, true, slot, "bind-window");
-        // Once the commit is published, a failure is a failed commit, not
-        // an undo: fence recovery keeps or drops the activation (4.6).
+        // A commit that fails can have reached some of the files. Main's
+        // list says whether the store is bound, once that commit is finished
+        // or rolled back there; only then is the bind undone (4.6).
         undo = false;
-        try self.sqlite_db.commit();
-        committed = true;
+        cwal_set.commitBind(&self.sqlite_db) catch |err| {
+            self.sqlite_db.rollback() catch {};
+            ended = true;
+            switch (cwal_set.settleFailedBind(conn, slot)) {
+                .bound => {},
+                .unbound => {
+                    undo = true;
+                    return err;
+                },
+                .unknown => return err,
+            }
+        };
+        ended = true;
         cwal_set.hit("bind-committed");
 
         // Step 9.

@@ -266,3 +266,11 @@ fn beginOverRead(conn: *Conn) void {
     _ = adoptStatementRead(conn);
     conn.declare(null);
 }
+
+fn activate(self: *Database, conn: *Conn, slot: u8) Error!void {
+    var undo = true;
+    errdefer if (undo) cwal_set.undoBind(conn, slot);
+    cwal_set.setMemberOp(conn, true, slot, "bind-window");
+    undo = false;
+    try self.sqlite_db.commit();
+}

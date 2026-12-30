@@ -1120,7 +1120,7 @@ pub fn build(b: *std.Build) void {
             &.{ "database_kept_read_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests" },
             &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests", "database_prepare_open_query_tests", "database_cwal_rebound_store_tests" },
             // Its own part: they replace SQLite's allocator.
-            &.{ "database_open_statement_random_tests", "database_failed_read_tests" },
+            &.{ "database_open_statement_random_tests", "database_failed_read_tests", "database_failed_bind_tests" },
             // Its own part: it syncs millions of times.
             &.{"database_store_file_safety_tests"},
             // The other half of part 4, which reached the 60 minutes on

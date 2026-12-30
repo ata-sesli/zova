@@ -313,3 +313,14 @@ fn beginOverCurrentRead(conn: *Conn) Error!void {
     _ = adoptStatementRead(conn);
     conn.declare(null);
 }
+
+fn activate(self: *Database, conn: *Conn, slot: u8) Error!void {
+    var undo = true;
+    errdefer if (undo) cwal_set.undoBind(conn, slot);
+    cwal_set.setMemberOp(conn, true, slot, "bind-window");
+    undo = false;
+    self.sqlite_db.commit() catch |err| {
+        undo = cwal_set.settleFailedBind(conn, slot) == .unbound;
+        return err;
+    };
+}
