@@ -383,6 +383,56 @@ test "#920 a set whose stores are in WAL mode opens when that check never works"
     }
 }
 
+/// A read-only open of the standby at `main` shows its stores' vectors.
+fn readStandby(main: [:0]const u8) !void {
+    var db = try Database.openWithOptions(main, .{ .read_only = true });
+    defer db.deinit();
+    for ([_][]const u8{ "one", "two" }) |name| {
+        const vectors = try (try db.storeView(.vector, name)).vectors();
+        try testing.expect(try vectors.hasVector(name, "a"));
+    }
+}
+
+/// The system does not say what is at `path`, now or later: a link that leads
+/// to itself, for want of a dead disk.
+fn cutOff(dir: std.Io.Dir, name: []const u8) !void {
+    try dir.deleteFile(testing.io, name);
+    try dir.symLink(testing.io, std.fs.path.basename(name), name, .{});
+    try testing.expectError(error.SymLinkLoop, dir.access(testing.io, name, .{}));
+}
+
+test "#920 a standby opens while the paths of its source's stores cannot be checked" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fixture: standby_tests.ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    for ([_]Fails{ .once, .second, .always }) |fails| {
+        errdefer std.debug.print("#920 {any}\n", .{fails});
+        fails.arm("journal");
+        const result = readStandby(fixture.main);
+        try testing.expect(fails.disarm());
+        try result;
+    }
+    if (@import("builtin").os.tag == .windows) return;
+    for ([_][]const u8{ "one.zova", "two.zova" }) |name| {
+        try cutOff(fixture.tmp.dir, name);
+        try readStandby(fixture.main);
+    }
+}
+
+test "#920 an ordinary set does not open while the system does not say what is at a store's path" {
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_][]const u8{ "objects.zova", "stores/images.zova" }) |name| {
+        var set = try Set.init();
+        defer set.deinit();
+        try cutOff(set.tmp.dir, name);
+        for ([_]bool{ true, false }) |read_only| {
+            errdefer std.debug.print("#920 {s}, read-only {}\n", .{ name, read_only });
+            try testing.expectError(error.CantOpen, open(set.main, read_only));
+        }
+    }
+}
+
 test "#920 mutation unsure-journal is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
     cwal.fault.mutate = "unsure-journal";
