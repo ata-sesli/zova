@@ -459,7 +459,8 @@ const Beside = struct {
     }
 
     fn onPoint(name: []const u8) void {
-        if (!std.mem.eql(u8, name, "open-gated")) return;
+        // The open holds the store, whose record is still to be written.
+        if (!std.mem.eql(u8, name, "recover-begin")) return;
         cwal.test_delay.point_hook = null;
         if (!same) return opens();
         thread = std.Thread.spawn(.{}, opens, .{}) catch @panic("no thread");
