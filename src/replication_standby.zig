@@ -965,7 +965,8 @@ pub const Applier = struct {
         for ([_][]const u8{ "-wal", "-shm", "" }) |suffix| {
             var buffer: [max_path_bytes]u8 = undefined;
             const name = std.fmt.bufPrintSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return error.Io;
-            if (os.exists(name)) try sidecar_module.cellUnlink("member", name);
+            // A WAL that stays would lie beside the new file (#920).
+            if (cwal.certain.exists(name, "member") catch |err| return cwal.ioOrBusy(err)) try sidecar_module.cellUnlink("member", name);
         }
         const fd = try sidecar_module.cellCreate("member", path);
         defer os.close(fd);

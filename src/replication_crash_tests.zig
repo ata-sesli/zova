@@ -3885,6 +3885,72 @@ test "S1 map and member files: power loss, ENOSPC or EIO at each map and member-
     try sweepCellPoints(MembershipScenario, "member", member_points, "member files");
 }
 
+/// A standby at envelope 4 applies the rest, beside a WAL that an earlier
+/// attempt left at the name of the next store file, while the check for it
+/// fails.
+fn applyBesideWal(fx: *Fixture, at: u64, sticky: bool) !void {
+    var cell: Cell = undefined;
+    try cell.init();
+    defer cell.deinit();
+    try standbyAt(fx, cell.main, 4);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const member = found: {
+        for (4..n_envelopes) |i| for (1..32) |slot| {
+            const incarnation = fx.incarnations[i][slot];
+            if (incarnation == 0 or incarnation == fx.incarnations[3][slot]) continue;
+            break :found try standby.memberPath(&buffer, cell.main, @intCast(slot), incarnation);
+        };
+        return error.NoNewStore;
+    };
+    var wal_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const wal = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{member});
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(testing.io, .{ .sub_path = wal, .data = "an earlier attempt's" });
+    {
+        var handle = try replication.Standby.open(testing.allocator, cell.main);
+        defer handle.close();
+        for (fx.envelopes[4..n_envelopes]) |bytes| try handle.receive(bytes);
+        cwal.fault.fail_tag = "check-member";
+        cwal.fault.fail_at = at;
+        cwal.fault.fail_sticky = sticky;
+        cwal.fault.fail_seen = 0;
+        defer {
+            cwal.fault.fail_tag = null;
+            cwal.fault.fail_at = 0;
+            cwal.fault.fail_sticky = false;
+        }
+        const result = handle.apply(0);
+        try testing.expect(cwal.fault.failSeen() >= at);
+        try testing.expectError(error.SqliteError, result);
+        try testing.expect(handle.positions().applied.k < n_envelopes);
+    }
+    // Opening it goes on with the received envelopes.
+    {
+        var handle = try replication.Standby.open(testing.allocator, cell.main);
+        defer handle.close();
+        _ = try handle.apply(0);
+        try testing.expectEqual(@as(u64, n_envelopes), handle.positions().applied.k);
+    }
+    try expectCut(fx, cell.main, n_envelopes);
+    var left: [32]u8 = undefined;
+    if (cwd.readFile(testing.io, wal, &left)) |bytes| try testing.expect(!std.mem.startsWith(u8, bytes, "an earlier")) else |err| try testing.expectEqual(error.FileNotFound, err);
+}
+
+test "#920 a standby's new store file does not go beside an old WAL when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try withFixture(&fx);
+    defer fx.deinit();
+    // The checks are for -wal, -shm and the file itself.
+    for (1..4) |at| for ([_]bool{ false, true }) |sticky| {
+        errdefer std.debug.print("#920 member check {d}, every later one fails: {}\n", .{ at, sticky });
+        try applyBesideWal(&fx, at, sticky);
+    };
+    cwal.fault.mutate = "unsure-member";
+    defer cwal.fault.mutate = "";
+    if (applyBesideWal(&fx, 1, false)) |_| return error.MutationMissed else |_| {}
+}
+
 test "S1 torn tail: power loss, ENOSPC or EIO at each envelope-store operation of a torn tail's repair and the receive after it recover, and the standby goes on" {
     if (!cwal_set.available) return error.SkipZigTest;
     try sweepCellPoints(TornTailScenario, "store", store_points, "torn-tail repair");
