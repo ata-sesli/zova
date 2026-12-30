@@ -357,6 +357,8 @@ pub const fault = struct {
     /// "stale-close-clean" (and marks the close as clean).
     /// "main-stamp-unread" (main's file cannot be asked) and
     /// "live-main-unread" (and counts as unchanged).
+    /// "not-a-database-no-marker" (recovery takes a member that is no database
+    /// for one without the commit, #915).
     /// "relisted-unnamed" (a refusal does not name the store whose path is
     /// another one in main's WAL than in its file, #820).
     /// The unbinds that main's file does not have yet (#895):
@@ -3472,7 +3474,7 @@ fn readMarker(path: [:0]const u8, wait_ms: c_int) Error!Marker {
     if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE, "cwal") != c.SQLITE_OK) return error.Sqlite;
     _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
     _ = c.sqlite3_busy_timeout(db, wait_ms);
-    return markerOf(db);
+    return markerIn(db, false);
 }
 
 /// Open a member for recovery so that no other connection uses it until the
@@ -3813,7 +3815,20 @@ pub fn lacksTable(db: ?*c.sqlite3) bool {
     };
 }
 
+/// A member's marker, for a file that may be another program's: one that is no
+/// database has none.
 pub fn markerOf(db: ?*c.sqlite3) Error!Marker {
+    return markerIn(db, true);
+}
+
+/// The marker of a member that recovery compares: `owner` holds it, or its file
+/// is opened to read it. A member that is no database is damaged. Taken for one
+/// that lacks the commit, it would cost the other files that commit (#915).
+fn recoveredMarker(owner: ?*c.sqlite3, path: [:0]const u8, wait_ms: c_int) Error!Marker {
+    return if (owner) |db| markerIn(db, false) else readMarker(path, wait_ms);
+}
+
+fn markerIn(db: ?*c.sqlite3, any_file: bool) Error!Marker {
     var stmt: ?*c.sqlite3_stmt = null;
     if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) {
         // No table yet: no cross-file commit has happened. A marker that
@@ -8300,7 +8315,7 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             // A standby's markers are the source's: recovery must not roll
             // back an apply by them (report 3.7).
-            markers[i] = if (conn.replica) .{} else if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
+            markers[i] = if (conn.replica) .{} else try recoveredMarker(owners[i], conn.paths[i], conn.busyWait());
             max_txn.* = @max(max_txn.*, markers[i].txn);
             conn.log("recover member {d} txn={d} mask={d}", .{ i, markers[i].txn, markers[i].mask });
             if (try conn.markerReset(i, owners[i], markers[i])) {
@@ -8501,7 +8516,7 @@ pub const Conn = struct {
         var reset: u32 = 0;
         for (0..max_members) |i| {
             if (!conn.has(i)) continue;
-            markers[i] = if (owners[i]) |l| try markerOf(l) else try readMarker(conn.paths[i], conn.busyWait());
+            markers[i] = try recoveredMarker(owners[i], conn.paths[i], conn.busyWait());
             if (try conn.markerReset(i, owners[i], markers[i])) reset |= slotBit(i);
         }
         if (reset != 0 and !fault.mutated("changed-by-repair")) {

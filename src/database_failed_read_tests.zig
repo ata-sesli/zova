@@ -296,6 +296,54 @@ test "#900 low memory in recovery loses no commit" {
     try sweep(.memory, false, 1, memory_step);
 }
 
+/// The first open after such a death, while the store may only be read and its
+/// file is no database: only `cut` bytes of it are there, or the first page's
+/// header is overwritten. It fails and changes no file, and once the store's
+/// bytes are back the commit is there.
+fn openDamaged(set: *Crashed, cut: ?usize) !void {
+    const arena = set.d.arena.allocator();
+    try set.restore();
+    const whole = (try filesOf(set, arena))[2];
+    const damaged = try arena.dupe(u8, whole);
+    if (cut == null) @memset(damaged[0..16], 0xa5);
+    try set.d.tmp.dir.writeFile(testing.io, .{ .sub_path = "store.zova", .data = damaged[0 .. cut orelse damaged.len] });
+    const before = try filesOf(set, arena);
+    try setMode(set.store, 0o444);
+    const opened = Database.open(set.main);
+    try setMode(set.store, 0o644);
+    var told: ?anyerror = null;
+    if (opened) |handle| {
+        var db = handle;
+        db.deinit();
+    } else |err| told = err;
+    var changed = false;
+    for (before, try filesOf(set, arena)) |a, b| changed = changed or !std.mem.eql(u8, a, b);
+    try set.d.tmp.dir.writeFile(testing.io, .{ .sub_path = "store.zova", .data = whole });
+    var db = try Database.open(set.main);
+    defer db.deinit();
+    if (!std.mem.eql(i64, &try counts(&db), &.{ 1, 1 })) return error.CommitLost;
+    try testing.expect(!changed);
+    try testing.expectEqual(@as(?anyerror, error.SqliteError), told);
+}
+
+test "#915 a store that is no database, and may only be read, loses no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // Windows has no such permission.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Crashed = undefined;
+    try set.init();
+    defer set.deinit();
+    // The files are written anew, so main's time changes too, and the check
+    // for a store that was changed alone says nothing.
+    for ([_]?usize{ null, 19, 20 }) |cut| {
+        errdefer std.debug.print("#915 cut to {?d} bytes\n", .{cut});
+        try openDamaged(&set, cut);
+        cwal.fault.mutate = "not-a-database-no-marker";
+        defer cwal.fault.mutate = "";
+        try testing.expectError(error.CommitLost, openDamaged(&set, cut));
+    }
+}
+
 // ---- calls on a prepared transaction
 const vectors: zova.PreparedMember = .{ .store = .{ .kind = .vector, .name = zova.default_store_name } };
 
