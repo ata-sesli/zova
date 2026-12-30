@@ -1671,7 +1671,7 @@ pub const Database = struct {
         var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| return if (mayBeTorn(err)) {} else err;
         defer rows.deinit(std.heap.c_allocator);
         for (rows.items) |row| {
-            if (!filesystem.canAccess(row.path, .{}) or try cwal_set.isProtected(row.path)) continue;
+            if (!try cwal_set.storeMayOpen(row.path) or try cwal_set.isProtected(row.path)) continue;
             if (!try wal_mode.fileIsWal(row.path)) return wal_mode.refuseMemberOutOfWal(row.path, "rollback");
         }
     }

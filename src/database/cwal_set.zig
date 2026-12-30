@@ -3732,6 +3732,24 @@ pub fn hasStandbyDir(main_path: []const u8) Error!bool {
     return certainlyExists(dir, "standby", "the database is a replication standby");
 }
 
+/// Whether an open could reach the store file at `path`, which puts it in WAL
+/// mode if it is not. Not one that is missing, or that this process may not
+/// look for: SQLite cannot open that one either, and says so. Any other error
+/// may be gone at the open that follows.
+pub fn storeMayOpen(path: []const u8) Error!bool {
+    if (!available) return filesystem.canAccess(path, .{});
+    const checked = if (cwal.fault.shouldFail("check-journal")) error.InputOutput else std.Io.Dir.cwd().access(paths.defaultIo(), path, .{});
+    checked catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.SymLinkLoop, error.NameTooLong, error.BadPathName => return false,
+        else => {
+            if (cwal.fault.mutated("unsure-journal")) return false;
+            filesystem.setDetail(error.CantOpen, "the system did not say whether {s} exists, so Zova cannot tell whether the store is in WAL mode; nothing was changed; try again", .{path});
+            return error.CantOpen;
+        },
+    };
+    return true;
+}
+
 /// The detail of an `unprotect` that a WAL with frames refused. A plain
 /// header beside a hidden WAL with frames: a build before #527 synced the
 /// header before the WAL's truncation, and a power loss inside a disable

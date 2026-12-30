@@ -335,6 +335,49 @@ test "#920 mutation unsure-standby writes to a standby" {
 }
 
 // ---------------------------------------------------------------------------
+// A store that is not in WAL mode
+// ---------------------------------------------------------------------------
+
+/// Put the closed store at `path` in the rollback journal, as no Zova does.
+fn leaveWal(path: [:0]const u8) !void {
+    var raw = try @import("sqlite.zig").Database.open(path);
+    defer raw.deinit();
+    try raw.exec("pragma journal_mode=delete");
+}
+
+/// Open a set with a store out of WAL mode while the check for one of its
+/// stores fails. The second check is the one of the other store.
+fn openOutOfWal(images: bool, read_only: bool, fails: Fails) !void {
+    var set = try Set.init();
+    defer set.deinit();
+    try leaveWal(if (images) set.images else set.objects);
+    var before = try Files.read(set.tmp.dir);
+    defer before.deinit();
+    fails.arm("journal");
+    const result = open(set.main, read_only);
+    const failed = fails.disarm();
+    var after = try Files.read(set.tmp.dir);
+    defer after.deinit();
+    try before.expectSame(&after);
+    if (failed) try expectUnsure(result);
+    try testing.expectError(error.BoundStoreInvalid, open(set.main, read_only));
+}
+
+test "#920 a store out of WAL mode is not switched when the check for it fails" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |images| for ([_]bool{ false, true }) |read_only| for (Fails.all) |fails| {
+        errdefer std.debug.print("#920 images {}, read-only {}, {any}\n", .{ images, read_only, fails });
+        try openOutOfWal(images, read_only, fails);
+    };
+}
+
+test "#920 mutation unsure-journal is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "unsure-journal";
+    try expectCaught(openOutOfWal(false, false, .always));
+}
+
+// ---------------------------------------------------------------------------
 // A new standby beside a deleted database's files
 // ---------------------------------------------------------------------------
 
