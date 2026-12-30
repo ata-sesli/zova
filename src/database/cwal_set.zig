@@ -3256,6 +3256,27 @@ pub fn keepOutcomes(conn: *Conn, slot: u8) Error!void {
     conn.keepOutcomes(slot) catch |err| return mapError(err);
 }
 
+const RowMarker = struct { txn: i64 = 0, mask: i64 = 0 };
+
+/// The marker of the member in `slot`. The file at the path of a store whose
+/// bind died can be another one, without the table (#934): it then counts as
+/// the store that was being bound, whose marker names no commit.
+fn markerIn(conn: *Conn, db: *sqlite.Database, slot: usize) Error!RowMarker {
+    var sql_buffer: [160]u8 = undefined;
+    const schema = conn.schemas[slot];
+    if (conn.pending & @as(u32, 1) << @intCast(slot) != 0 and !mutated("pending-marker-read")) {
+        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select 1 from {s}.sqlite_schema where type = 'table' and name = '" ++ cwal.marker_table ++ "'", .{schema}, 0) catch return error.Misuse;
+        var stmt = try db.prepare(sql);
+        defer stmt.deinit();
+        if (try stmt.step() != .row) return .{};
+    }
+    const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn, mask from {s}." ++ cwal.marker_table ++ " where k = 0", .{schema}, 0) catch return error.Misuse;
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
+    return .{ .txn = stmt.columnInt64(0), .mask = stmt.columnInt64(1) };
+}
+
 /// Inside an unbind's removal transaction, which holds R[m] EX on every
 /// member: the stores whose marker names `slot` (fix B, section 4.5). The
 /// commit writes its own marker into each.
@@ -3264,12 +3285,8 @@ pub fn markersNaming(conn: *Conn, db: *sqlite.Database, slot: u8) Error!u32 {
     var mask: u32 = 0;
     for (1..cwal.max_members) |member| {
         if (member == slot or !conn.has(member)) continue;
-        var sql_buffer: [128]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select mask from {s}._zova_cwal_marker where k = 0", .{conn.schemas[member]}, 0) catch return error.Misuse;
-        var stmt = try db.prepare(sql);
-        defer stmt.deinit();
-        if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
-        if ((stmt.columnInt64(0) >> @intCast(slot)) & 1 != 0) mask |= @as(u32, 1) << @intCast(member);
+        const marker = try markerIn(conn, db, member);
+        if ((marker.mask >> @intCast(slot)) & 1 != 0) mask |= @as(u32, 1) << @intCast(member);
     }
     return mask;
 }
@@ -3384,12 +3401,8 @@ pub fn setState(conn: *Conn) Error!State {
         const schema = conn.schemas[slot];
         const member = &result.members[result.member_count];
         result.member_count += 1;
-        var sql_buffer: [128]u8 = undefined;
-        const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn, mask from {s}._zova_cwal_marker where k = 0", .{schema}, 0) catch unreachable;
-        var stmt = try db.prepare(sql);
-        defer stmt.deinit();
-        if (try stmt.step() != .row) return error.CommitSetNeedsRepair;
-        member.* = .{ .schema = schema, .slot = @intCast(slot), .marker_txn = stmt.columnInt64(0), .marker_mask = stmt.columnInt64(1) };
+        const marker = try markerIn(conn, &db, slot);
+        member.* = .{ .schema = schema, .slot = @intCast(slot), .marker_txn = marker.txn, .marker_mask = marker.mask };
     }
     result.torn = markersTorn(result.memberSlice());
     return result;

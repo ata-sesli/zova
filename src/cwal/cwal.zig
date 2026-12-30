@@ -345,7 +345,13 @@ pub const fault = struct {
     /// ("live-store-unsettled"), gives it to a file it did not sync
     /// ("live-settled-unsynced"), or goes through the members once, main first
     /// ("live-settled-in-order"); a protection change gives none
-    /// ("live-protection-unstamped"). What shows that a store which was
+    /// ("live-protection-unstamped"). A store whose bind is not finished gets
+    /// one ("live-pending-stamped"), or a bind that only main's WAL has whole
+    /// counts as unfinished ("wal-bind-unfinished", #934). An open demands a
+    /// marker table of such a store ("pending-needs-marker"), or demands none
+    /// if recovery drops the bind's last commit ("dropped-bind-never-bound"),
+    /// or `cwalState` reads the table that such a store lacks
+    /// ("pending-marker-read", #934). What shows that a store which was
     /// away, or whose relocation failed, came back as an older copy:
     /// "absent-stamp-unread" (after a clean close `live` is not asked),
     /// "stamps-not-carried" (an open that dies loses a clean close's stamps),
@@ -4988,6 +4994,8 @@ pub const Conn = struct {
     listed: [max_members]?BindingId = @splat(null),
     /// The stores that main lists as recovery reads it, through its WAL.
     wal_listed: ?u32 = null,
+    /// The stores that had a row in one of those lists.
+    rows_listed: u32 = 0,
     /// Per slot, `LiveStamp.who` from before `liveLeaving`, for `liveStays`.
     leaving_who: [max_members]u64 = @splat(LiveStamp.leaving),
     /// Stores that main lists, claimed for recovery while their record names
@@ -5447,6 +5455,7 @@ pub const Conn = struct {
                 var sql_buf: [200]u8 = undefined;
                 const q = bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{conn.schemas[i]}) catch return error.Io;
                 if (try conn.rawU64(q) != 0) continue;
+                if (conn.neverBound() & slotBit(i) != 0) continue;
                 if (options.require_markers) return error.ProtocolViolation;
                 if (options.role != .writer) continue;
                 // One single-member commit per statement. Zova creates both
@@ -7978,12 +7987,17 @@ pub const Conn = struct {
         try resolver(conn, &listing);
         conn.listed = listing.bindings;
         conn.wal_listed = listing.mask();
+        conn.rows_listed |= listing.mask() & ~listing.pending;
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
             const path = listing.paths[s] orelse continue;
             if (conn.has(s)) {
-                if (std.mem.eql(u8, conn.paths[s], path)) continue;
+                if (std.mem.eql(u8, conn.paths[s], path)) {
+                    // The bind's last commit can be in main's WAL only.
+                    if (!conn.replica and !fault.mutated("wal-bind-unfinished")) conn.pending = (conn.pending & ~slotBit(s)) | (listing.pending & slotBit(s));
+                    continue;
+                }
                 conn.log("slot {d}: main's file lists {s}, its WAL {s}", .{ s, conn.paths[s], path });
                 // A standby's rows name the source's files.
                 if (conn.replica or !std.mem.eql(u8, conn.schemas[s], listing.schemas[s].?)) return error.ProtocolViolation;
@@ -8132,6 +8146,9 @@ pub const Conn = struct {
             conn.keepProof(clean);
             return err;
         };
+        // `settleLive` asks the page which binds are unfinished.
+        conn.pending &= conn.present;
+        @atomicStore(u32, &p.pending, conn.pending, .seq_cst);
         conn.settleLive(clean) catch |err| {
             if (!fault.mutated("settle-clean-lost")) conn.keepProof(clean);
             return err;
@@ -8161,8 +8178,6 @@ pub const Conn = struct {
         @atomicStore(u64, &p.ctr, @max(taken, ctr_floor), .seq_cst);
         // Membership, from the member list this handle read at open.
         @atomicStore(u32, &p.present, conn.present, .seq_cst);
-        conn.pending &= conn.present;
-        @atomicStore(u32, &p.pending, conn.pending, .seq_cst);
         @atomicStore(u64, &p.generation, 0, .seq_cst);
         @atomicStore(u32, &p.layout, snap_layout, .seq_cst);
         if (conn.changed == 0) @atomicStore(u32, &p.clean, stamps_live, .seq_cst);
@@ -8318,9 +8333,20 @@ pub const Conn = struct {
         test_delay.hit("live-unknown");
     }
 
+    /// Whether the bind of member `i` has not finished. The store is not the
+    /// set's yet, so what happens to its file is no change of the set, and
+    /// the file gets no stamp (#934). The page has the answer as soon as the
+    /// bind's last commit is visible, which this handle may not have read yet.
+    /// A standby's members are those of its apply record.
+    fn bindUnfinished(conn: *const Conn, i: usize) bool {
+        if (conn.replica or fault.mutated("live-pending-stamped")) return false;
+        return @atomicLoad(u32, &conn.snap.?.pending, .seq_cst) & slotBit(i) != 0;
+    }
+
     /// Member `i`'s database file is synced, and nothing else changes it now.
     fn liveKnown(conn: *Conn, i: usize) void {
         const p = conn.snap orelse return;
+        if (conn.bindUnfinished(i)) return;
         const stamp = &p.live[i];
         const who = LiveStamp.whoOf(conn.paths[i]);
         if (stamp.who != who and !fault.mutated("live-any-who")) return;
@@ -8442,7 +8468,7 @@ pub const Conn = struct {
     /// The file of member `i` as it is now, if `settleLive` gives it a stamp.
     fn settles(conn: *Conn, i: usize) Error!?FileStamp {
         // `acceptChanged` drops the stamp of a store that was changed.
-        if (!conn.has(i) or conn.changed & slotBit(i) != 0) return null;
+        if (!conn.has(i) or conn.changed & slotBit(i) != 0 or conn.bindUnfinished(i)) return null;
         // Main's file lists it still, but its unbind is done.
         if (conn.snap.?.live[i].who == LiveStamp.leaving) if (conn.wal_listed) |listed| if (listed & slotBit(i) == 0) return null;
         return conn.stampOf(i) catch |err| if (fault.mutated("unread-status-settled")) null else err;
@@ -8805,11 +8831,21 @@ pub const Conn = struct {
         return next;
     }
 
+    /// The stores of dead binds, which need no marker table (#934): a file
+    /// without one is not the store that was being bound, which has it before
+    /// main names it, and undoing the bind needs none. If main had the bind's
+    /// last commit before recovery dropped anything, the bind may have been
+    /// whole: the open is refused then, and drops nothing (#930).
+    fn neverBound(conn: *const Conn) u32 {
+        if (fault.mutated("pending-needs-marker")) return 0;
+        return conn.pending & ~(if (fault.mutated("dropped-bind-never-bound")) 0 else conn.rows_listed);
+    }
+
     /// Refuse a set with a file that is not the bound store: the open would do
     /// it after recovery, and the commits that this file lacks would be gone.
     fn requireBound(conn: *Conn, members: u32, markers: *const [max_members]Marker, owners: *const [max_members]?*c.sqlite3) Error!void {
         if (conn.require_markers) for (markers, 0..) |marker, i| {
-            if (members & slotBit(i) != 0 and marker.root == 0) return conn.refuseRecovery("a member has no marker", 0);
+            if (members & ~conn.neverBound() & slotBit(i) != 0 and marker.root == 0) return conn.refuseRecovery("a member has no marker", 0);
         };
         const current = conn.current orelse return;
         const check = current.stores orelse return;
@@ -8970,7 +9006,7 @@ pub const Conn = struct {
         closing.missing = conn.missing;
         const stale = conn.membershipStale(conn.pageMembers().generation) and !fault.mutated("stale-list-stamped");
         for (0..max_members) |i| {
-            if (conn.has(i)) closing.paths[i] = conn.paths[i];
+            if (conn.has(i) and !conn.bindUnfinished(i)) closing.paths[i] = conn.paths[i];
         }
         if (!stale) return true;
         // The mutation records the outdated list.
@@ -8984,7 +9020,7 @@ pub const Conn = struct {
         };
         closing.missing &= closing.listing.mask() & ~members.present;
         for (1..max_members) |i| {
-            closing.paths[i] = if (members.present & slotBit(i) != 0) closing.listing.paths[i] else null;
+            closing.paths[i] = if (members.present & slotBit(i) != 0 and !conn.bindUnfinished(i)) closing.listing.paths[i] else null;
         }
         return true;
     }
@@ -10783,7 +10819,7 @@ pub const Conn = struct {
         // Its first read maps its wal-index; a rebuild it needs runs under
         // R[s] EX with a death check, as for any member (`gateWrite`).
         const markers = try conn.rawU64(bufPrintZ(&sql_buf, "select count(*) from {s}.sqlite_schema where type = 'table' and name = '" ++ marker_table ++ "'", .{schema}) catch return error.Io);
-        if (markers == 0 and conn.require_markers) return error.ProtocolViolation;
+        if (markers == 0 and conn.require_markers and (claim != .key or fault.mutated("pending-needs-marker"))) return error.ProtocolViolation;
         if (conn.member_db[s] == null) return error.ProtocolViolation;
         try conn.pinMapped(s);
         conn.attach_serial[s] +%= 1;

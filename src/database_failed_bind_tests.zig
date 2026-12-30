@@ -544,3 +544,170 @@ test "#911 mutation: a write into a store of an unfinished bind is caught" {
     try c.send("g");
     try testing.expectEqual(test_child.Result{ .exited = 1 }, try c.wait());
 }
+
+// ---- the binder dies, and another file replaces the store (#934)
+
+/// What the process that had the set open does after the bind died.
+const After = enum {
+    closes,
+    /// It dies after a checkpoint of everything.
+    dies,
+    /// It closes with a transaction prepared on main, which keeps an open from
+    /// undoing the bind.
+    prepares,
+    /// There was none.
+    absent,
+};
+const prepared_xid: zova.PreparedXid = @splat(0x34);
+
+fn besideDeadBind(main: [:0]const u8, after: After) !void {
+    var db = try open(main);
+    try test_child.parent.send("o");
+    var byte: [1]u8 = undefined;
+    try test_child.parent.receive(&byte);
+    switch (after) {
+        .prepares => {
+            try db.beginPreparable(.{ .writes = &.{.main} });
+            try db.exec("insert into main.t values (8)");
+            _ = try db.prepareTransaction(prepared_xid);
+        },
+        else => try db.exec("insert into main.t values (8)"),
+    }
+    for (0..cwal.max_members) |i| if (db.cwal_conn.?.has(i)) {
+        _ = db.cwal_conn.?.checkpointMember(i) catch {};
+    };
+    if (after == .dies) cwal.fault.crash();
+    db.deinit();
+}
+
+/// Whether main opens with its row once a new file replaced the store of a
+/// dead bind. `between`: an open comes before that.
+fn opensAfterReplaced(point: []const u8, after: After, between: bool, replicated: bool) !bool {
+    errdefer std.debug.print("^ {s}, {t}, an open in between {}, replicated {}\n", .{ point, after, between, replicated });
+    var s = try Set.init(false, replicated);
+    defer s.deinit();
+    if (after == .absent) try killBinder(&s, point) else {
+        var c = try test_child.spawn(besideDeadBind, .{ s.main, after }, .{ .env = &.{.{ "CWAL_MUTATE", cwal.fault.mutate }} });
+        errdefer c.kill();
+        var byte: [1]u8 = undefined;
+        try c.receive(&byte);
+        try killBinder(&s, point);
+        try c.send("g");
+        const result = try c.wait();
+        if (after == .dies) try testing.expectEqual(test_child.Result.killed, result) else try testing.expectEqual(test_child.Result{ .exited = 0 }, result);
+    }
+    if (between) {
+        var db = try open(s.main);
+        db.deinit();
+    }
+    for ([_][]const u8{ "store.zova", "store.zova-wal", "store.zova-shm" }) |name| s.d.tmp.dir.deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+    try zova.createVectorStore(s.store);
+    for (0..2) |_| {
+        var db = open(s.main) catch |err| {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            return false;
+        };
+        defer db.deinit();
+        try testing.expect(!try listsStore(&db));
+        if (after == .prepares) try testing.expectEqual(.committed, (try db.resolvePrepared(prepared_xid, .commit)).outcome);
+        try testing.expectEqual(@intFromBool(after != .absent), try count(&db, "select count(*) from main.t"));
+        try membership.expectHealthy(&db);
+    }
+    // The new file is a store like any other.
+    var db = try open(s.main);
+    defer db.deinit();
+    try db.bindVectorStore(s.store);
+    try db.exec(both);
+    return true;
+}
+
+test "#934 the store of a dead bind is replaced: the database opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var refused: usize = 0;
+    for ([_]bool{ false, true }) |replicated| for (std.enums.values(After)) |after| for ([_]bool{ false, true }) |between| {
+        for ([_][]const u8{ "bind-pending", "bind-attached", "bind-committing" }) |point| if (!(opensAfterReplaced(point, after, between, replicated) catch |err| {
+            if (@errorReturnTrace()) |t| std.debug.dumpErrorReturnTrace(t);
+            return err;
+        })) {
+            refused += 1;
+            std.debug.print("#934 {s}, {t}, an open in between {}, replicated {}: refused: {s}\n", .{ point, after, between, replicated, zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse "" });
+        };
+    };
+    try testing.expectEqual(@as(usize, 0), refused);
+}
+
+test "#934 mutation live-pending-stamped: it does not" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    membership.setMutation("live-pending-stamped");
+    defer membership.setMutation("");
+    // A process that dies leaves no note: only one that closes does.
+    for ([_]After{ .closes, .prepares }) |after| try testing.expect(!try opensAfterReplaced("bind-attached", after, false, false));
+}
+
+test "#934 mutation pending-needs-marker: it does not" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    membership.setMutation("pending-needs-marker");
+    defer membership.setMutation("");
+    for (std.enums.values(After)) |after| try testing.expect(!try opensAfterReplaced("bind-attached", after, false, false));
+}
+
+test "#934 mutation pending-marker-read: the set's state cannot be read" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    membership.setMutation("pending-marker-read");
+    defer membership.setMutation("");
+    try testing.expectError(error.SqliteError, opensAfterReplaced("bind-attached", .prepares, false, false));
+}
+
+var first: Database = undefined;
+
+fn checkpointThenDie(name: []const u8) void {
+    if (std.mem.eql(u8, name, "bind-attached")) _ = first.cwal_conn.?.checkpointMember(0) catch {};
+    if (std.mem.eql(u8, name, "bind-committed")) test_child.exit(7);
+}
+
+/// A bind that main's file has unfinished, and main's WAL whole.
+fn bindInWal(main: [:0]const u8, store: [:0]const u8) !void {
+    first = try open(main);
+    var db = try open(main);
+    cwal.test_delay.point_hook = checkpointThenDie;
+    try db.bindVectorStore(store);
+}
+
+/// A handle that opens the set and dies after a commit in both files.
+fn commitThenDie(main: [:0]const u8) !void {
+    var db = try open(main);
+    try db.exec(both);
+    test_child.exit(7);
+}
+
+/// Whether a file that replaces the store is refused as one, after a bind whose
+/// last commit was in the WALs only.
+fn wholeBindChecked() !bool {
+    var s = try Set.init(false, false);
+    defer s.deinit();
+    const env = [_][2][]const u8{.{ "CWAL_MUTATE", cwal.fault.mutate }};
+    var c = try test_child.spawn(bindInWal, .{ s.main, s.store }, .{ .env = &env });
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try c.wait());
+    c = try test_child.spawn(commitThenDie, .{s.main}, .{ .env = &env });
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try c.wait());
+    for ([_][]const u8{ "store.zova", "store.zova-wal", "store.zova-shm" }) |name| s.d.tmp.dir.deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+    try zova.createVectorStore(s.store);
+    var db = open(s.main) catch |err| {
+        const detail = zova.takeErrorDetail(err) orelse return false;
+        return std.mem.indexOf(u8, detail, "was changed or replaced outside Zova") != null;
+    };
+    db.deinit();
+    return false;
+}
+
+test "#934 a bind whose last commit is whole: a file that replaces the store is refused" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    try testing.expect(try wholeBindChecked());
+}
+
+test "#934 mutation wal-bind-unfinished: nothing shows that the file was replaced" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    membership.setMutation("wal-bind-unfinished");
+    defer membership.setMutation("");
+    try testing.expect(!try wholeBindChecked());
+}

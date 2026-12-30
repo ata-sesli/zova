@@ -221,6 +221,13 @@ test "#930: an open that recovery refuses drops no commit, although nothing show
     }
 }
 
+test "#934 mutation dropped-bind-never-bound: an open drops a bind that was whole, and its commits" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("live-unseen,dropped-bind-never-bound");
+    defer setMutation("");
+    try testing.expect(!try refusedKeeps(.new_store, true, true));
+}
+
 test "#930 mutation bind-unstamped: nothing shows that the file of a store was replaced after its bind" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     setMutation("bind-unstamped");

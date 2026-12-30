@@ -36,6 +36,13 @@ a `zova relocate-stores` that was refused because another database had bound the
 given file switched it off: an older copy at the store's recorded path then opened
 without an error and without the newest commits (#931).
 
+## A store whose bind was interrupted
+
+After a process died during a bind, replacing that store's file could make the
+main database refuse to open with `CommitSetNeedsRepair`, although the store never
+belonged to it, and the advice in the message did not work. The database now opens
+(#934).
+
 ## A store that another database bound
 
 - If a store's file was moved without its `-cwal-own` file, another database can
