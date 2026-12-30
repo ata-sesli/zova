@@ -355,11 +355,11 @@ fn openOutOfWal(images: bool, read_only: bool, fails: Fails) !void {
     defer before.deinit();
     fails.arm("journal");
     const result = open(set.main, read_only);
-    const failed = fails.disarm();
+    _ = fails.disarm();
     var after = try Files.read(set.tmp.dir);
     defer after.deinit();
     try before.expectSame(&after);
-    if (failed) try expectUnsure(result);
+    try testing.expectError(error.BoundStoreInvalid, result);
     try testing.expectError(error.BoundStoreInvalid, open(set.main, read_only));
 }
 
@@ -369,6 +369,18 @@ test "#920 a store out of WAL mode is not switched when the check for it fails" 
         errdefer std.debug.print("#920 images {}, read-only {}, {any}\n", .{ images, read_only, fails });
         try openOutOfWal(images, read_only, fails);
     };
+}
+
+test "#920 a set whose stores are in WAL mode opens when that check never works" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |read_only| {
+        var set = try Set.init();
+        defer set.deinit();
+        Fails.always.arm("journal");
+        const result = open(set.main, read_only);
+        try testing.expect(Fails.always.disarm());
+        try result;
+    }
 }
 
 test "#920 mutation unsure-journal is caught" {

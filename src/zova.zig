@@ -1663,7 +1663,7 @@ pub const Database = struct {
     /// report. A protected file's page 1 is transformed (#359) and only a
     /// CWAL set, all in WAL mode, protects one.
     /// `moves` are the new files of moved stores.
-    fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove) Error!void {
+    fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove, look: *cwal_set.Look) Error!void {
         if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path, "rollback");
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
@@ -1671,7 +1671,7 @@ pub const Database = struct {
         var rows = loadBoundStoreRows(std.heap.c_allocator, &db) catch |err| return if (mayBeTorn(err)) {} else err;
         defer rows.deinit(std.heap.c_allocator);
         for (rows.items) |row| {
-            if (!try cwal_set.storeMayOpen(row.path) or try cwal_set.isProtected(row.path)) continue;
+            if (!cwal_set.storeMayOpen(row.path, look) or try cwal_set.isProtected(row.path)) continue;
             if (!try wal_mode.fileIsWal(row.path)) return wal_mode.refuseMemberOutOfWal(row.path, "rollback");
         }
     }
@@ -1838,7 +1838,7 @@ pub const Database = struct {
     /// With `drop`, for `dropLostStores`: the stores it names have no file.
     /// Both, if that call also names moved stores.
     fn openCwal(path: [:0]const u8, options: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, relocation: ?*relocate.Relocation, drop: ?*drop_lost.Drop, look: *cwal_set.Look) cwal_set.OpenError!Database {
-        if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{});
+        if (!wal_mode.mutated(.open_allows_rollback)) try refuseCwalMemberOutOfWal(path, if (relocation) |r| r.moves else &.{}, look);
         const conn = try cwal_set.open(path, options, relocation, drop, look);
         var raw = cwal_set.connection(conn);
         errdefer cwal_set.close(conn, &raw);

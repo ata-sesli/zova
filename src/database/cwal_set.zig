@@ -884,6 +884,9 @@ pub const Look = struct {
     failed_check: bool = false,
     /// An attempt rolled back a commit that a crash had interrupted.
     rolled_back: bool = false,
+    /// The system did not say whether a listed store is there, so the check
+    /// of its journal mode is still to do (`storeMayOpen`).
+    mode_unchecked: bool = false,
 
     /// Call before each reading of the set.
     pub fn begin(_: *Look) void {
@@ -1123,6 +1126,10 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         defer if (recovery) |*applier| applier.close();
         var members = if (is_standby) try standbyMembers(path) else try listedMembers(path, routing.?, look.gate >= 0);
         defer members.deinit();
+        if (look.mode_unchecked and !is_standby) for (members.paths[1..members.len], members.slots[1..members.len]) |store, slot| {
+            if (members.pending & @as(u32, 1) << @intCast(slot) != 0) continue;
+            if (!try isProtected(store) and !try wal_mode.fileIsWal(store)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+        };
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
         // record, and has not opened yet.
@@ -3732,20 +3739,16 @@ pub fn hasStandbyDir(main_path: []const u8) Error!bool {
     return certainlyExists(dir, "standby", "the database is a replication standby");
 }
 
-/// Whether an open could reach the store file at `path`, which puts it in WAL
-/// mode if it is not. Not one that is missing, or that this process may not
-/// look for: SQLite cannot open that one either, and says so. Any other error
-/// may be gone at the open that follows.
-pub fn storeMayOpen(path: []const u8) Error!bool {
+/// Whether the store file at `path` is there, for the check of its journal
+/// mode before the open, which would switch it to WAL. If the system does not
+/// say, `openSet` checks the store once it has found it: main's file can still
+/// list one that was unbound, on a disk that died since (#920).
+pub fn storeMayOpen(path: []const u8, look: *Look) bool {
     if (!available) return filesystem.canAccess(path, .{});
     const checked = if (cwal.fault.shouldFail("check-journal")) error.InputOutput else std.Io.Dir.cwd().access(paths.defaultIo(), path, .{});
-    checked catch |err| switch (err) {
-        error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.SymLinkLoop, error.NameTooLong, error.BadPathName => return false,
-        else => {
-            if (cwal.fault.mutated("unsure-journal")) return false;
-            filesystem.setDetail(error.CantOpen, "the system did not say whether {s} exists, so Zova cannot tell whether the store is in WAL mode; nothing was changed; try again", .{path});
-            return error.CantOpen;
-        },
+    checked catch |err| {
+        if (err != error.FileNotFound and !cwal.fault.mutated("unsure-journal")) look.mode_unchecked = true;
+        return false;
     };
     return true;
 }
