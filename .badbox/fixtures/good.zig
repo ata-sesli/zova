@@ -324,3 +324,8 @@ fn activate(self: *Database, conn: *Conn, slot: u8) Error!void {
         return err;
     };
 }
+
+fn walSize(wal: [:0]const u8) Error!i64 {
+    const fd: c_int = os.open(wal, .{ .access = .read_write }) catch |err| if (err == error.NotFound) -1 else return error.Io;
+    return if (fd >= 0) fileSize(fd) orelse error.Io else 0;
+}

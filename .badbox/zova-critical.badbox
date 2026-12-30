@@ -866,6 +866,22 @@ rule zig/failed-bind-unsettled for zig {
   }
 }
 
+# #886: recovery took a WAL that it could not open for one that does not exist,
+# and left a dead commit's frames in it.
+rule zig/unopened-as-missing for zig {
+  summary "A file that cannot be opened counts as one that is not there"
+  find code(attempt, handler) `attempt catch handler`
+  where text(attempt) matches "\\bos\\.open\\("
+  where text(handler) matches "^-1$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "Only `error.NotFound` means that there is no file; return every other error"
+    evidence "failed opens taken for a missing file"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1260,6 +1276,14 @@ test zig/failed-bind-unsettled "reports a bind that does not look what became of
   expect findings 1
 }
 test zig/failed-bind-unsettled "accepts one that asks main's list" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/unopened-as-missing "reports a failed open that counts as no file" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/unopened-as-missing "accepts one that looks at the error" {
   input "fixtures/good.zig"
   expect findings 0
 }

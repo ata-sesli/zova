@@ -120,6 +120,10 @@ test "database_failed_read_tests suite" {
     _ = @import("database_failed_read_tests.zig");
 }
 
+test "database_store_leftover_tests suite" {
+    _ = @import("database_store_leftover_tests.zig");
+}
+
 test "database_failed_bind_tests suite" {
     _ = @import("database_failed_bind_tests.zig");
 }

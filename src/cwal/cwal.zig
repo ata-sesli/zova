@@ -4782,6 +4782,10 @@ pub const Conn = struct {
     /// another set. The claim stays exclusive and the record as it is until
     /// recovery succeeded (#716).
     unrecorded: u32 = 0,
+    /// Stores claimed for recovery that have no record, whose record names
+    /// this set by an older path, or that only a dead bind's key lists. As
+    /// for `unrecorded`: a refused open changes no record (#894).
+    record_due: u32 = 0,
     rows_unread: bool = false,
     /// Main keeps the source history: a commit of its WAL may be in there.
     archives: bool = false,
@@ -6972,7 +6976,7 @@ pub const Conn = struct {
             if (!conn.has(i)) continue;
             conn.member_id[i] = ids[i];
             var refused: Refused = .busy;
-            conn.own_fd[i] = conn.acquireMember(conn.paths[i], id, if (i == 0) .any else if (conn.pending & slotBit(i) != 0) .key else .file, &refused) catch |err| {
+            conn.own_fd[i] = conn.acquireMember(conn.paths[i], id, if (i == 0) .any else if (conn.pending & slotBit(i) != 0) .{ .key = true } else .file, &refused) catch |err| {
                 // #295 section 9.3: once every handle of the set is gone,
                 // main's database file can still list a store that a removal
                 // or an undo took out (not yet checkpointed), and another set
@@ -6989,6 +6993,7 @@ pub const Conn = struct {
                 continue;
             };
             if (refused == .unrecorded) conn.unrecorded |= slotBit(i);
+            if (refused == .due) conn.record_due |= slotBit(i);
         }
     }
 
@@ -7005,8 +7010,8 @@ pub const Conn = struct {
         /// names another database that exists. The record stays as it was
         /// until `recordClaim`.
         bind,
-        /// The pending key of a bind that died.
-        key,
+        /// The pending key of a bind that died; true: as `Row.deferred`.
+        key: bool,
         /// A row of main's database file, which can lag main's WAL. As with
         /// `Row.deferred`.
         file,
@@ -7019,10 +7024,19 @@ pub const Conn = struct {
         const Row = struct {
             /// Its binding's id.
             binding: ?BindingId,
-            /// Keep the claim exclusive, and a record that names another set
-            /// as it is, for `recordRecovered`.
+            /// Keep the claim exclusive, and the record as it is, for
+            /// `recordRecovered`.
             deferred: bool = false,
         };
+
+        fn deferred(claim: Claim) bool {
+            return switch (claim) {
+                .file => true,
+                .row => |row| row.deferred,
+                .key => |late| late,
+                .any, .bind, .relocated => false,
+            };
+        }
     };
 
     /// Why `acquireMember` failed with MemberOwned.
@@ -7043,6 +7057,9 @@ pub const Conn = struct {
         /// Not refused: claimed, with the record of another set kept
         /// (`Claim.Row.deferred`).
         unrecorded,
+        /// As `unrecorded`, for one without the record of another set, or
+        /// listed by a dead bind's key.
+        due,
     };
 
     /// Whom a store's record names.
@@ -7059,7 +7076,7 @@ pub const Conn = struct {
     fn recordedSet(conn: *const Conn, fd: c_int, id: []const u8) Error!Recorded {
         var buf: [1300]u8 = undefined;
         const text = (try readRecord(fd, &buf)) orelse return .none;
-        if (std.mem.eql(u8, text, id)) return .ours;
+        if (OwnerRecord.is(text, id)) return .ours;
         const record = OwnerRecord.parse(text) orelse return .none;
         if (std.mem.eql(u8, record.path, conn.paths[0]) and !fault.mutated("shared-with-itself")) return .ours;
         var path_buf: [1300]u8 = undefined;
@@ -7083,23 +7100,37 @@ pub const Conn = struct {
         dev: u64,
         ino: u64,
 
+        /// The first whole record in `text`. The end of an older, longer one
+        /// can follow it (`putRecord`).
         fn parse(text: []const u8) ?OwnerRecord {
             const head = "cwal-2\n";
-            if (!std.mem.startsWith(u8, text, head) or !std.mem.endsWith(u8, text, "\n")) return null;
-            const body = text[head.len .. text.len - 1];
+            if (!std.mem.startsWith(u8, text, head)) return null;
+            const body = text[head.len..];
             // A path may hold a newline.
-            const at = std.mem.lastIndexOfScalar(u8, body, '\n') orelse return null;
-            const colon = std.mem.indexOfScalarPos(u8, body, at, ':') orelse return null;
-            if (at == 0) return null;
-            return .{
-                .path = body[0..at],
-                .dev = std.fmt.parseUnsigned(u64, body[at + 1 .. colon], 10) catch return null,
-                .ino = std.fmt.parseUnsigned(u64, body[colon + 1 ..], 10) catch return null,
-            };
+            var at = std.mem.indexOfScalar(u8, body, '\n') orelse return null;
+            var last: ?OwnerRecord = null;
+            while (std.mem.indexOfScalarPos(u8, body, at + 1, '\n')) |end| : (at = end) {
+                const line = body[at + 1 .. end];
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                if (at == 0) continue;
+                last = .{
+                    .path = body[0..at],
+                    .dev = std.fmt.parseUnsigned(u64, line[0..colon], 10) catch continue,
+                    .ino = std.fmt.parseUnsigned(u64, line[colon + 1 ..], 10) catch continue,
+                };
+                if (!fault.mutated("owner-last-record")) break;
+            }
+            return last;
+        }
+
+        /// Whether the first record in `text` is `id` (`identity`).
+        fn is(text: []const u8, id: []const u8) bool {
+            return if (fault.mutated("owner-last-record")) std.mem.eql(u8, text, id) else std.mem.startsWith(u8, text, id);
         }
     };
 
-    /// The record in an open `-cwal-own`, null if there is none.
+    /// The bytes of an open `-cwal-own`, null if it is empty: a record, which
+    /// the end of an older one can follow (`OwnerRecord.parse`).
     fn readRecord(fd: c_int, buf: []u8) Error!?[]const u8 {
         const size = fileSize(fd) orelse return error.Io;
         if (size <= 0 or size > buf.len) return null;
@@ -7107,6 +7138,11 @@ pub const Conn = struct {
         const got = os.pread(fd, buf.ptr, len, 0);
         if (got < 0 or @as(usize, @intCast(got)) != len) return error.Io;
         return buf[0..len];
+    }
+
+    fn recordIs(fd: c_int, id: []const u8) Error!bool {
+        var buf: [1300]u8 = undefined;
+        return OwnerRecord.is(try readRecord(fd, &buf) orelse return false, id);
     }
 
     /// Whether this handle may claim the store at `path`, which nobody holds
@@ -7205,6 +7241,10 @@ pub const Conn = struct {
     /// database by then. A bind waits for nothing that this handle can hold
     /// while it has the claim (`cwal_set.claimStore`), so the two waits form no
     /// circle.
+    ///
+    /// The open of a dead set holds its claims until its recovery accepted the
+    /// stores. An open of the same database waits for that as it would at the
+    /// set's gate, however long it takes.
     fn acquireMember(conn: *Conn, path: [:0]const u8, id: []const u8, claim: Claim, refused: *Refused) Error!c_int {
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
         const as: Claim = switch (claim) {
@@ -7213,13 +7253,18 @@ pub const Conn = struct {
             .file => if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = null } else claim,
             .row => |row| if (conn.peek == null) .any else if (conn.relocation != null) .{ .relocated = row.binding } else claim,
         };
+        const opens = as.deferred() and !fault.mutated("own-recovery-busy");
+        var beside = false;
         while (true) {
             refused.* = .busy;
             return conn.acquireMemberOnce(path, id, as, null, refused) catch |err| {
                 if (err != error.MemberOwned) return err;
                 if (refused.* == .claiming and !fault.mutated("bind-owns-at-once")) {
                     if (conn.claim_deadline == 0) conn.claim_deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
-                    if (monotonicNs() >= conn.claim_deadline) {
+                    const waited = beside;
+                    beside = opens and try conn.openedBeside();
+                    // Once more after the other open ended.
+                    if (monotonicNs() >= conn.claim_deadline and !beside and !waited) {
                         if (try conn.recordNamesOther(path, id)) return err;
                         return error.Busy;
                     }
@@ -7229,6 +7274,15 @@ pub const Conn = struct {
                 continue;
             };
         }
+    }
+
+    /// Whether another handle holds this set's gate, as one does while it
+    /// opens. Not while this handle does.
+    fn openedBeside(conn: *const Conn) Error!bool {
+        if (conn.gate_held) return false;
+        const fd = try openSideFile(conn.paths[0], "gate");
+        defer os.close(fd);
+        return !lock(fd, .shared, .no_wait);
     }
 
     /// Whether the record beside the store at `path` names another database
@@ -7318,30 +7372,29 @@ pub const Conn = struct {
                 return error.MemberOwned;
             }
             // Test mutation: claim first, as before #710.
-            if (claim != .any and !fault.mutated("claim-before-record")) switch (try conn.recordedSet(fd, id)) {
-                .ours => {},
-                else => |recorded| switch (try conn.mayTake(path, claim, recorded, fd)) {
+            if (claim != .any and !fault.mutated("claim-before-record")) {
+                const recorded = try conn.recordedSet(fd, id);
+                if (recorded != .ours) switch (try conn.mayTake(path, claim, recorded, fd)) {
                     .no, .shared => |taking| {
                         refused.* = if (taking == .shared) .shared else .recorded;
                         return error.MemberOwned;
                     },
-                    .yes => if ((claim == .file or claim == .row and claim.row.deferred) and recorded != .none and !fault.mutated("reset-store-recorded")) {
-                        refused.* = .unrecorded;
-                        if (try conn.claimedElsewhere(fd)) try conn.forgetStamps();
-                        return fd;
-                    },
-                },
-            };
+                    .yes => {},
+                };
+                const others = (recorded == .other or recorded == .gone) and claim != .key;
+                if (claim.deferred() and !fault.mutated(if (others) "reset-store-recorded" else "unrecorded-store-claimed") and
+                    (recorded != .ours or !try recordIs(fd, id)))
+                {
+                    refused.* = if (others) .unrecorded else .due;
+                    if (try conn.claimedElsewhere(fd)) try conn.forgetStamps();
+                    return fd;
+                }
+            }
             const by_other = try conn.claimedElsewhere(fd);
-            const late = fault.mutated("forgotten-late");
-            if (by_other and !late) try conn.forgetStamps();
-            const wrote = os.pwrite(fd, id.ptr, id.len, 0);
-            if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
-            os.truncate(fd, id.len) catch return error.Io;
-            // So that the next open at the other path finds this one.
-            if (by_other) os.sync(fd, .full) catch return error.Io;
+            if (by_other) try conn.forgetStamps();
+            // Synced so that the next open at the other path finds this one.
+            try putRecord(fd, id, by_other);
             test_delay.hit("claim-recorded");
-            if (by_other and late) try conn.forgetStamps();
             // flock(2) converts by unlocking first; openers wait at the gate.
             if (!lock(fd, .shared, .wait)) return error.Io;
             return fd;
@@ -7354,7 +7407,7 @@ pub const Conn = struct {
         }
         var buf: [1300]u8 = undefined;
         const recorded = try readRecord(fd, &buf);
-        if (recorded != null and std.mem.eql(u8, recorded.?, id)) return fd;
+        if (recorded != null and OwnerRecord.is(recorded.?, id)) return fd;
         refused.* = .held;
         return error.MemberOwned;
     }
@@ -7371,57 +7424,90 @@ pub const Conn = struct {
         defer allocator.free(full);
         const id = try conn.identity();
         defer allocator.free(id);
-        try writeOwner(fd, full, id);
+        try writeOwner(fd, full, id, true);
         // The slot may still show the store that had it before.
         if (!fault.mutated("live-slot-kept")) try conn.liveForget(s, full);
         test_delay.hit("bind-recorded");
     }
 
-    /// Write `id` as the record of the store at `path`, durably, and share
-    /// the claim `fd` of it.
-    fn writeOwner(fd: c_int, path: []const u8, id: []const u8) Error!void {
+    /// Write `id` as the record in `fd`, and sync it if `durable`. The caller
+    /// holds the store's gate and its ownership exclusively. A death at any
+    /// point leaves the record of before or this one, never none: a store
+    /// without a record is anybody's (#894). So the new one is written over
+    /// the old one, and only then is the rest of a longer one cut off.
+    fn putRecord(fd: c_int, id: []const u8, durable: bool) Error!void {
+        const modelled = hooks and durable;
+        const cell = if (hooks) raw_file.Cell("own") else struct {};
+        const longer = (fileSize(fd) orelse return error.Io) > id.len;
+        // Test mutation: cut first.
+        if (fault.mutated("owner-cut-first")) os.truncate(fd, 0) catch return error.Io;
+        test_delay.hit("owner-write");
+        const held = if (modelled) switch (cell.write(fd, id, 0)) {
+            .write => false,
+            .held => true,
+            .failed => return error.Io,
+        } else false;
+        if (!held) {
+            const wrote = os.pwrite(fd, id.ptr, id.len, 0);
+            if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
+        }
+        test_delay.hit("owner-written");
+        if (longer) {
+            // The cut must not reach the disk before the record.
+            try syncRecord(fd, modelled);
+            if (modelled and !cell.truncating(fd, id.len)) return error.Io;
+            os.truncate(fd, id.len) catch return error.Io;
+            test_delay.hit("owner-cut");
+        }
+        // Test mutation: the record may not survive a power loss.
+        if (durable and !fault.mutated("claim-record-unsynced")) try syncRecord(fd, modelled);
+    }
+
+    fn syncRecord(fd: c_int, modelled: bool) Error!void {
+        const cell = if (hooks) raw_file.Cell("own") else struct {};
+        if (modelled and !cell.syncing(fd)) return error.Io;
+        os.sync(fd, .full) catch return error.Io;
+        if (modelled) cell.synced(fd);
+    }
+
+    /// Write `id` as the record of the store at `path`, and share the claim
+    /// `fd` of it.
+    fn writeOwner(fd: c_int, path: []const u8, id: []const u8, durable: bool) Error!void {
         const gate = try openSideFile(path, "mgate");
         defer os.close(gate);
         if (!lock(gate, .exclusive, .wait)) return error.Io;
-        const cell = if (hooks) raw_file.Cell("own") else struct {};
         var buf: [1300]u8 = undefined;
         const recorded = try readRecord(fd, &buf);
         // Another handle of this set may hold the store too, which then has
         // its record already.
         if (recorded == null or !std.mem.eql(u8, recorded.?, id)) {
-            const held = if (hooks) switch (cell.write(fd, id, 0)) {
-                .write => false,
-                .held => true,
-                .failed => return error.Io,
-            } else false;
-            if (!held) {
-                const wrote = os.pwrite(fd, id.ptr, id.len, 0);
-                if (wrote < 0 or @as(usize, @intCast(wrote)) != id.len) return error.Io;
-            }
-            if (hooks and !cell.truncating(fd, id.len)) return error.Io;
-            os.truncate(fd, id.len) catch return error.Io;
-        }
-        // Test mutation: the record may not survive a power loss.
-        if (!fault.mutated("claim-record-unsynced")) {
-            if (hooks and !cell.syncing(fd)) return error.Io;
-            os.sync(fd, .full) catch return error.Io;
-            if (hooks) cell.synced(fd);
-            try protect.syncParent(path);
-        }
+            try putRecord(fd, id, durable);
+        } else if (durable) try syncRecord(fd, hooks);
+        if (durable and !fault.mutated("claim-record-unsynced")) try protect.syncParent(path);
         if (!lock(fd, .shared, .wait)) return error.Io;
     }
 
-    /// Recovery kept every commit that names the stores it claimed from
-    /// another set's record: they are this set's again.
+    /// Recovery accepted the stores that this open claimed: record that they
+    /// are this set's. Those that another set's record named are its own
+    /// again only if main still lists them.
     fn recordRecovered(conn: *Conn) Error!void {
-        if (conn.unrecorded == 0) return;
+        try conn.recordStores(conn.unrecorded & ~conn.unlisted(), true);
+        try conn.recordStores(conn.record_due, false);
+    }
+
+    /// Record the claims of `stores` (`unrecorded` or `record_due`).
+    fn recordStores(conn: *Conn, stores: u32, others: bool) Error!void {
+        if (stores == 0) return;
         const id = try conn.identity();
         defer allocator.free(id);
         for (1..max_members) |s| {
-            // Main no longer lists it.
-            if (conn.unrecorded & ~conn.unlisted() & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
-            try writeOwner(conn.own_fd[s], conn.paths[s], id);
+            if (stores & slotBit(s) == 0 or conn.own_fd[s] < 0) continue;
+            // Synced so that the next open at the other path finds this one.
+            const durable = others or try conn.claimedElsewhere(conn.own_fd[s]);
+            try writeOwner(conn.own_fd[s], conn.paths[s], id, durable);
+            if (!others) test_delay.hit("claim-recorded");
             conn.unrecorded &= ~slotBit(s);
+            conn.record_due &= ~slotBit(s);
         }
     }
 
@@ -7565,7 +7651,7 @@ pub const Conn = struct {
         defer allocator.free(id);
         var refused: Refused = .busy;
         conn.claim_deadline = 0;
-        return conn.acquireMember(full, id, .key, &refused) catch |err| {
+        return conn.acquireMember(full, id, .{ .key = false }, &refused) catch |err| {
             if (err != error.MemberOwned) return err;
             return if (refused == .busy) error.Busy else null;
         };
@@ -7646,13 +7732,14 @@ pub const Conn = struct {
                 if (owners[j]) |owner| _ = c.sqlite3_close(owner);
                 owners[j] = null;
                 conn.unrecorded &= ~slotBit(j);
+                conn.record_due &= ~slotBit(j);
                 conn.changed &= ~slotBit(j);
                 conn.forgetMember(j, .release);
             }
             if (file == null or file.?.links > 1) continue;
             const row = listing.pending & slotBit(s) == 0;
             var refused: Refused = .busy;
-            const fd = conn.acquireMember(path, id, if (row) .{ .row = .{ .binding = listing.bindings[s], .deferred = true } } else .key, &refused) catch |err| {
+            const fd = conn.acquireMember(path, id, if (row) .{ .row = .{ .binding = listing.bindings[s], .deferred = true } } else .{ .key = true }, &refused) catch |err| {
                 if (err != error.MemberOwned) return err;
                 conn.log("slot {d}: {s} listed in main's WAL is owned by another set", .{ s, path });
                 if (row and conn.relocation == null and !fault.mutated("shared-refused-late") and (refused == .shared or refused == .held and try conn.sharesHeld(path, listing.bindings[s]))) {
@@ -7672,6 +7759,7 @@ pub const Conn = struct {
             };
             conn.owned_elsewhere &= ~slotBit(s);
             if (refused == .unrecorded) conn.unrecorded |= slotBit(s);
+            if (refused == .due) conn.record_due |= slotBit(s);
             conn.log("slot {d}: {s} added from main's WAL", .{ s, path });
             conn.paths[s] = path;
             conn.schemas[s] = listing.schemas[s].?;
@@ -8414,7 +8502,8 @@ pub const Conn = struct {
             conn.log("recover member {d}: marker reset by another set's bind, back to {d}", .{ i, newest.txn });
             if (!fault.mutated("reset-marker-kept")) try restoreMarker(owner, newest);
         }
-        try conn.recordRecovered();
+        // The others wait for recovery (`record_due`).
+        try conn.recordStores(conn.unrecorded & ~conn.unlisted(), true);
     }
 
     fn restoreMarker(owner: *c.sqlite3, marker: Marker) Error!void {
@@ -10177,7 +10266,7 @@ pub const Conn = struct {
                 if (target & ~conn.present & slotBit(s) == 0) continue;
                 const key = listing.pending & slotBit(s) != 0;
                 var refused: Refused = .busy;
-                conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .key else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
+                conn.attachMember(s, listing.paths[s].?, listing.schemas[s].?, if (key) .{ .key = false } else .{ .row = .{ .binding = listing.bindings[s] } }, &refused) catch |err| {
                     // Nothing to undo in a dead bind's store that is gone.
                     if (key and err == error.Sqlite and missing.take() != null) {
                         conn.log("slot {d}: a dead bind's store is gone", .{s});
@@ -13830,7 +13919,7 @@ pub const Conn = struct {
                     rolled = false;
                     continue;
                 }
-                conn.rollBackMember(m, &saved[m], conn.marker_num, deadline, true) catch {
+                conn.rollBackMember(m, &saved[m], deadline, true) catch {
                     rolled = false;
                 };
             }
@@ -14920,7 +15009,7 @@ pub const Conn = struct {
         // 5. Torn: put each write member back at its saved header.
         for (0..max_members) |s| {
             if (wmask & slotBit(s) == 0) continue;
-            try conn.rollBackMember(s, &saved[s], rec.num, deadline, if (fault.mutated("dead-commit-uncut"))
+            try conn.rollBackMember(s, &saved[s], deadline, if (fault.mutated("dead-commit-uncut"))
                 rec.op & prep_flag == 0
             else
                 rec.op & prep_flag != 0 and fault.mutated("fence-prep-uncut"));
@@ -14981,18 +15070,20 @@ pub const Conn = struct {
     /// A WAL cut to its header proves that the set cut it, here or in
     /// `discardUnpublished`: SQLite empties a WAL to 0 bytes or deletes it.
     /// So a rollback that died after its truncation runs again the same way,
-    /// and a WAL that someone else emptied is refused (`num` is the
-    /// commit's marker number).
+    /// and a WAL that someone else emptied is refused.
     ///
     /// `after_prepare`: the frames are those of a prepare that has written its
     /// commit frame, and may stay (`leavesFrames`).
-    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, num: u64, deadline: u64, after_prepare: bool) Error!void {
+    fn rollBackMember(conn: *Conn, s: usize, saved: *const [48]u8, deadline: u64, after_prepare: bool) Error!void {
         const now = monotonicNs();
         const f = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
         const shm = shmOf(f) orelse return error.ProtocolViolation;
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[s]) catch return error.Io;
-        const fd: c_int = os.open(wal, .{ .access = .read_write }) catch -1;
+        // Only a file that is not there is an empty WAL. One that cannot be
+        // opened now may hold the commit's frames (#886).
+        const fd: c_int = (if (fault.shouldFail("rollback-open-wal")) error.Io else os.open(wal, .{ .access = .read_write })) catch |err|
+            if (err == error.NotFound or fault.mutated("unopened-wal-missing")) -1 else return error.Io;
         defer if (fd >= 0) {
             os.close(fd);
         };
@@ -15013,11 +15104,11 @@ pub const Conn = struct {
             var live: [48]u8 = undefined;
             const empty = (readHeaderCopies(f, &live) orelse return error.ProtocolViolation) and hdrMx(&live) == 0;
             // Nobody but the set was here, or the WAL was empty before the
-            // commit and stayed so. `outsideWork` has told apart a commit
-            // with a number that was checkpointed meanwhile; main is always
-            // mapped, and a standby's files refuse a plain connection.
-            const known = got == file_hdr.len or
-                (empty and hdrMx(saved) == 0 and (num != 0 or s == 0 or conn.replica));
+            // commit and stayed so: no commit that it held is missing.
+            // `outsideWork` has told apart a commit over several files that
+            // was checkpointed meanwhile. One to this file alone is in the
+            // database file or not, and nobody was told that it succeeded.
+            const known = got == file_hdr.len or (empty and hdrMx(saved) == 0 and !fault.mutated("unwritten-wal-refused"));
             if (!known and !fault.mutated("emptied-wal-trusted")) {
                 conn.log("fence member {d}: its WAL was emptied from outside the protocol", .{s});
                 last_recovery = "refused";

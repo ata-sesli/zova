@@ -161,7 +161,7 @@ These errors report a conflict with another handle:
 | Error | Where it occurs | Waits for the busy timeout | Transaction afterwards | What to do |
 | --- | --- | --- | --- | --- |
 | Busy | Starting an immediate transaction, or a write outside a transaction, while another handle holds a member it needs | Yes | None was started; the write did nothing | Retry the call, or raise the busy timeout |
-| Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
+| Busy | An open, a bind, `relocateStores` or the first use of a store that was just bound, while another database's bind takes one of the store files it needs, or another database recovers one that has no owner recorded | Yes | None was started; nothing was changed | Retry the call, or raise the busy timeout |
 | Conflict | After a failed call that took your transaction with it ([below](#several-writers-on-a-cwal-set)) | No | Already rolled back; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | Conflict | A transaction started with `begin`: at a write, or at its commit | Only for the first member it writes | Still open; every later statement and commit fails until the rollback | Roll back and run the transaction again |
 | CommitSetBroken, CommitSetNeedsRepair, MemberOwned | At open, at `begin` or at a commit, also that of a single write | No | See the second table below | See the second table below |
@@ -597,6 +597,8 @@ Commits cost the same as without the protocol, and opening a database costs more
   free until it has recorded the new owner, nothing shows whose the store is.
   An open, `zova relocate-stores`, another bind, or a handle that attaches the
   store waits then, up to the busy timeout, and fails with `Busy` after that.
+  The same holds while another database recovers its stores after a crash and
+  the store has no owner recorded yet.
   If the store's record names another existing database by then, it fails with
   `MemberOwned` instead, as below.
 - **A store that another database bound since.** The first database leaves
