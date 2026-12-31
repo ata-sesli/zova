@@ -2412,7 +2412,7 @@ pub const Statement = struct {
         if (savepoint) |statement| if (observerOf(connection_handle)) |observer| try observer.before_savepoint(observer.context, statement);
         const ends = in_transaction and !joins and co != null and endsTransaction(self.handle, savepoint, co.?);
         // What a release that commits may lose (`Coordinator.lost`).
-        const at_stake = if (savepoint) |statement| statement == .release and co != null and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
+        const at_stake = if (savepoint) |statement| statement == .release and c.sqlite3_txn_state(connection_handle, null) == c.SQLITE_TXN_WRITE else false;
         // A first step in autocommit mode that SQLite refused as busy or
         // locked ran nothing the caller sees: it runs again if the protocol
         // cleared the cause. So does one inside a transaction that a
@@ -2542,14 +2542,15 @@ pub const Statement = struct {
             asked.* = if (ends) (by_sql and !vetoed) or mutated("refused-commit-asked") else by_sql;
         };
         if (in_transaction) {
+            const gone = at_stake and rc != c.SQLITE_DONE and c.sqlite3_get_autocommit(connection_handle) == 0 and c.sqlite3_txn_state(connection_handle, null) != c.SQLITE_TXN_WRITE;
+            // In memory it ends whoever asked for that (#880).
+            if (gone and (if (co == null) !mutated("memory-release-stays-open") else !asked.*)) frame.release_failed = true;
             if (co) |coord| coord.lost = switch (c.sqlite3_get_autocommit(connection_handle)) {
-                0 => if (rc != c.SQLITE_DONE) failed: {
-                    const gone = at_stake and c.sqlite3_txn_state(connection_handle, null) != c.SQLITE_TXN_WRITE;
-                    if (gone and !asked.*) frame.release_failed = true;
-                    break :failed coord.lost or gone;
-                } else
-                // Rolled back to its start, it goes on without what is gone.
-                coord.lost and !(savepoint != null and savepoint.? == .rollback_to and coord.at_start(coord.context)),
+                0 => if (rc != c.SQLITE_DONE)
+                    coord.lost or gone
+                else
+                    // Rolled back to its start, it goes on without what is gone.
+                    coord.lost and !(savepoint != null and savepoint.? == .rollback_to and coord.at_start(coord.context)),
                 else => false,
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);

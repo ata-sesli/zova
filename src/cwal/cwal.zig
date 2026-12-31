@@ -353,6 +353,8 @@ pub const fault = struct {
     /// "undone-schema-corrupt" (a prepare that finds its pages gone calls the
     /// file damaged), "copy-undone" and "remint-undone" (a copy and a new
     /// history take it).
+    /// Memory that runs out: "memory-release-stays-open" (in memory, a release
+    /// that lost the transaction leaves it open, #880).
     /// A member file's stamp while the set is open (`LiveStamp`, #631):
     /// "live-unseen" (a change that a stamp shows after a death is ignored),
     /// "live-with-main" (it counts although main changed too), "live-kept" (a

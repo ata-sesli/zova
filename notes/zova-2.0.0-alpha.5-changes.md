@@ -126,3 +126,12 @@ saved.
   or its process died. Before, it got `Busy` each time (#906).
 - Closing a handle whose commit failed undoes that commit in the files, as
   `rollback()` does. Before, it could be there after the next open (#892).
+
+## Releasing the outermost savepoint in memory (#880)
+
+In an in-memory database, a `RELEASE` of the savepoint that began the
+transaction could run out of memory or be interrupted, and lose every row while
+the transaction stayed open: a later `commit()` reported success although
+nothing was saved. The transaction is over then, as in database files and as
+`docs/concurrency.md` says, and that `commit()` fails because no transaction is
+open.
