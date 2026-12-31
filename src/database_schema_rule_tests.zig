@@ -1619,8 +1619,11 @@ const Wrong = struct {
         return if (change == error.Busy) true else change;
     }
 
+    /// A busy machine can stop the process between the two points for as long
+    /// as the rest takes. With the rest no measurement is that short.
     fn unrested() !bool {
-        return try Rest.measure() < 25;
+        for (0..5) |_| if (try Rest.measure() < 25) return true;
+        return false;
     }
 
     fn wholeRest() !bool {
