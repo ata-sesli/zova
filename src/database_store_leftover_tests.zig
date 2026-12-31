@@ -738,6 +738,9 @@ fn boundByAnother(after: After) !void {
             else => &.{ "store.zova", "zova salvage" },
         };
         for ([_]bool{ true, false, false }) |read_only| try expectNamed(err, Database.openWithOptions(first, .{ .read_only = read_only }), parts);
+        // A name that the database does not have stays the reason (#930).
+        const never = [_]zova.StoreMove{.{ .kind = .vector, .name = "never", .path = old }};
+        try expectNamed(error.BoundStoreNotFound, Database.relocateStores(first, &never, .{}), &.{"never"});
         // The advice leads to the reason.
         const here = [_]zova.StoreMove{.{ .kind = .vector, .name = "img", .path = old }};
         if (after == .back) try expectNamed(error.BoundStoreInvalid, Database.relocateStores(first, &here, .{}), &.{ "store.zova", "img", "before it was last bound", "another database", "zova salvage", "zova drop-lost-stores" });

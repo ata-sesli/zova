@@ -235,6 +235,16 @@ test "relocateStores works with the sets an open can meet: replication, a prepar
     }
 }
 
+test "#930 mutation relocate-unlisted-unsaid: a missing store hides that the set has no such store" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try set.rename("stores/images.zova", "images.zova");
+    cwal.fault.mutate = "relocate-unlisted-unsaid";
+    defer cwal.fault.mutate = "";
+    try expectRefused(&set, error.CommitSetNeedsRepair, null, &.{.{ .kind = .vector, .name = "other", .path = try set.path("images.zova") }});
+}
+
 test "relocateStores refuses a file that is not the bound store, and changes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set = try Set.init();
@@ -250,6 +260,9 @@ test "relocateStores refuses a file that is not the bound store, and changes not
     try expectRefused(&set, error.NotZovaDatabase, null, &.{.{ .kind = .vector, .name = "images", .path = try set.path("none.zova") }});
     try expectRefused(&set, error.CantOpen, null, &.{.{ .kind = .vector, .name = "images", .path = try set.path("none/images.zova") }});
     try expectRefused(&set, error.BoundStoreNotFound, "\"other\"", &.{ images, .{ .kind = .vector, .name = "other", .path = try set.path("objects.zova") } });
+    // Nor does a store that is missing too, and that the call does not name,
+    // hide that the set has no such store.
+    try expectRefused(&set, error.BoundStoreNotFound, "\"other\"", &.{.{ .kind = .vector, .name = "other", .path = new }});
 
     const foreign = try set.path("foreign.zova");
     try zova.createVectorStore(foreign);

@@ -440,6 +440,8 @@ pub const fault = struct {
     /// as moved),
     /// "relocate-unlisted-refused" (a relocation does not take back the torn
     /// unbind of a store that it names, #930),
+    /// "relocate-unlisted-unsaid" (one that finds none to take back gives
+    /// another reason than that the store is not bound),
     /// "salvage-hides-unbind" (salvage does not say that it leaves out a
     /// store whose unbind may never have finished, #930),
     /// "lost-swept-early" (the open takes away the file of a prepare whose
@@ -8672,7 +8674,17 @@ pub const Conn = struct {
         const outer = Cuts.current;
         Cuts.current = &cuts;
         defer Cuts.current = outer;
-        while (try conn.recoverOnce(began_clean, &cuts, &max_txn)) {
+        if (conn.relocation) |r| r.unlisted = false;
+        while (conn.recoverOnce(began_clean, &cuts, &max_txn) catch |err| {
+            // Whatever it refuses the set for, main does not list the store
+            // that the call names: that is the reason the caller can use.
+            if (conn.relocation) |r| if (r.unlisted and !fault.mutated("relocate-unlisted-unsaid")) switch (err) {
+                error.ProtocolViolation, error.MemberOwned, error.Busy => r.refused = true,
+                else => {},
+            };
+            return err;
+        }) {
+            if (conn.relocation) |r| r.unlisted = false;
             test_delay.pause("recover-again");
             test_delay.hit("recover-again");
             began_clean = false;

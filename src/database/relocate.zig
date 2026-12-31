@@ -220,8 +220,9 @@ pub fn verify(engine: *cwal.Relocation, conn: *cwal.Conn, owners: []const ?*sqli
     const self = Relocation.of(engine);
     // Recovery can run it again, after it rolled a commit back.
     engine.unbound = false;
-    if (engine.unlisted) filesystem.clearDetail();
     engine.unlisted = false;
+    if (self.refusal != null) filesystem.clearDetail();
+    self.refusal = null;
     engine.moved = 0;
     verifyAll(self, conn, owners) catch |err| {
         self.refusal = err;
