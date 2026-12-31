@@ -164,7 +164,7 @@ pub const UnchangedSource = struct {
         if (try cwal_set.hasStandbyDir(path)) return;
         self.files = @as(cwal_set.PrivateFiles, undefined);
         self.files.?.init(path, copies, (OpenOptions{}).busy_timeout_ms) catch |err| {
-            const held = self.files.?.held;
+            const held = err == error.Busy and self.files.?.held;
             self.files = null;
             if (err != error.Busy) return refuseCopies(copies);
             if (held) return error.Busy;
