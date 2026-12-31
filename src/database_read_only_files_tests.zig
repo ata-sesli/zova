@@ -499,6 +499,42 @@ test "#938: salvage reads its own copy of a segment or an archive that it change
     try before.expectNow(&set);
 }
 
+fn walCount(dir: []const u8) !usize {
+    var copies = try std.Io.Dir.cwd().openDir(testing.io, dir, .{ .iterate = true });
+    defer copies.close(testing.io);
+    var count: usize = 0;
+    var entries = copies.iterate();
+    while (try entries.next(testing.io)) |entry| count += @intFromBool(std.mem.endsWith(u8, entry.name, "wal"));
+    return count;
+}
+
+// On Windows the delete of a file that is open waits for more than a second.
+test "#938: a second connection of salvage leaves the WAL that the first one has open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("replicated {}\n", .{replicated});
+        var set: Set = undefined;
+        try set.init(&commits, replicated);
+        defer set.deinit();
+        // Closed cleanly: no WAL has a commit.
+        try set.expectCommits(&commits);
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        defer salvage.close();
+        try lost_commit.expectIn(&salvage.db, &commits, all);
+        const copies = salvage.unchanged.files.?.dir;
+        try testing.expectEqual(names.len, try walCount(copies));
+        for (names) |name| {
+            errdefer std.debug.print("{s}\n", .{name});
+            var second = try zova.openSqliteReadOnly(try set.d.path(name));
+            try second.exec("select * from x");
+            second.deinit();
+            try testing.expectEqual(names.len, try walCount(copies));
+        }
+        try lost_commit.expectIn(&salvage.db, &commits, all);
+    }
+}
+
 test "#938: salvage says where it cannot copy to, and changes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set: Set = undefined;
