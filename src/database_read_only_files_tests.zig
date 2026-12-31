@@ -647,7 +647,7 @@ test "#938: salvages that start together change nothing" {
         if (bare) try removeLockFiles(&set);
         var before = try Snapshot.take(&set);
         defer before.deinit();
-        for (0..8) |round| {
+        for (0..25) |round| {
             errdefer std.debug.print("round {d}\n", .{round});
             var children: [3]test_child.Child = undefined;
             for (&children, [_][]const u8{ "copies1", "copies2", "copies3" }) |*child, copies| child.* = try test_child.spawn(salvageElsewhere, .{ set.main, try copiesOf(&set, copies), "", 0 }, .{});

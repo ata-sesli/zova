@@ -205,15 +205,17 @@ pub const PrivateFiles = struct {
         if (gate >= 0) os.lockFile(gate, .exclusive, .no_wait) catch |err| return if (err == error.Busy) false else files.giveUp();
         const alive = files.sideLock(main, "-cwal-alive") catch return files.giveUp();
         errdefer if (alive >= 0) os.close(alive);
-        if (alive >= 0 and !cwal.fault.mutated("salvage-unlocked")) os.lockFile(alive, .exclusive, .no_wait) catch |err| {
-            if (err != error.Busy or cwal.fault.mutated("salvage-gives-up")) return files.giveUp();
-            // Each program that has the set open shares the lock.
-            os.lockFile(alive, .shared, .no_wait) catch |shared| if (shared == error.Busy) {
+        if (alive >= 0 and !cwal.fault.mutated("salvage-unlocked")) {
+            // Each program that has the set open shares the lock. In this
+            // order: another salvage can end between the two calls, and none
+            // can begin while the gate is held.
+            os.lockFile(alive, .shared, .no_wait) catch |err| {
+                if (err != error.Busy or cwal.fault.mutated("salvage-gives-up")) return files.giveUp();
                 os.close(alive);
                 return false;
             };
-            return files.giveUp();
-        };
+            os.lockFile(alive, .exclusive, .no_wait) catch return files.giveUp();
+        }
         try files.adopt(main);
         files.members.items[0].alive = alive;
         return true;
@@ -227,20 +229,9 @@ pub const PrivateFiles = struct {
     }
 
     fn lockDatabase(files: *PrivateFiles, path: []const u8) Error!protect.LockedFile {
-        var met: usize = 0;
         while (true) return protect.LockedFile.open(path) catch |err| {
-            if (cwal.fault.mutated("salvage-gives-up")) return files.giveUp();
-            switch (err) {
-                error.Busy => try files.wait(),
-                // Two salvages of a set without the lock files stop each other
-                // if they come here in the same moment.
-                error.InUse => {
-                    met += 1;
-                    if (met == 10) return files.giveUp();
-                    os.sleepUs(200 + os.monotonicNs() / 1000 % 1800);
-                },
-                else => return files.giveUp(),
-            }
+            if (err != error.Busy or cwal.fault.mutated("salvage-gives-up")) return files.giveUp();
+            try files.wait();
             continue;
         };
     }
