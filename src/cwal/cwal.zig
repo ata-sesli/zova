@@ -444,6 +444,8 @@ pub const fault = struct {
     /// a record, whatever its binding, #917),
     /// "relocate-unlisted-unsaid" (one that finds none to take back gives
     /// another reason than that the store is not bound),
+    /// "relocate-unlisted-certain" (one that could not find out says so all
+    /// the same, #930),
     /// "salvage-hides-unbind" (salvage does not say that it leaves out a
     /// store whose unbind may never have finished, #930),
     /// "lost-swept-early" (the open takes away the file of a prepare whose
@@ -4643,7 +4645,8 @@ pub const Relocation = struct {
     /// Main does not list a store that the call names. If its row is gone by a
     /// torn unbind, recovery takes that back and lists the members again, as
     /// for `Lost.unlisted`: the open rolls nothing back while it refuses the
-    /// store's file (#930), and only this call can accept that file.
+    /// store's file (#930), and only this call can accept that file. Still set
+    /// when recovery stopped before it knew whether there is such an unbind.
     unlisted: bool = false,
     /// Recovery stopped: `verify` failed, or a commit would have been rolled
     /// back (`torn`). It has changed no file unless
@@ -8914,6 +8917,7 @@ pub const Conn = struct {
         for (fds) |fd| again = again or fd >= 0;
         if (conn.relocation) |r| if ((r.unbound or r.unlisted) and !again) {
             r.refused = true;
+            r.unlisted = false;
             return conn.refuseRecovery("a moved store is not bound", max_txn.*);
         };
         if (conn.lost) |l| if (l.unlisted and !again) {

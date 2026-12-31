@@ -38,6 +38,11 @@ pub const Relocation = struct {
     slots: [max_moves]u8 = @splat(0),
     /// Why `verify` refused the open.
     refusal: ?Error = null,
+    /// The first move whose store main does not list, and what recovery lacks
+    /// to say whether a crash interrupted the store's removal (`missing`).
+    unlisted: usize = 0,
+    missing_buffer: [700]u8 = undefined,
+    missing: []const u8 = "",
 
     pub fn init(moves: []const StoreMove) Relocation {
         return .{ .engine = .{ .verify = verify }, .moves = moves };
@@ -52,13 +57,30 @@ pub const Relocation = struct {
     /// `with_lost`: the open also goes on without lost stores.
     pub fn refusedError(self: *const Relocation, main_path: []const u8, with_lost: bool) ?Error {
         if (!self.engine.refused) return null;
-        if (!self.engine.torn) if (self.refusal) |err| return err;
+        if (!self.engine.torn) if (self.refusal) |err| {
+            if (err == error.BoundStoreNotFound and self.engine.unlisted and !mutated("relocate-unlisted-certain")) self.undecidedDetail(main_path);
+            return err;
+        };
         if (with_lost) {
             filesystem.setDetail(error.CommitSetNeedsRepair, "a crash interrupted a commit of {s}, or a moved or changed store file is an older copy; no store was removed; nothing was changed. If the files are the newest, put them, or symbolic links to them, back at their recorded paths, and remove the lost stores without naming new paths, which rolls the interrupted commit back; then relocate the stores. If a file is an older copy, find the newest one, or restore a backup of the set", .{main_path});
             return error.CommitSetNeedsRepair;
         }
         filesystem.setDetail(error.CommitSetNeedsRepair, "a crash interrupted a commit of {s}, or a store file is an older copy of the one that was moved; nothing was changed. If the files are the newest, put them, or symbolic links to them, back at their recorded paths, open the set read-write once, then relocate the stores", .{main_path});
         return error.CommitSetNeedsRepair;
+    }
+
+    /// Main does not list the store, and recovery stopped before it knew
+    /// whether that is final. The store may still be bound, so its file must
+    /// not be given up.
+    fn undecidedDetail(self: *const Relocation, main_path: []const u8) void {
+        const move = self.moves[self.unlisted];
+        const unsure = "{s} lists no {s} \"{s}\", but Zova cannot tell whether a crash interrupted its removal: ";
+        const keep = "; keep the file of \"{s}\" until then";
+        const role = move.kind.role();
+        if (self.missing.len != 0)
+            filesystem.setDetail(error.BoundStoreNotFound, unsure ++ "{s}; put that file back first" ++ keep, .{ main_path, role, move.name, self.missing, move.name })
+        else
+            filesystem.setDetail(error.BoundStoreNotFound, unsure ++ "it could not finish the recovery; open the database read-write once, which finishes it or says what is in the way" ++ keep, .{ main_path, role, move.name, move.name });
     }
 
     /// The detail of an open that the engine refused before `verify`, because
@@ -247,6 +269,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
             // The error of the call, unless recovery takes back the unbind
             // that removed the row. It then runs this check again, which
             // makes the checks left out here.
+            if (!self.engine.unlisted) self.unlisted = i;
             self.engine.unlisted = true;
             self.refusal = error.BoundStoreNotFound;
             continue;
@@ -266,7 +289,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
         };
         if (self.engine.unchanged & bit == 0) conn.unsaved |= bit;
     }
-    if (self.engine.unlisted) return;
+    if (self.engine.unlisted) return noteMissing(self, rows.items);
     // A store that is missing and not moved would fail the open later,
     // after recovery changed the set.
     for (rows.items) |*row| {
@@ -283,6 +306,17 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
                 return error.CommitSetNeedsRepair;
             }
         }
+    }
+}
+
+/// Names a listed store whose file is not there: recovery may need it.
+fn noteMissing(self: *Relocation, rows: []const bound_stores.BoundStoreRow) void {
+    self.missing = "";
+    for (rows) |*row| {
+        const path = presentPath(self, row);
+        if (!paths.isMissingPath(path)) continue;
+        self.missing = std.fmt.bufPrint(&self.missing_buffer, "the {s} \"{s}\" is missing at {s}", .{ row.kind.role(), row.name, path }) catch "";
+        return;
     }
 }
 

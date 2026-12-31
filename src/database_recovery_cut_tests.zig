@@ -603,3 +603,80 @@ test "#930 mutation live-departed-early: it does not" {
     defer setMutation("");
     try testing.expect(!try unbindDeathKeeps("unbind-window"));
 }
+
+/// Child: an unbind of the default store that dies at its test point `at`.
+fn unbindOneOfTwo(main: [:0]const u8, at: usize) !void {
+    var db = try openWaiting(main);
+    for (0..2) |_| try db.exec(both);
+    Points.left = at;
+    cwal.test_delay.point_hook = Points.pass;
+    try db.unbindVectorStore();
+    cwal.test_delay.point_hook = null;
+    test_child.exit(8);
+}
+
+const Points = struct {
+    var left: usize = 0;
+
+    fn pass(_: []const u8) void {
+        left -|= 1;
+        if (left == 0) test_child.exit(7);
+    }
+};
+
+fn hasStore(main: [:0]const u8, name: []const u8) !bool {
+    var db = try openWaiting(main);
+    defer db.deinit();
+    try membership.expectHealthy(&db);
+    var list = try db.listStores(gpa);
+    defer list.deinit(gpa);
+    for (list.items) |store| if (std.mem.eql(u8, store.name, name)) return true;
+    return false;
+}
+
+/// An unbind dies at any test point, and the file of another store is away. A
+/// relocation that names the unbound store must not say for certain that the
+/// set has none if the set still has it. Returns how often it still had it.
+fn unsureOfUnbind() !usize {
+    var kept: usize = 0;
+    var at: usize = 1;
+    while (at < 400) : (at += 1) {
+        errdefer std.debug.print("^ the unbind died at point {d}\n", .{at});
+        var d = Dir.init();
+        defer d.deinit();
+        const main = try d.path("m.zova");
+        const store = try d.path("s.zova");
+        try createPair(main, store, try d.path("i.zova"), 0);
+        var child = try test_child.spawn(unbindOneOfTwo, .{ main, at }, .{ .env = &.{.{ "CWAL_MUTATE", cwal.fault.mutate }} });
+        const result = try child.wait();
+        try testing.expect(result == .exited and (result.exited == 7 or result.exited == 8));
+        inline for (.{ "", "-wal" }) |suffix| d.tmp.dir.rename("i.zova" ++ suffix, d.tmp.dir, "away.zova" ++ suffix, io) catch |err| if (suffix.len == 0 or err != error.FileNotFound) return err;
+        const said = if (Database.relocateStores(main, &.{.{ .kind = .vector, .path = store }}, .{})) |_| return error.NothingMissing else |err| said: {
+            if (err != error.BoundStoreNotFound) break :said null;
+            const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+            const unsure = std.mem.indexOf(u8, detail, "cannot tell whether a crash interrupted its removal: the vector_store \"images\" is missing at ") != null and
+                std.mem.indexOf(u8, detail, "keep the file of \"default\"") != null;
+            if (!unsure and std.mem.indexOf(u8, detail, "the set has no vector_store \"default\"") == null) return error.OtherDetail;
+            break :said unsure;
+        };
+        inline for (.{ "", "-wal" }) |suffix| d.tmp.dir.rename("away.zova" ++ suffix, d.tmp.dir, "i.zova" ++ suffix, io) catch |err| if (suffix.len == 0 or err != error.FileNotFound) return err;
+        if (said) |unsure| if (try hasStore(main, "default")) {
+            if (!unsure) return error.SaidForCertain;
+            kept += 1;
+        };
+        if (result.exited == 8) return kept;
+    }
+    return error.SweepTooLong;
+}
+
+test "#930: a relocation that cannot tell whether an unbind finished says so" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    try testing.expect(try unsureOfUnbind() != 0);
+}
+
+test "#930 mutation relocate-unlisted-certain: it says that the set has no such store" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("relocate-unlisted-certain");
+    defer setMutation("");
+    try testing.expectError(error.SaidForCertain, unsureOfUnbind());
+}
