@@ -18,7 +18,7 @@ in another.
 | --- | --- | --- | --- |
 | Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `2.0.0-alpha.4` |
 | C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.4` (`2.0.0` numeric components) |
-| SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
+| SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.55.0` |
 | Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
 A SQLite upgrade does not change the Zova storage format and never requires a

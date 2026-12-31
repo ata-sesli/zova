@@ -48,7 +48,7 @@ fn end(statement: *sqlite.Statement) !void {
 
 // A function that only reads.
 
-const Outer = enum { insert, trigger, update_trigger, aggregate, fts, fts_trigger, create, create_empty, index, reindex };
+const Outer = enum { insert, insert_strict, update, delete, trigger, update_trigger, aggregate, fts, fts_trigger, create, create_empty, index, reindex };
 
 const reading = struct {
     var db: *Database = undefined;
@@ -92,23 +92,27 @@ fn inSchema(store: bool, sql: []const u8, buffer: []u8) [:0]const u8 {
     return buffer[0 .. out.end - 1 :0];
 }
 
-fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
+fn ignoreRow(_: ?*anyopaque, _: c_int, _: [*c]const u8, _: [*c]const u8, _: c.sqlite3_int64) callconv(.c) void {}
+
+fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool, hook: bool) !void {
     var dir = membership.Dir.init();
     defer dir.deinit();
-    var buffer: [700]u8 = undefined;
+    var buffer: [900]u8 = undefined;
     {
         var db = try Database.create(try dir.path("main.zova"));
         defer db.deinit();
         try zova.createVectorStore(try dir.path("v.zova"));
         try db.bindVectorStore(try dir.path("v.zova"));
         try db.exec("create table big(x); with recursive n(i) as (values(1) union all select i + 1 from n where i < 50) insert into big select zeroblob(3000) from n; create virtual table words using fts5(x); create table k(id integer primary key, r); create trigger tk after insert on k begin insert into words(rowid, x) values (new.id, 'a'); end");
-        try db.sqlite_db.exec(inSchema(store, "create table @g(id integer primary key, r); create table @h(id integer primary key, r); create table @log(x); insert into @h values (1, 1), (2, 1), (3, 1); create trigger @ti after insert on h begin insert into log values (new.id); end; create trigger @tu after update on h begin insert into log values (new.id); end", &buffer));
+        try db.sqlite_db.exec(inSchema(store, "create table @g(id integer primary key, r); create table @h(id integer primary key, r); create table @log(x); create table @s(id integer primary key, r integer) strict, without rowid; create table @u(id integer primary key, r); insert into @u values (1, 1), (2, 1); insert into @h values (1, 1), (2, 1), (3, 1); create trigger @ti after insert on h begin insert into log values (new.id); end; create trigger @tu after update on h begin insert into log values (new.id); end", &buffer));
     }
     var db = try Database.open(try dir.path("main.zova"));
     defer db.deinit();
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "ag", 1, c.SQLITE_UTF8, null, null, reading.step, reading.final, null) != c.SQLITE_OK) return error.SqliteError;
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "d", 0, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    // With one, as change tracking has, SQLite looks at more of a statement.
+    if (hook) _ = c.sqlite3_update_hook(db.sqlite_db.handle, ignoreRow, null);
     reading.calls = 1;
     if (outer == .reindex) try db.exec(inSchema(store, "create index @made on h(r + d())", &buffer));
     reading.db = &db;
@@ -122,6 +126,9 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
     }
     const result = db.exec(inSchema(store, switch (outer) {
         .insert => "insert into @g values (20, 1), (21, f()), (22, 1)",
+        .insert_strict => "insert into @s values (21, f()), (22, 1)",
+        .update => "update @u set r = 1 + f()",
+        .delete => "delete from @h where f() = 1",
         .trigger => "insert into @h values (20, 1), (21, f()), (22, 1)",
         .update_trigger => "update @h set r = r + f()",
         .aggregate => "insert into @h select 19 + value, ag(value) from (select 1 as value union all select 2) group by value",
@@ -136,6 +143,11 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
     try testing.expect(reading.failed != null);
     try testing.expectEqual(!transaction, reading.write_decides);
     try expectResult(if (hides) error.Conflict else error.SqliteError, result);
+    // It stops, and does not start over.
+    switch (outer) {
+        .insert, .insert_strict, .update, .delete => try testing.expectEqual(1, reading.calls),
+        else => {},
+    }
     try testing.expect(autocommit(&db));
     if (transaction) {
         try expectResult(error.Conflict, db.exec(inSchema(store, next, &buffer)));
@@ -148,7 +160,7 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
     var other = try Database.openWithOptions(try dir.path("main.zova"), .{ .busy_timeout_ms = 100 });
     defer other.deinit();
     var seen: [200]u8 = undefined;
-    try testing.expectEqualStrings("g 40 h 1:1 2:1 3:1 log 0 k 0 words 0", try textOf(&other, inSchema(store, "select 'g ' || (select group_concat(id, ' ') from @g) || ' h ' || (select group_concat(id || ':' || r, ' ') from @h) || ' log ' || (select count(*) from @log) || ' k ' || (select count(*) from k) || ' words ' || (select count(*) from words)", &buffer), &seen));
+    try testing.expectEqualStrings("g 40 h 1:1 2:1 3:1 s 0 u 2 log 0 k 0 words 0", try textOf(&other, inSchema(store, "select 'g ' || (select group_concat(id, ' ') from @g) || ' h ' || (select group_concat(id || ':' || r, ' ') from @h) || ' s ' || (select count(*) from @s) || ' u ' || (select sum(r) from @u) || ' log ' || (select count(*) from @log) || ' k ' || (select count(*) from k) || ' words ' || (select count(*) from words)", &buffer), &seen));
     try testing.expectError(error.SqliteError, other.exec(inSchema(store, "select * from @made", &buffer)));
     try other.exec("insert into words(words) values ('integrity-check')");
     try membership.expectHealthy(&other);
@@ -157,11 +169,11 @@ fn readFails(store: bool, transaction: bool, outer: Outer, hides: bool) !void {
 test "#859: a write whose function hides a failed read that rolled everything back ends with Conflict" {
     var wrong: usize = 0;
     var all: usize = 0;
-    for ([_]bool{ false, true }) |store| for ([_]bool{ false, true }) |transaction| for (std.enums.values(Outer)) |outer| for ([_]bool{ true, false }) |hides| {
+    for ([_]bool{ false, true }) |store| for ([_]bool{ false, true }) |transaction| for (std.enums.values(Outer)) |outer| for ([_]bool{ true, false }) |hides| for ([_]bool{ false, true }) |hook| {
         all += 1;
-        readFails(store, transaction, outer, hides) catch |err| {
+        readFails(store, transaction, outer, hides, hook) catch |err| {
             wrong += 1;
-            std.debug.print("{t}, in a store {}, in a transaction {}, hidden {}: {t}\n", .{ outer, store, transaction, hides, err });
+            std.debug.print("{t}, in a store {}, in a transaction {}, hidden {}, with a hook {}: {t}\n", .{ outer, store, transaction, hides, hook, err });
         };
     };
     if (wrong != 0) {
@@ -271,6 +283,61 @@ fn blobFailsBesideWrites() !void {
         // Nobody had a transaction open: the handle goes on.
         try db.exec("insert into t values (5)");
     }
+}
+
+/// A read that fails on the disk takes the open write with it. Reading a column
+/// of the write's row afterwards shortens the code that the write was marked
+/// with, as a handle has no extended codes.
+fn lostWriteReadsColumn(transaction: bool, column: bool, reset: bool) !void {
+    var dir = membership.Dir.init();
+    defer dir.deinit();
+    {
+        var db = try Database.create(try dir.path("main.zova"));
+        defer db.deinit();
+        try db.exec("create table g(id integer primary key, r); create table big(x); with recursive n(i) as (values(1) union all select i + 1 from n where i < 50) insert into big select zeroblob(3000) from n");
+    }
+    var db = try Database.open(try dir.path("main.zova"));
+    defer db.deinit();
+    if (transaction) {
+        try db.begin();
+        try db.exec("insert into g values (1, 'a')");
+    }
+    var write = try db.prepare("insert into g values (2, 'b'), (3, 'c'), (4, 'd') returning id, r");
+    {
+        errdefer write.finalize() catch {};
+        try testing.expectEqual(.row, try write.step());
+        cwal.fault.fail_tag = "read-db,read-wal";
+        cwal.fault.fail_seen = 0;
+        cwal.fault.fail_at = 1;
+        const read = db.exec("select sum(length(x)) from big");
+        cwal.fault.fail_tag = null;
+        cwal.fault.fail_at = 0;
+        try expectResult(error.SqliteError, read);
+        try testing.expect(autocommit(&db));
+        if (column) try testing.expectEqualStrings("b", write.columnText(1));
+    }
+    const result = if (reset) write.finalize() else end(&write);
+    if (transaction) {
+        try expectResult(error.Conflict, db.commit());
+        try db.rollback();
+    }
+    var other = try Database.open(try dir.path("main.zova"));
+    defer other.deinit();
+    var seen: [20]u8 = undefined;
+    try testing.expectEqualStrings("0", try textOf(&other, "select count(*) from g", &seen));
+    try expectResult(error.Conflict, result);
+    try membership.expectHealthy(&other);
+}
+
+test "#935: a write that lost its rows to a failed read says so after a column of its row was read" {
+    var failed = false;
+    for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |column| for ([_]bool{ false, true }) |reset| {
+        lostWriteReadsColumn(transaction, column, reset) catch |err| {
+            std.debug.print("transaction {}, column {}, reset {}: {any}\n", .{ transaction, column, reset, err });
+            failed = true;
+        };
+    };
+    try testing.expect(!failed);
 }
 
 test "a blob that cannot be opened for a failed read takes both open writes with it, and they say so" {
@@ -822,7 +889,7 @@ fn insertLosesPart() !void {
 }
 
 fn singleWriteReadFails() !void {
-    try readFails(false, false, .insert, true);
+    try readFails(false, false, .insert, true, false);
 }
 
 test "each of these checks is needed: without it, a loss is not reported" {

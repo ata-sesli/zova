@@ -2310,10 +2310,8 @@ test "random sequences see each bug that was fixed" {
         .{ .mutation = "open-write-released", .place = .file, .first = 700_100_000, .count = 15 }, // #657
         .{ .mutation = "rollback-by-statement-only,rollback-not-owed", .place = .memory, .first = 700_000_182, .count = 70 }, // #837
         .{ .mutation = "lost-transaction-goes-on", .place = .file, .first = 700_100_016, .count = 20 }, // #837
-        .{ .mutation = "open-write-savepoint-forgotten", .place = .memory, .first = 700_000_140, .count = 20 }, // #839
         .{ .mutation = "open-write-unmarked", .place = .stores, .first = 700_200_013, .count = 20 }, // #839
         .{ .mutation = "open-write-loss-unnoticed", .place = .memory, .first = 700_000_020, .count = 20 }, // #839
-        .{ .mutation = "open-write-savepoint-kept", .place = .stores, .mix = "open", .first = 895_000_977, .count = 20 }, // #841
         .{ .mutation = "function-write-allowed", .place = .memory, .first = 700_000_000, .count = 23 }, // #844
         .{ .mutation = "function-write-in-transaction", .place = .memory, .first = 700_000_000, .count = 32 }, // #844
         .{ .mutation = "function-call-unchecked", .place = .memory, .first = 700_000_383, .count = 20 }, // #859

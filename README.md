@@ -200,7 +200,7 @@ Minimum tool versions used by the project:
 | Python | `3.13` or newer; 3.13 and 3.14 are tested |
 | Node.js | `22.13` or newer in the Node 22 line, or Node 24 |
 | Bun | current blocking CI release |
-| SQLite | vendored `3.53.4` |
+| SQLite | vendored `3.55.0` |
 
 Source builds and CI use Zig 0.17.0. Rebuild legacy Zig-native extension bundles
 with the matching compiler; their binary contract is compiler-dependent. The
@@ -1891,4 +1891,4 @@ module it tags carries every platform's prebuilt library.
 
 Zova is MIT licensed. See `LICENSE`.
 
-SQLite is vendored in `vendor/sqlite3.53.4` and is public domain.
+SQLite is vendored in `vendor/sqlite3.55.0` and is public domain.

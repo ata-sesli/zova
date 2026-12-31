@@ -485,7 +485,7 @@ pub const Tracker = struct {
         defer ids.deinit(self.allocator);
         {
             var st: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(h, "select id from main._zova_ct_state order by id", -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            if (sqlite.zova_prepare(h, "select id from main._zova_ct_state order by id", -1, 0, &st, null) != c.SQLITE_OK) return error.SqliteError;
             defer _ = c.sqlite3_finalize(st);
             while (true) switch (c.sqlite3_step(st)) {
                 c.SQLITE_ROW => {
@@ -503,7 +503,7 @@ pub const Tracker = struct {
             const sql = std.fmt.bufPrintSentinel(&buf, "select (select count(*) from pragma_table_xinfo('_zova_ct_log_{d}', 'main') where name glob 'k[0-9]')," ++
                 " (select instr(lower(sql), 'without rowid') = 0 from main.sqlite_schema where type = 'table' and name = '_zova_ct_log_{d}')", .{ id, id }, 0) catch unreachable;
             var st: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(h, sql.ptr, -1, &st, null) != c.SQLITE_OK) return error.SqliteError;
+            if (sqlite.zova_prepare(h, sql.ptr, -1, 0, &st, null) != c.SQLITE_OK) return error.SqliteError;
             defer _ = c.sqlite3_finalize(st);
             if (c.sqlite3_step(st) != c.SQLITE_ROW) return error.SqliteError;
             const key_len = c.sqlite3_column_int64(st, 0);
@@ -906,7 +906,7 @@ pub const Tracker = struct {
         var stmt = try self.db.prepare(
             \\select c.pos, c.expired, c.incarnation = s.incarnation, s.floor, s.rev, s.incarnation, c.registration
             \\from main._zova_ct_state s left join main._zova_ct_consumers c on c.id = s.id and c.name = ?2
-            \\where s.id = ?1
+            \\where s.id = +?1
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, id);
@@ -991,7 +991,7 @@ pub const Tracker = struct {
         }
         try w.writeAll(" order by rev, ");
         try keyList(w, key_len, "");
-        try w.writeAll(" limit ?2");
+        try w.writeAll(" limit +?2");
     }
 
     /// The tracking id of `main.table`, by its current name: the table its
@@ -1183,7 +1183,7 @@ pub const Tracker = struct {
         }
         try w.writeAll(" order by l.rev, ");
         try keyList(w, key_len, "l.");
-        try w.writeAll(" limit ?2");
+        try w.writeAll(" limit +?2");
     }
 
     fn logKeyLen(self: *Tracker, id: Id) Error!u8 {
@@ -1300,7 +1300,7 @@ pub const Tracker = struct {
                 try keyList(wr, len, "");
                 try wr.writeAll(") in (select ");
                 try keyList(wr, len, "");
-                try wr.print(" from main._zova_ct_log_{d} where rev <= (select floor from main._zova_ct_state where id = {d}) order by rev limit ?1)", .{ tid, tid });
+                try wr.print(" from main._zova_ct_log_{d} where rev <= (select floor from main._zova_ct_state where id = {d}) order by rev limit +?1)", .{ tid, tid });
                 try wr.writeByte(0);
             }
         }).write(&w, id, key_len) catch return error.InvalidArgument;
@@ -1411,7 +1411,7 @@ pub const Tracker = struct {
         var stmt = try self.db.prepare(
             \\select c.name, c.pos, s.rev - c.pos, c.expired, c.incarnation <> s.incarnation
             \\from main._zova_ct_consumers c join main._zova_ct_state s on s.id = c.id
-            \\where c.id = ?1 order by c.name
+            \\where c.id = +?1 order by c.name
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, id);

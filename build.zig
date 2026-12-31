@@ -85,7 +85,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const sqlite_c = b.addTranslateC(.{
-        .root_source_file = b.path("vendor/sqlite3.53.4/sqlite3.h"),
+        .root_source_file = b.path("vendor/sqlite3.55.0/sqlite3.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -101,7 +101,7 @@ pub fn build(b: *std.Build) void {
     });
     // Zova's SQLite translation unit: the unmodified sqlite3.c plus the
     // replication page module (src/zova_sqlite.c, #357).
-    sqlite_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    sqlite_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     sqlite_module.addCSourceFile(.{
         .file = b.path("src/zova_sqlite.c"),
         .flags = sqlite_c_flags,
@@ -128,7 +128,7 @@ pub fn build(b: *std.Build) void {
     });
     addZovaBuildOptions(zova_dynamic_module, zova_build_options);
     zova_dynamic_module.addImport("sqlite_c", b.modules.get("sqlite_c").?);
-    zova_dynamic_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    zova_dynamic_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
 
     const cli_module = b.createModule(.{
         .root_source_file = b.path("src/cli.zig"),
@@ -344,7 +344,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     resolution_scope_100_benchmark.root_module.addImport("zova", zova_module);
-    resolution_scope_100_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    resolution_scope_100_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     resolution_scope_100_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_resolution_scope_100 = b.addInstallArtifact(resolution_scope_100_benchmark, .{});
     b.step("build-resolution-scope-100", "Build bounded issue-100 scope audit benchmark").dependOn(&install_resolution_scope_100.step);
@@ -369,7 +369,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }));
-    object_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    object_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     object_benchmark.root_module.linkLibrary(sqlite_lib);
     const object_benchmark_cmd = b.addRunArtifact(object_benchmark);
     object_benchmark_cmd.addPassthruArgs();
@@ -385,7 +385,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ingestion_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    ingestion_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    ingestion_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     ingestion_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_ingestion = b.addInstallArtifact(ingestion_benchmark, .{});
     b.step("build-object-ingestion", "Build bounded object ingestion benchmark").dependOn(&install_ingestion.step);
@@ -399,7 +399,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     ingestion_93_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    ingestion_93_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    ingestion_93_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     ingestion_93_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_ingestion_93 = b.addInstallArtifact(ingestion_93_benchmark, .{});
     b.step("build-object-ingestion-93", "Build bounded issue-93 object ingestion benchmark").dependOn(&install_ingestion_93.step);
@@ -414,7 +414,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     object_writer_196_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    object_writer_196_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    object_writer_196_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     object_writer_196_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_object_writer_196 = b.addInstallArtifact(object_writer_196_benchmark, .{});
     b.step("build-object-writer-196", "Build bounded issue-196 object writer ingest benchmark").dependOn(&install_object_writer_196.step);
@@ -429,7 +429,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     object_compression_227_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    object_compression_227_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    object_compression_227_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     object_compression_227_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_object_compression_227 = b.addInstallArtifact(object_compression_227_benchmark, .{});
     b.step("build-object-compression-227", "Build bounded issue-227 object compression ingest and read benchmark").dependOn(&install_object_compression_227.step);
@@ -444,7 +444,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     object_delete_195_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    object_delete_195_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    object_delete_195_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     object_delete_195_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_object_delete_195 = b.addInstallArtifact(object_delete_195_benchmark, .{});
     b.step("build-object-delete-195", "Build bounded issue-195/197 object delete and reclaim benchmark").dependOn(&install_object_delete_195.step);
@@ -459,7 +459,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     object_seekable_reader_193_benchmark.root_module.addImport("object_impl", object_benchmark.root_module.import_table.get("object_impl").?);
-    object_seekable_reader_193_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    object_seekable_reader_193_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     object_seekable_reader_193_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_object_seekable_reader_193 = b.addInstallArtifact(object_seekable_reader_193_benchmark, .{});
     b.step("build-object-seekable-reader-193", "Build bounded issue-193 seekable object reader benchmark").dependOn(&install_object_seekable_reader_193.step);
@@ -497,7 +497,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     graph_index_ddl_95_benchmark.root_module.addImport("zova", zova_module);
-    graph_index_ddl_95_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    graph_index_ddl_95_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     graph_index_ddl_95_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_graph_index_ddl_95 = b.addInstallArtifact(graph_index_ddl_95_benchmark, .{});
     b.step("build-graph-index-ddl-95", "Build bounded issue-95 graph batch index benchmark").dependOn(&install_graph_index_ddl_95.step);
@@ -511,7 +511,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     graph_walk_scratch_99_benchmark.root_module.addImport("zova", zova_module);
-    graph_walk_scratch_99_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    graph_walk_scratch_99_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     graph_walk_scratch_99_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_graph_walk_scratch_99 = b.addInstallArtifact(graph_walk_scratch_99_benchmark, .{});
     b.step("build-graph-walk-scratch-99", "Build bounded issue-99 graph walk scratch benchmark").dependOn(&install_graph_walk_scratch_99.step);
@@ -525,7 +525,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     statement_reuse_98_benchmark.root_module.addImport("zova", zova_module);
-    statement_reuse_98_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    statement_reuse_98_benchmark.root_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     statement_reuse_98_benchmark.root_module.linkLibrary(sqlite_lib);
     const install_statement_reuse_98 = b.addInstallArtifact(statement_reuse_98_benchmark, .{});
     b.step("build-statement-reuse-98", "Build bounded issue-98 statement reuse benchmark").dependOn(&install_statement_reuse_98.step);
@@ -1356,7 +1356,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     c_smoke_module.addIncludePath(b.path("include"));
-    c_smoke_module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    c_smoke_module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     c_smoke_module.addCSourceFile(.{
         .file = b.path("tests/c_abi_smoke.c"),
         .flags = &.{"-std=c99"},
@@ -1530,19 +1530,19 @@ fn addSqlite(
     b: *std.Build,
     sqlite_lib: *std.Build.Step.Compile,
 ) void {
-    module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     if (module.root_source_file != null) module.addImport("sqlite_c", b.modules.get("sqlite_c").?);
     module.linkLibrary(sqlite_lib);
 }
 
 fn addSqliteDiagnostics(module: *std.Build.Module, b: *std.Build) void {
-    module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     module.addCSourceFile(.{ .file = b.path("src/sqlite_diagnostics.c"), .flags = &.{"-std=c99"} });
 }
 
 fn addEmbeddedSqlite(module: *std.Build.Module, b: *std.Build, sqlite_c_flags: []const []const u8) void {
     module.addImport("sqlite_c", b.modules.get("sqlite_c").?);
-    module.addIncludePath(b.path("vendor/sqlite3.53.4"));
+    module.addIncludePath(b.path("vendor/sqlite3.55.0"));
     module.addCSourceFile(.{
         .file = b.path("src/zova_sqlite.c"),
         .flags = sqlite_c_flags,

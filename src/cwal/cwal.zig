@@ -4006,7 +4006,7 @@ fn recoveredMarker(owner: ?*c.sqlite3, path: [:0]const u8, wait_ms: c_int) Error
 
 fn markerIn(db: ?*c.sqlite3, any_file: bool) Error!Marker {
     var stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, &stmt, null) != c.SQLITE_OK) {
+    if (zova_prepare(db, "select txn, mask, (select rootpage from sqlite_schema where name = '" ++ marker_table ++ "') from " ++ marker_table ++ " where k = 0", -1, 0, &stmt, null) != c.SQLITE_OK) {
         // No table yet: no cross-file commit has happened. A marker that
         // could not be read is not that: recovery would take the member for
         // one that lacks the commit, and drop the commit everywhere (#900).
@@ -4289,7 +4289,7 @@ fn hdrPages(h: *const [48]u8) u32 {
     return std.mem.readInt(u32, h[20..24], native_endian);
 }
 
-// The wal-index hash tables (SQLite's walHashGet and walFindFrame, 3.53.4):
+// The wal-index hash tables (SQLite's walHashGet and walFindFrame, 3.55.0):
 // 32 KiB regions, each an array of HASHTABLE_NPAGE page numbers and then
 // HASHTABLE_NSLOT u16 slots; region 0's array starts after the 136-byte
 // header, so it holds HASHTABLE_NPAGE_ONE frames.
@@ -6208,7 +6208,7 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = false;
         var stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Io;
+        if (zova_prepare(conn.db, sql.ptr, -1, 0, &stmt, null) != c.SQLITE_OK) return error.Io;
         defer _ = c.sqlite3_finalize(stmt);
         if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Io;
         return std.math.cast(u32, c.sqlite3_column_int64(stmt, 0)) orelse error.Io;
@@ -6778,7 +6778,7 @@ pub const Conn = struct {
         var buf: [96]u8 = undefined;
         const sql = std.fmt.bufPrintSentinel(&buf, "pragma \"{s}\".page_size", .{conn.schemas[m]}, 0) catch return error.Io;
         var stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return error.Io;
+        if (zova_prepare(conn.db, sql.ptr, -1, 0, &stmt, null) != c.SQLITE_OK) return error.Io;
         defer _ = c.sqlite3_finalize(stmt);
         if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.Io;
         return std.math.cast(u32, c.sqlite3_column_int(stmt, 0)) orelse error.Io;
@@ -6843,7 +6843,7 @@ pub const Conn = struct {
     fn queryIs(conn: *Conn, sql: [:0]const u8, want: []const u8) Error!bool {
         var stmt: ?*c.sqlite3_stmt = null;
         defer _ = c.sqlite3_finalize(stmt);
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK or c.sqlite3_step(stmt) != c.SQLITE_ROW) {
+        if (zova_prepare(conn.db, sql.ptr, -1, 0, &stmt, null) != c.SQLITE_OK or c.sqlite3_step(stmt) != c.SQLITE_ROW) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return error.Sqlite;
         }
@@ -6854,16 +6854,11 @@ pub const Conn = struct {
     fn queryU64(conn: *Conn, sql: [:0]const u8) Error!u64 {
         var stmt: ?*c.sqlite3_stmt = null;
         defer _ = c.sqlite3_finalize(stmt);
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK or c.sqlite3_step(stmt) != c.SQLITE_ROW) {
+        if (zova_prepare(conn.db, sql.ptr, -1, 0, &stmt, null) != c.SQLITE_OK or c.sqlite3_step(stmt) != c.SQLITE_ROW) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return error.Sqlite;
         }
         return @intCast(c.sqlite3_column_int64(stmt, 0));
-    }
-
-    /// The mutations that `zova_step` has.
-    fn keepsSavepoints() c_int {
-        return if (fault.mutated("open-write-savepoint-kept")) 1 else if (fault.mutated("open-write-fails-alone")) 2 else if (fault.mutated("begin-failure-dropped")) 4 else 0;
     }
 
     /// Run `sql`. A failure the gate or the commit hook caused returns its
@@ -6872,7 +6867,7 @@ pub const Conn = struct {
     pub fn exec(conn: *Conn, sql: [:0]const u8) Error!void {
         defer conn.endStatement();
         conn.refused = .none;
-        const rc = if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_exec(conn.db, sql.ptr, null, null, null) else zova_exec(conn.db, sql.ptr, keepsSavepoints());
+        const rc = zova_exec(conn.db, sql.ptr);
         if (rc != c.SQLITE_OK) {
             conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
@@ -6894,7 +6889,7 @@ pub const Conn = struct {
     fn stepCached(conn: *Conn, slot: *?*c.sqlite3_stmt, sql: [:0]const u8, params: ?struct { i64, i64 }) Error!void {
         defer conn.endStatement();
         conn.refused = .none;
-        if (slot.* == null and c.sqlite3_prepare_v3(conn.db, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null) != c.SQLITE_OK) {
+        if (slot.* == null and zova_prepare(conn.db, sql.ptr, -1, c.SQLITE_PREPARE_PERSISTENT, slot, null) != c.SQLITE_OK) {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
@@ -6903,18 +6898,14 @@ pub const Conn = struct {
             _ = c.sqlite3_bind_int64(stmt, 1, p[0]);
             _ = c.sqlite3_bind_int64(stmt, 2, p[1]);
         }
-        var rc = stepKept(stmt);
-        while (rc == c.SQLITE_ROW) rc = stepKept(stmt);
+        var rc = zova_step(stmt, 0);
+        while (rc == c.SQLITE_ROW) rc = zova_step(stmt, 0);
         _ = c.sqlite3_reset(stmt);
         if (rc != c.SQLITE_DONE) {
             conn.endKeptRead();
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return conn.statementError();
         }
-    }
-
-    fn stepKept(stmt: *c.sqlite3_stmt) c_int {
-        return if (fault.mutated("open-write-savepoint-forgotten")) c.sqlite3_step(stmt) else zova_step(stmt, keepsSavepoints());
     }
 
     /// Finalize the statements `stepCached` keeps (before the connection
@@ -14447,7 +14438,7 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = false;
         var stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(conn.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) {
+        if (zova_prepare(conn.db, sql.ptr, -1, 0, &stmt, null) != c.SQLITE_OK) {
             const msg = std.mem.span(c.sqlite3_errmsg(conn.db));
             if (std.mem.startsWith(u8, msg, "no such table")) return error.NoTable;
             return error.Sqlite;
@@ -15144,7 +15135,7 @@ pub const Conn = struct {
         for (sc.members[0..sc.nmembers]) |m| {
             const schema = conn.schemas[m.slot];
             var stmt: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(conn.db, "insert into temp.zova_page_apply(schema) values (?1)", -1, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
+            if (zova_prepare(conn.db, "insert into temp.zova_page_apply(schema) values (?1)", -1, 0, &stmt, null) != c.SQLITE_OK) return error.Sqlite;
             defer _ = c.sqlite3_finalize(stmt);
             _ = c.sqlite3_bind_text(stmt, 1, schema.ptr, @intCast(schema.len), c.SQLITE_STATIC);
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.Sqlite;
@@ -15199,6 +15190,7 @@ pub const Conn = struct {
         }
         // A rollback takes the table back that this transaction made, so ask
         // for it each time (#889).
+        zova_reset_schemas(conn.db);
         switch (c.sqlite3_table_column_metadata(conn.db, "temp", "zova_page_apply", null, null, null, null, null, null)) {
             c.SQLITE_OK => {},
             c.SQLITE_ERROR => if (zova_page_apply_register(conn.db) != c.SQLITE_OK) return error.Sqlite,
@@ -15207,7 +15199,7 @@ pub const Conn = struct {
         conn.internal = true;
         defer conn.internal = false;
         var insert: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(conn.db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, &insert, null) != c.SQLITE_OK) return error.Sqlite;
+        if (zova_prepare(conn.db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, 0, &insert, null) != c.SQLITE_OK) return error.Sqlite;
         defer _ = c.sqlite3_finalize(insert);
         for (sc.members[0..sc.nmembers]) |m| {
             const schema = conn.schemas[m.slot];
@@ -15810,10 +15802,15 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
-/// `sqlite3_step`, and `sqlite3_exec` without a callback, for a `begin` that
-/// may start beside an open write (#839).
+/// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run
+/// beside an open write (#841).
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;
-extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8, keep: c_int) c_int;
+extern fn zova_exec(db: ?*c.sqlite3, sql: [*:0]const u8) c_int;
+/// `sqlite3_prepare_v3`, after a schema reset that SQLite has put off (#924,
+/// `zova_sqlite.c`). Nothing else prepares a statement.
+pub extern fn zova_prepare(db: ?*c.sqlite3, sql: [*]const u8, len: c_int, flags: c_uint, out: *?*c.sqlite3_stmt, tail: ?*[*c]const u8) c_int;
+/// The reset alone, for a call that reads the parsed schema itself.
+extern fn zova_reset_schemas(db: ?*c.sqlite3) void;
 
 /// Outcome of the last recovery this process ran: "none", "rollback" or
 /// "refused".

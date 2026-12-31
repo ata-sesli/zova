@@ -1177,6 +1177,44 @@ test "extension_plugin batch-driven data statements keep bounded indexed lookups
     });
 }
 
+test "extension_plugin data reads prepare no statement twice, whatever their limit is (#924)" {
+    const allocator = std.testing.allocator;
+    var db = try @import("zova.zig").Database.create(":memory:");
+    defer db.deinit();
+    try populateData(&db);
+    var again: @import("zova_test_support.zig").PreparedAgain = .{};
+    again.install(&db.sqlite_db);
+    defer again.remove(&db.sqlite_db);
+    const keys = [_]i64{1};
+    const ids = [_]data_api.Bytes{.from("v")};
+    for ([_]u64{ 1, 100 }) |limit| for (std.enums.values(data_api.DataOperation)) |operation| for ([_][]const u8{ "", "link" }) |edge_type| {
+        const vectors = switch (operation) {
+            .vector_metadata, .vectors_scan, .vectors_get => true,
+            else => false,
+        };
+        if (vectors and edge_type.len != 0) continue;
+        const neighbors = operation == .graph_neighbors or operation == .graph_neighbors_keyed;
+        if (!neighbors and edge_type.len != 0) continue;
+        var rows: DataRows = .{};
+        const page = try data_read.read(allocator, &db.sqlite_db, &.{
+            .operation = @backingInt(operation),
+            .name = .from(if (vectors) "vec" else "topo"),
+            .node_id = .from(if (operation == .graph_neighbors) "z" else ""),
+            .edge_type = .from(edge_type),
+            .keys = if (std.mem.endsWith(u8, @tagName(operation), "_get") and !vectors or operation == .graph_neighbors_keyed) &keys else null,
+            .key_count = if (std.mem.endsWith(u8, @tagName(operation), "_get") and !vectors or operation == .graph_neighbors_keyed) 1 else 0,
+            .ids = if (operation == .vectors_get) &ids else null,
+            .id_count = if (operation == .vectors_get) 1 else 0,
+            .row_limit = limit,
+            .byte_limit = 4096,
+            .row = DataRows.receive,
+            .user_data = &rows,
+        });
+        try std.testing.expect(page.rows != 0);
+    };
+    try again.expectNone();
+}
+
 fn populateData(db: *@import("zova.zig").Database) !void {
     try db.createGraph("topo");
     try db.createGraph("other");

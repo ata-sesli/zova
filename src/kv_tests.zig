@@ -824,8 +824,8 @@ test "kv scan is a primary-key range read and retains no statement" {
     var db = try Database.createMemory();
     defer db.deinit();
     for ([_][]const u8{
-        "select key, value from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit ?4",
-        "select key from _zova_kv where namespace = ?1 and key >= ?2 order by key limit ?4",
+        "select key, value from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit +?4",
+        "select key from _zova_kv where namespace = ?1 and key >= ?2 order by key limit +?4",
     }) |sql| {
         const explain = try std.fmt.allocPrintSentinel(std.testing.allocator, "explain query plan {s}", .{sql}, 0);
         defer std.testing.allocator.free(explain);
@@ -848,6 +848,22 @@ test "kv scan is a primary-key range read and retains no statement" {
     while (stmt) |handle| : (stmt = sqlite.c.sqlite3_next_stmt(db.sqlite_db.handle, handle)) {
         try std.testing.expect(std.mem.indexOf(u8, std.mem.span(sqlite.c.sqlite3_sql(handle)), "order by key") == null);
     }
+}
+
+test "kv scan prepares no statement twice, whatever its limit is (#924)" {
+    var db = try Database.createMemory();
+    defer db.deinit();
+    try db.kvPut("ns", "a", "1");
+    try db.kvPut("ns", "b", "2");
+    var again: test_support.PreparedAgain = .{};
+    again.install(&db.sqlite_db);
+    defer again.remove(&db.sqlite_db);
+    for ([_]usize{ 1, 1000 }) |limit| for ([_]bool{ false, true }) |keys_only| for ([_]?[]const u8{ null, "c" }) |end| {
+        const page = try db.kvScan(std.testing.allocator, "ns", .{ .end = end, .limit = limit, .keys_only = keys_only });
+        defer page.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@min(limit, 2), page.entries.len);
+    };
+    try again.expectNone();
 }
 
 test "kv conditional writes report whether they applied" {

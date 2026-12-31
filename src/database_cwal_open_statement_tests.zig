@@ -1798,6 +1798,33 @@ test "#688: a refused statement keeps its bindings and its error, and runs again
     }
 }
 
+test "#688: the reset repeats the error of a write whose commit was refused, not that of one that never started" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/refused.db", .{tmp.sub_path[0..]}, 0);
+    var a = try sqlite.Database.open(path);
+    defer a.deinit();
+    try a.exec("pragma journal_mode = delete; create table r(n); insert into r values (1), (2)");
+    var b = try sqlite.Database.open(path);
+    defer b.deinit();
+    var write = try a.prepare("insert into r values (3)");
+    defer write.deinit();
+    {
+        // A reader lets the write run, but not commit.
+        var read = try b.prepare("select n from r");
+        defer read.deinit();
+        try std.testing.expectEqual(.row, try read.step());
+        try std.testing.expectError(error.Busy, write.step());
+        try std.testing.expectError(error.Busy, write.reset());
+    }
+    try b.exec("begin immediate");
+    try std.testing.expectError(error.Busy, write.step());
+    try write.reset();
+    try b.exec("commit");
+    try std.testing.expectEqual(.done, try write.step());
+}
+
 test "#688: a prepared COMMIT that fails on a foreign key leaves its transaction open" {
     for ([_]enum { step, reset, rollback, finalize }{ .step, .reset, .rollback, .finalize }) |end| {
         errdefer std.debug.print("^ {s}\n", .{@tagName(end)});

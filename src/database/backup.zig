@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const graph_impl = @import("../graph.zig");
+const migration = @import("migration.zig");
 const object_impl = @import("../object.zig");
 const sqlite = @import("../sqlite.zig");
 const vector_impl = @import("../vector.zig");
@@ -535,27 +536,23 @@ pub fn backupSchemaReporting(
 }
 
 pub fn verifyQuickCheckMain(db: *sqlite.Database) Error!void {
-    var stmt = try db.prepare("pragma quick_check");
+    var stmt = try db.prepare("pragma quick_check" ++ migration.every_finding);
     defer stmt.deinit();
-    try expectQuickCheckOk(&stmt);
+    try expectQuickCheckOk(db, &stmt);
 }
 
 pub fn verifyQuickCheckAttached(db: *sqlite.Database, schema_name: []const u8) Error!void {
-    var stmt = try prepareSchemaSql(db, "pragma {s}.quick_check", .{schema_name});
+    var stmt = try prepareSchemaSql(db, "pragma {s}.quick_check" ++ migration.every_finding, .{schema_name});
     defer stmt.deinit();
-    try expectQuickCheckOk(&stmt);
+    try expectQuickCheckOk(db, &stmt);
 }
 
-fn expectQuickCheckOk(stmt: *sqlite.Statement) Error!void {
-    switch (try stmt.step()) {
-        .done => return error.Corrupt,
-        .row => {
-            if (!std.mem.eql(u8, stmt.columnText(0), "ok")) return error.Corrupt;
-        },
-    }
-
-    switch (try stmt.step()) {
-        .done => {},
-        .row => return error.Corrupt,
+fn expectQuickCheckOk(db: *sqlite.Database, stmt: *sqlite.Statement) Error!void {
+    var orders: migration.UnknownOrders = .{ .db = db };
+    var step = try stmt.step();
+    if (step == .done) return error.Corrupt;
+    while (step == .row) : (step = try stmt.step()) {
+        const finding = stmt.columnText(0);
+        if (!std.mem.eql(u8, finding, "ok") and !try orders.explain(finding)) return error.Corrupt;
     }
 }

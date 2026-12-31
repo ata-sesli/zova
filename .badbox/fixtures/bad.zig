@@ -297,3 +297,9 @@ fn undoUnsure(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
 fn openMember(path: [:0]const u8) Error!c_int {
     return os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
 }
+
+// zig/raw-prepare (#924)
+fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
+    var statement: ?*c.sqlite3_stmt = null;
+    return c.sqlite3_prepare_v2(db, sql, -1, &statement, null) == c.SQLITE_OK;
+}

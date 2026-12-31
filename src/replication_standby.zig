@@ -287,7 +287,7 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
     switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {},
         c.SQLITE_DONE => return null,
@@ -687,7 +687,7 @@ pub const Applier = struct {
         const db = self.conn.?.db;
         var statement: ?*c.sqlite3_stmt = null;
         defer _ = c.sqlite3_finalize(statement);
-        if (c.sqlite3_prepare_v2(db, "select slot, role, name, store_id, bound_set_id from main._zova_bound_stores order by slot", -1, &statement, null) != c.SQLITE_OK) {
+        if (cwal.zova_prepare(db, "select slot, role, name, store_id, bound_set_id from main._zova_bound_stores order by slot", -1, 0, &statement, null) != c.SQLITE_OK) {
             // A set that never bound a store has no `_zova_bound_stores`.
             if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table")) return;
             return error.Sqlite;
@@ -805,7 +805,7 @@ pub const Applier = struct {
                 conn.endCommit();
             }
             var insert: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, &insert, null) != c.SQLITE_OK) return error.Sqlite;
+            if (cwal.zova_prepare(db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, 0, &insert, null) != c.SQLITE_OK) return error.Sqlite;
             defer _ = c.sqlite3_finalize(insert);
             entries = view.entries();
             index = 0;
@@ -1076,7 +1076,7 @@ pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
 
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(conn.db, "select slot, role, name from main._zova_bound_stores", -1, &statement, null) != c.SQLITE_OK) {
+    if (cwal.zova_prepare(conn.db, "select slot, role, name from main._zova_bound_stores", -1, 0, &statement, null) != c.SQLITE_OK) {
         if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(conn.db)), "no such table")) return;
         return error.Sqlite;
     }
@@ -1194,7 +1194,7 @@ fn memberMarker(db: ?*c.sqlite3, schema: []const u8) Error!u64 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"." ++ cwal.marker_table ++ " where k = 0", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return error.Sqlite;
     return switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse error.ProtocolViolation,
         c.SQLITE_DONE => 0,
@@ -1361,7 +1361,7 @@ fn stepInsert(conn: *cwal.Conn, insert: ?*c.sqlite3_stmt) Error!void {
 
 fn queryInt(db: ?*c.sqlite3, sql: [:0]const u8) Error!u64 {
     var statement: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return error.Sqlite;
     defer _ = c.sqlite3_finalize(statement);
     if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.Sqlite;
     return std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse error.Sqlite;

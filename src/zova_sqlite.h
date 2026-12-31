@@ -89,7 +89,17 @@ void zova_end_reads(sqlite3 *db);
 ** savepoints that are open (#839). `keep` is 0; a test sets it to leave a part
 ** out. */
 int zova_step(sqlite3_stmt *pStmt, int keep);
-int zova_exec(sqlite3 *db, const char *sql, int keep);
+int zova_exec(sqlite3 *db, const char *sql);
+
+/* After a schema change that failed or was undone beside a running statement
+** (#924): SQLite keeps the old parsed schema until that statement ends. This
+** clears it, unless an EXPLAIN of a write or a blob handle for writing still
+** points into it. zova_step, zova_exec and zova_prepare do it first; call it
+** before anything else that looks at the parsed schema. */
+void zova_reset_schemas(sqlite3 *db);
+
+/* sqlite3_prepare_v3; with no `flags` it is sqlite3_prepare_v2. */
+int zova_prepare(sqlite3 *db, const char *sql, int bytes, unsigned int flags, sqlite3_stmt **out, const char **tail);
 
 /* After everything was rolled back without the caller asking for it: the writes
 ** that still have rows to return fail from now on (#841). */

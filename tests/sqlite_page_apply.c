@@ -40,9 +40,9 @@
 #include "sqlite3.h"
 #include "zova_sqlite.h"
 
-#define QUALIFIED_VERSION_NUMBER 3053004
+#define QUALIFIED_VERSION_NUMBER 3055000
 #define QUALIFIED_SOURCE_ID \
-  "2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"
+  "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
 
 static char g_prefix[512];
 static int g_fail = 0;

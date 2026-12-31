@@ -2466,7 +2466,8 @@ fn scenarioLeftTorn() anyerror!void {
         const w = try cwal.Conn.open(set.slice(), writer);
         defer w.close();
         // Only while its first frame is there again and its last one still is.
-        try std.testing.expectEqual(at == 3 or at == 4, whole);
+        // The writes: the WAL's header, then each frame's page and header.
+        try std.testing.expectEqual(at == 4 or at == 5, whole);
         try std.testing.expectEqual(@as(i64, if (whole) 2 else 0), try count(w, torn_rows));
         try std.testing.expect(try integrityOk(w));
     }

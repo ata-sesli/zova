@@ -531,6 +531,7 @@ pub const Registry = struct {
             if (!acc.pending()) continue;
             self.flushing = true;
             defer self.flushing = false;
+            sqlite.zova_reset_schemas(self.db);
             try exec(self.db, "savepoint _zova_ct_flush");
             self.write(acc, 0) catch |err| {
                 exec(self.db, "rollback to _zova_ct_flush; release _zova_ct_flush") catch self.poison();
@@ -596,7 +597,7 @@ pub const Registry = struct {
         a.writer.writeByte(0) catch return error.OutOfMemory;
         const sql = a.written();
         var s: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v3(self.db, sql.ptr, @intCast(sql.len), c.SQLITE_PREPARE_PERSISTENT, &s, null) != c.SQLITE_OK) return error.SqliteError;
+        if (sqlite.zova_prepare(self.db, sql.ptr, @intCast(sql.len), c.SQLITE_PREPARE_PERSISTENT, &s, null) != c.SQLITE_OK) return error.SqliteError;
         acc.stmts[@backingInt(kind)] = s;
         return s.?;
     }
@@ -857,7 +858,7 @@ pub const Registry = struct {
             }).sql(w, acc.id, acc.len) catch return error.OutOfMemory;
             const sql = a.written();
             var prepared: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v3(self.db, sql.ptr, @intCast(sql.len), c.SQLITE_PREPARE_PERSISTENT, &prepared, null) != c.SQLITE_OK) return error.SqliteError;
+            if (sqlite.zova_prepare(self.db, sql.ptr, @intCast(sql.len), c.SQLITE_PREPARE_PERSISTENT, &prepared, null) != c.SQLITE_OK) return error.SqliteError;
             acc.join_stmt = prepared;
             break :blk prepared.?;
         };

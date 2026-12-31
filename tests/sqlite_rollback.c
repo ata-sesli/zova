@@ -19,6 +19,11 @@
 **             failure rolled back an r-tree write ends, also with every
 **             allocation failing, and the error before it stays readable;
 **             a transaction, a query or a blob handle keeps its read
+**   schemas   a schema change fails beside an open statement (#924, S4 item
+**             35): the connection goes on at once, and the statement too. What
+**             points into the parsed schema keeps it until it ends. Also after
+**             each allocation of the next read has failed. The sanitizer build
+**             shows that nothing uses freed memory
 */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +36,10 @@
 #define zova_getpid getpid
 #endif
 
+/* As in the build: declares sqlite3_preupdate_hook. */
+#ifndef SQLITE_ENABLE_PREUPDATE_HOOK
+#define SQLITE_ENABLE_PREUPDATE_HOOK 1
+#endif
 #include "sqlite3.h"
 #include "zova_sqlite.h"
 
@@ -400,7 +409,7 @@ static void memory(void) {
 
 static void reads(void) {
   static const char *const fail[] = {
-      "BEGIN; INSERT INTO r VALUES(2, 0, 1); INSERT OR ROLLBACK INTO t VALUES(5,'a'),(5,'b')",
+      "BEGIN; INSERT INTO r VALUES(2, 0, 1); INSERT INTO t VALUES(5,'a'); INSERT OR ROLLBACK INTO t VALUES(5,'b')",
       "INSERT INTO r VALUES(2, 0, 1), (2, 0, 1)",
   };
   for (int i = 0; i < 2; i++) {
@@ -450,6 +459,180 @@ static void reads(void) {
   }
 }
 
+/* ---- a schema change that fails beside an open statement (#924) --------- */
+static int zex(sqlite3 *db, const char *sql) { return zova_exec(db, sql); }
+static long long zq1(sqlite3 *db, const char *sql) {
+  sqlite3_stmt *s = 0;
+  long long v = -1;
+  if (zova_prepare(db, sql, -1, 0, &s, 0) == SQLITE_OK && zova_step(s, 0) == SQLITE_ROW) v = sqlite3_column_int64(s, 0);
+  sqlite3_finalize(s);
+  return v;
+}
+static const char *const g_undone[] = {
+    "ALTER TABLE t ADD COLUMN undone CHECK (undone > 5) DEFAULT 1",
+    "CREATE VIRTUAL TABLE undone USING fts5(x, y = z)",
+    "CREATE VIRTUAL TABLE undone USING rtree(x)",
+    "CREATE UNIQUE INDEX undone ON t(x)",
+    "ALTER TABLE t DROP COLUMN x",
+    "SAVEPOINT s; CREATE TABLE undone(x); INSERT INTO undone VALUES(1); ROLLBACK TO s; RELEASE s",
+    "SAVEPOINT s; ALTER TABLE t ADD COLUMN undone; ROLLBACK TO s; RELEASE s",
+};
+#define UNDONE ((int)(sizeof g_undone / sizeof g_undone[0]))
+
+static void onPreUpdate(void *p, sqlite3 *db, int op, const char *zDb, const char *zName, sqlite3_int64 a, sqlite3_int64 b) {
+  (void)db; (void)op; (void)zDb; (void)a; (void)b;
+  *(size_t *)p += strlen(zName); /* reads the table's name */
+}
+/* A write calls it: a schema change fails, and the next read works. */
+static int g_inner;
+static void changesSchema(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  (void)argc;
+  CHECK(zex(db, g_undone[sqlite3_value_int(argv[0])]) != SQLITE_OK, "the schema change does not fail");
+  g_inner = (int)zq1(db, "SELECT count(*) FROM t WHERE id<3");
+  sqlite3_result_int(ctx, 1);
+}
+/* The connection works, and has no trace of the schema change. */
+static void schemaWorks(sqlite3 *db) {
+  char sql[200];
+  static int id = 1000;
+  CHECK(zq1(db, "SELECT count(*) FROM t WHERE id<3") == 2, "a read: %s", sqlite3_errmsg(db));
+  CHECK(zq1(db, "SELECT count(undone) FROM t") == -1, "the undone column is there");
+  snprintf(sql, sizeof sql, "INSERT INTO t VALUES(%d, 'same'); UPDATE t SET x='same' WHERE id=%d", id, id);
+  id++;
+  CHECK(zex(db, sql) == SQLITE_OK, "a write: %s", sqlite3_errmsg(db));
+  /* It stays: a table cannot be dropped beside an open statement. */
+  snprintf(sql, sizeof sql, "CREATE TABLE later%d(y); INSERT INTO later%d VALUES(1); ALTER TABLE t RENAME TO tt; ALTER TABLE tt RENAME TO t", id, id);
+  CHECK(zex(db, sql) == SQLITE_OK, "a schema change: %s", sqlite3_errmsg(db));
+}
+
+static void schemasOnce(int file, int txn, int undone, int way, long at) {
+  static const struct { const char *name; const char *sql; int waits; } ways[] = {
+      {"query", "SELECT id, x FROM q ORDER BY id", 0},
+      {"sorted", "SELECT x FROM q ORDER BY x || 'a'", 0},
+      {"changed table", "SELECT id, x FROM t", 0},
+      {"join", "SELECT q.id, t.x FROM q LEFT JOIN t ON t.id=q.id", 0},
+      {"insert", "INSERT INTO q(x) VALUES('n'), ('m') RETURNING id, x", 0},
+      {"update", "UPDATE q SET x=x||'u' RETURNING id", 0},
+      {"delete", "DELETE FROM q WHERE id>1 RETURNING x", 0},
+      {"full text", "SELECT * FROM f WHERE f MATCH 'one OR two'", 0},
+      {"r-tree", "SELECT * FROM r", 0},
+      {"columns", "SELECT * FROM pragma_table_info('t')", 0},
+      {"check", "PRAGMA integrity_check(5)", 0},
+      {"explain query", "EXPLAIN SELECT * FROM q JOIN t USING(id)", 0},
+      {"explain write", "EXPLAIN INSERT INTO t(x) SELECT x FROM q", 1},
+      {"explain delete", "EXPLAIN DELETE FROM t WHERE x>'a'", 1},
+      {"blob for writing", 0, 1},
+      {"blob for reading", 0, 0},
+  };
+  sqlite3 *db;
+  sqlite3_stmt *s = 0;
+  sqlite3_blob *b = 0;
+  size_t names = 0;
+  int rc;
+  long long n;
+  /* ROLLBACK TO ends the open queries when it undoes a schema change. */
+  const int ended = undone >= 5 ? SQLITE_ABORT : SQLITE_DONE;
+  /* ALTER TABLE clears the schema itself, whatever points into it. */
+  if (ways[way].waits && strstr(g_undone[undone], "ALTER")) return;
+  snprintf(g_case, sizeof g_case, "schemas: %s, %s, %s, %.60s, allocation %ld", file ? "file" : "memory", txn ? "transaction" : "alone", ways[way].name, g_undone[undone], at);
+  if (file) {
+    rmdb();
+    db = openDb();
+  } else if (sqlite3_open(":memory:", &db)) die(db, "open");
+  ex(db,
+     "CREATE TABLE q(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO q VALUES(1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');"
+     "CREATE INDEX qx ON q(x);"
+     "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT);"
+     "CREATE VIRTUAL TABLE f USING fts5(body); INSERT INTO f VALUES('one');"
+     "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES(1, 0, 1);"
+     "CREATE TABLE big(x); INSERT INTO big VALUES('bytes'); INSERT INTO f VALUES('two'); INSERT INTO r VALUES(2, 0, 1), (3, 0, 1); INSERT INTO t VALUES(1, 'same'), (2, 'same')");
+  sqlite3_preupdate_hook(db, onPreUpdate, &names);
+  if (txn && zex(db, "BEGIN; INSERT INTO t VALUES(3, 'same')")) die(db, "begin");
+  if (ways[way].sql) {
+    if (zova_prepare(db, ways[way].sql, -1, 0, &s, 0) || zova_step(s, 0) != SQLITE_ROW) die(db, ways[way].sql);
+  } else if (sqlite3_blob_open(db, "main", "big", "x", 1, strstr(ways[way].name, "writing") != 0, &b)) die(db, "blob");
+  for (int i = 0; i < 2; i++) zex(db, g_undone[undone]);
+  if (at) {
+    arm(at, 0);
+    zq1(db, "SELECT count(*) FROM t");
+    arm(0, 0);
+  }
+  n = zq1(db, "SELECT count(*) FROM t WHERE id<3");
+  if (!ways[way].waits) {
+    /* Low memory can roll back; then a write ends. */
+    CHECK(n == 2, "the next read: %lld, %s", n, sqlite3_errmsg(db));
+    if (!at) schemaWorks(db);
+  } else CHECK(n == 2 || n == -1, "the next read: %lld", n);
+  if (b) {
+    char byte = 'z';
+    rc = strstr(ways[way].name, "writing") ? sqlite3_blob_write(b, &byte, 1, 0) : sqlite3_blob_read(b, &byte, 1, 0);
+    CHECK(rc == SQLITE_OK || rc == ended, "the blob handle: %d", rc);
+    sqlite3_blob_close(b);
+  } else {
+    do {
+      for (int i = 0; i < sqlite3_column_count(s); i++) sqlite3_column_text(s, i);
+    } while ((rc = zova_step(s, 0)) == SQLITE_ROW);
+    if (!at) CHECK(rc == SQLITE_DONE || rc == ended, "the open statement ends with %d: %s", rc, sqlite3_errmsg(db));
+    sqlite3_finalize(s);
+  }
+  schemaWorks(db);
+  if (!sqlite3_get_autocommit(db)) CHECK(zex(db, "COMMIT") == SQLITE_OK, "commit: %s", sqlite3_errmsg(db));
+  CHECK(zq1(db, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1, "integrity");
+  CHECK(sqlite3_close(db) == SQLITE_OK, "close");
+}
+
+static void schemas(void) {
+  for (int file = 0; file < 2; file++)
+    for (int txn = 0; txn < 2; txn++)
+      for (int undone = 0; undone < UNDONE; undone++)
+        for (int way = 0; way < 16; way++) schemasOnce(file, txn, undone, way, 0);
+  /* A failed read of the schema leaves a part of it. */
+  for (int txn = 0; txn < 2; txn++)
+    for (int undone = 5; undone < UNDONE; undone++)
+      for (int way = 0; way < 16; way += 4)
+        for (long at = 1; at <= 40; at++) schemasOnce(0, txn, undone, way, at);
+  /* Inside a function that a statement calls, with and without the hook. */
+  static const char *const calls[] = {
+      "UPDATE t SET x=x||changes_schema(%d) WHERE id<3",
+      "INSERT INTO t(x) SELECT changes_schema(%d) FROM t WHERE id<3",
+      "DELETE FROM t WHERE id>2 AND changes_schema(%d)",
+      "INSERT INTO strict_t VALUES(1, changes_schema(%d)), (2, 7)",
+      "UPDATE strict_t SET n=n+changes_schema(%d)",
+      "REPLACE INTO strict_t VALUES(1, changes_schema(%d)), (1, 8)",
+      "SELECT changes_schema(%d) FROM t",
+  };
+  for (int undone = 0; undone < 5; undone++)
+    for (int call = 0; call < 7; call++)
+      for (int hooked = 0; hooked < 2; hooked++) {
+        /* An assertion of SQLite's forbids that the function undoes something
+        ** while the hook is on. The hook gets the right row all the same. */
+        if (hooked && strstr(calls[call], "UPDATE strict_t") && sqlite3_compileoption_used("DEBUG")) continue;
+        sqlite3 *db;
+        size_t names = 0;
+        char sql[200];
+        int rc;
+        snprintf(sql, sizeof sql, calls[call], undone);
+        snprintf(g_case, sizeof g_case, "schemas: %s, hook %d, %.60s", sql, hooked, g_undone[undone]);
+        if (sqlite3_open(":memory:", &db)) die(db, "open");
+        schema(db);
+        ex(db,
+           "CREATE TABLE strict_t(k INTEGER PRIMARY KEY, n INTEGER CHECK (n > 0)) STRICT; INSERT INTO strict_t VALUES(3, 3), (4, 4);"
+           "CREATE TABLE log(a, b); CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(old.x, new.x); END;"
+           "INSERT INTO t VALUES(1, 'same'), (2, 'same'), (3, 'more'), (4, 'more')");
+        if (sqlite3_create_function_v2(db, "changes_schema", 1, SQLITE_UTF8, 0, changesSchema, 0, 0, 0)) die(db, "function");
+        if (hooked) sqlite3_preupdate_hook(db, onPreUpdate, &names);
+        g_inner = 0;
+        rc = zex(db, sql);
+        /* A write that needs the table's definition cannot go on without it. */
+        CHECK(rc == SQLITE_OK || rc == SQLITE_CONSTRAINT || rc == SQLITE_ABORT || (rc == SQLITE_SCHEMA && (hooked || call > 2)), "the statement: %d %s", rc, sqlite3_errmsg(db));
+        CHECK(g_inner == 2, "the read in the function: %d", g_inner);
+        schemaWorks(db);
+        CHECK(zq1(db, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check='ok'") == 1, "integrity");
+        CHECK(sqlite3_close(db) == SQLITE_OK, "close");
+      }
+}
+
 int main(int argc, char **argv) {
   sqlite3_mem_methods m;
   if (sqlite3_config(SQLITE_CONFIG_GETMALLOC, &g_mem)) return 2;
@@ -461,7 +644,7 @@ int main(int argc, char **argv) {
   if (sqlite3_config(SQLITE_CONFIG_LOOKASIDE, 0, 0)) return 2;
   snprintf(g_path, sizeof g_path, "%s/zova-rollback-%d.db", argc > 1 ? argv[1] : ".", (int)zova_getpid());
   static const struct { const char *name; void (*run)(void); } tests[] = {
-      {"same", same}, {"writer", writer}, {"refused", refused}, {"hook", hook}, {"interrupt", interrupted}, {"memory", memory}, {"reads", reads},
+      {"same", same}, {"writer", writer}, {"refused", refused}, {"hook", hook}, {"interrupt", interrupted}, {"memory", memory}, {"reads", reads}, {"schemas", schemas},
   };
   for (int i = 0; i < (int)(sizeof tests / sizeof tests[0]); i++) {
     int before = g_fail;

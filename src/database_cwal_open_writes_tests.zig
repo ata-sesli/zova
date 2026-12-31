@@ -16,18 +16,11 @@ const Place = beside_write.Place;
 const autocommit = beside_write.autocommit;
 const setMutation = membership.setMutation;
 
-const kept = "open-write-savepoint-kept";
-
 /// How the transaction starts, `none` in autocommit mode.
 const Start = enum { none, begin, begin_immediate, savepoint };
 /// What runs between the ends of the two writes.
 const Between = enum { nothing, failing_insert, insert };
 const After = enum { nothing, failing_insert, savepoint };
-
-/// SQLite's own checks refuse what the mutation brings back.
-fn sqliteChecks() bool {
-    return c.sqlite3_compileoption_used("DEBUG") != 0;
-}
 
 /// Whether every row is saved after two writes that were open together.
 fn saved(place: Place, start: Start, first_ends_first: bool, between: Between, after: After) !bool {
@@ -88,15 +81,6 @@ fn lost() !struct { usize, usize } {
 
 test "#841: two writes that are open together keep their rows in either order of ending" {
     try std.testing.expectEqual(.{ 0, 216 }, try lost());
-}
-
-test "#841: the test sees the loss when an open write keeps its savepoint" {
-    if (sqliteChecks()) return error.SkipZigTest;
-    setMutation(kept);
-    defer setMutation("");
-    // Both rows inserted between, and those after, are lost when the first
-    // write ends first inside a transaction.
-    try std.testing.expectEqual(.{ 36, 216 }, try lost());
 }
 
 test "#841: three writes that end in any order, with one that fails beside them" {
@@ -374,32 +358,79 @@ test "#841: full-text, R-Tree and tracked tables follow the savepoints that clos
     };
 }
 
-test "#841: a virtual table that fails when the savepoint closes early costs the transaction" {
-    for ([_]Place{ .memory, .file }) |place| {
-        errdefer std.debug.print("{t}\n", .{place});
-        var case: Case = undefined;
-        try case.init(place);
-        defer case.deinit();
-        const db = &case.db;
-        try db.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
-        _ = try db.registerTrackingConsumer("t", "reader", .{});
+const BesideFirst = enum { nothing, query, write };
+
+/// `arm(id)`, called by the last trigger of each new row: when the write has
+/// buffered its last key, so that only closing its savepoint writes the keys
+/// to the log, and fails.
+const Arm = struct {
+    var db: ?*zova.Database = null;
+
+    fn call(ctx: ?*c.sqlite3_context, _: c_int, values: [*c]?*c.sqlite3_value) callconv(.c) void {
+        const id = c.sqlite3_value_int64(values[0]);
+        if (id == 21) {
+            db.?.tracker.?.acc.flush_bytes = 1;
+            db.?.tracker.?.acc.fail_next_flush = true;
+        }
+        c.sqlite3_result_int64(ctx, id);
+    }
+};
+
+/// Whether a write whose savepoint does not close at its first row leaves
+/// nothing behind, and only a caller's transaction needs a rollback.
+fn firstRowFails(place: Place, inside: bool, beside: BesideFirst) !bool {
+    var case: Case = undefined;
+    try case.init(place);
+    defer case.deinit();
+    const db = &case.db;
+    Arm.db = db;
+    defer Arm.db = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_create_function_v2(db.sqlite_db.handle, "arm", 1, c.SQLITE_UTF8 | c.SQLITE_INNOCUOUS, null, Arm.call, null, null, null));
+    // Before the tracker's triggers, so it runs after them.
+    try db.exec("create trigger last after insert on t begin select arm(new.id); end");
+    try db.trackTable("t", .{ .keys = 1_000_000, .bytes = 1_000_000_000 });
+    _ = try db.registerTrackingConsumer("t", "reader", .{});
+    if (inside) {
         try db.begin();
         try case.run("insert into t values (10, 1)");
-        var write = try case.open("insert into t values (20, 1), (21, 1) returning id");
-        // Closing the savepoint writes the keys to the log.
-        db.tracker.?.acc.flush_bytes = 1;
-        db.tracker.?.acc.fail_next_flush = true;
-        if (case.run("insert into other values (30)")) return error.TestUnexpectedResult else |_| {}
-        try std.testing.expect(autocommit(db));
-        if (place == .file) try std.testing.expectError(error.Conflict, case.run("insert into other values (31)"));
-        write.finalize() catch {};
-        if (place == .file) try db.rollback();
-        try std.testing.expect(try case.holds("1"));
-        try case.run("insert into t values (40, 1)");
-        try std.testing.expect(try case.holds("1 40"));
-        case.table = "other";
-        try std.testing.expect(try case.holds("1 2 3"));
     }
+    var other: ?sqlite.Statement = switch (beside) {
+        .nothing => null,
+        .query => try case.open("select id from other"),
+        .write => try case.open("insert into other values (30), (31) returning id"),
+    };
+    var write = try db.prepare("insert into t values (20, 1), (21, 1) returning id");
+    if (write.step()) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err != error.Conflict);
+    try std.testing.expect(!db.tracker.?.acc.fail_next_flush);
+    write.finalize() catch {};
+    var gone = autocommit(db);
+    if (inside and place != .memory) gone = gone and if (case.run("insert into other values (32)")) false else |err| err == error.Conflict;
+    if (other) |*statement| {
+        const next = statement.step();
+        if (beside == .write) gone = gone and if (next) |_| false else |err| err == @as(anyerror, if (place == .memory) error.SqliteError else error.Conflict);
+        statement.finalize() catch {};
+    }
+    if (inside) db.rollback() catch {};
+    gone = gone and try case.holds("1");
+    try case.run("insert into t values (40, 1)");
+    gone = gone and try case.holds("1 40");
+    case.table = "other";
+    return gone and try case.holds("1 2 3");
+}
+
+test "#841 and #924: a virtual table that fails at the first row of a write takes everything with it" {
+    for ([_]bool{ false, true }) |mutated| for ([_]Place{ .memory, .file }) |place| for ([_]bool{ false, true }) |inside| for ([_]BesideFirst{ .nothing, .query, .write }) |beside| {
+        // Alone outside a transaction it has no savepoint.
+        if (!inside and beside == .nothing) continue;
+        setMutation(if (mutated) "open-write-fails-alone" else "");
+        defer setMutation("");
+        errdefer std.debug.print("{t}, inside a transaction {}, beside {t}, mutated {}\n", .{ place, inside, beside, mutated });
+        // Without a transaction, SQLite undoes the only open write by itself.
+        // On files, an open query has one.
+        const alone = place == .memory and !inside and beside == .query;
+        const gone = try firstRowFails(place, inside, beside);
+        try std.testing.expectEqual(!mutated or alone, gone);
+    };
 }
 
 const Rows = std.StaticBitSet(512);
@@ -610,21 +641,11 @@ test "#839 and #841: random orders leave exactly the rows that were written and 
     try std.testing.expectEqual(null, try wrongSequence(.store, 500));
 }
 
-test "#839 and #841: random orders see each loss" {
-    if (sqliteChecks()) return error.SkipZigTest;
-    defer setMutation("");
-    for ([_][:0]const u8{ kept, "open-write-savepoint-forgotten" }) |mutation| for ([_]Place{ .memory, .file }) |place| {
-        setMutation(mutation);
-        try std.testing.expect(try wrongSequence(place, 500) != null);
-    };
-}
-
 /// How an open write fails after its first row.
 const Late = enum { step, reset, finalize };
 /// What else is open or has run when it does.
 const Around = enum {
-    /// Nothing: it is undone alone.
-    alone,
+    nothing,
     write_ended,
     write_open,
     /// It was open at the `begin`, alone or with another write.
@@ -633,15 +654,16 @@ const Around = enum {
     begun_after_immediate,
 };
 
-/// The rows after an open write runs out of memory: none of its own, and in
-/// a transaction nothing at all unless it was alone. False if any is there.
+/// The rows after an open write runs out of memory: none of its own, and
+/// nothing at all of the transaction it is in. False if any is there. Outside
+/// one, the write reports its own error and what follows is saved.
 fn undone(place: Place, late: Late, around: Around, inside: bool) !bool {
     var case: Case = undefined;
     try case.init(place);
     defer case.deinit();
     const db = &case.db;
     const begun_after = switch (around) {
-        .alone, .write_ended, .write_open => false,
+        .nothing, .write_ended, .write_open => false,
         else => true,
     };
     if (inside) {
@@ -654,13 +676,13 @@ fn undone(place: Place, late: Late, around: Around, inside: bool) !bool {
         else => null,
     };
     switch (around) {
-        .alone, .write_open => {},
+        .nothing, .write_open => {},
         .write_ended => try case.run("insert into @ values (30, 1), (31, 1)"),
         .begun_after, .begun_after_two => try db.begin(),
         .begun_after_immediate => try db.exec("begin immediate"),
     }
     if (begun_after) try case.run("insert into @ values (11, 1)");
-    // Enough to undo the write alone, not for a value of 100,000 bytes.
+    // Enough to undo a write alone, not for a value of 100,000 bytes.
     _ = c.sqlite3_hard_heap_limit64(c.sqlite3_memory_used() + 60_000);
     if (late != .step) _ = c.sqlite3_column_text(write.handle, 1);
     const failed: anyerror!void = switch (late) {
@@ -674,13 +696,6 @@ fn undone(place: Place, late: Late, around: Around, inside: bool) !bool {
 
     const lost_error: anyerror = if (place == .memory) error.SqliteError else error.Conflict;
     const transaction = inside or begun_after;
-    if (around == .alone and transaction) {
-        // Only this write is undone, by SQLite.
-        try std.testing.expect(!autocommit(db));
-        try case.run("insert into @ values (40, 1)");
-        try db.commit();
-        return case.holds("1 10 40");
-    }
     var honest = true;
     if (transaction) {
         const next: anyerror!void = case.run("insert into @ values (40, 1)");
@@ -715,16 +730,16 @@ fn halfSaved() !struct { usize, usize } {
     return .{ count[0], count[1] };
 }
 
-test "#841: an open write that runs out of memory takes everything with it, or is undone alone" {
+test "#841 and #924: an open write that runs out of memory takes everything with it" {
     try std.testing.expectEqual(.{ 0, 81 }, try halfSaved());
 }
 
 test "#841: the test sees rows of a write that failed" {
     setMutation("open-write-fails-alone");
     defer setMutation("");
-    // All but the write that is alone, and the last one open outside a
-    // transaction, with which SQLite undoes the others itself.
-    try std.testing.expectEqual(.{ 54, 81 }, try halfSaved());
+    // All but the last one open outside a transaction, with which SQLite undoes
+    // the others itself.
+    try std.testing.expectEqual(.{ 63, 81 }, try halfSaved());
 }
 
 test "#841: the test sees an open write that hides its loss" {
@@ -817,5 +832,42 @@ test "#841: a lost write takes nothing from the transaction that follows" {
         try case.run("insert into @ values (41, 1)");
         try db.commit();
         try std.testing.expect(try case.holds("1 40 41"));
+    };
+}
+
+test "#924: a schema change that an open statement stands in the way of is refused, and nothing is lost" {
+    const insert = "insert into @ values (20, 1), (21, 1) returning id";
+    const query = "select id from @ where id < 100";
+    const Change = struct { sql: []const u8, beside: []const u8, refused: bool };
+    for (std.enums.values(Place)) |place| for ([_]bool{ false, true }) |inside| for ([_]Change{
+        .{ .sql = "alter table @ add column s", .beside = insert, .refused = true },
+        .{ .sql = "alter table @ add column s", .beside = query, .refused = false },
+        .{ .sql = "alter table other add column s", .beside = insert, .refused = false },
+        .{ .sql = "alter table @ drop column r", .beside = insert, .refused = true },
+        .{ .sql = "alter table @ drop column r", .beside = query, .refused = true },
+        .{ .sql = "alter table @ rename column r to s", .beside = insert, .refused = false },
+        .{ .sql = "drop table other", .beside = insert, .refused = true },
+        .{ .sql = "drop table other", .beside = query, .refused = true },
+        .{ .sql = "create index made on other(id)", .beside = insert, .refused = false },
+        .{ .sql = "create table made(x)", .beside = insert, .refused = false },
+    }) |change| {
+        errdefer std.debug.print("{t}, inside a transaction {}, {s}, beside {s}\n", .{ place, inside, change.sql, change.beside });
+        var case: Case = undefined;
+        try case.init(place);
+        defer case.deinit();
+        const db = &case.db;
+        if (inside) try db.begin();
+        try case.run("insert into @ values (10, 1)");
+        var open = try case.open(change.beside);
+        if (change.refused) try std.testing.expectError(error.Locked, case.run(change.sql)) else try case.run(change.sql);
+        // The open statement and the transaction go on.
+        try std.testing.expectEqual(.row, try open.step());
+        try std.testing.expectEqual(.done, try open.step());
+        try open.finalize();
+        try std.testing.expectEqual(!inside, autocommit(db));
+        if (inside) try db.commit();
+        try std.testing.expect(try case.holds(if (change.beside.ptr == insert.ptr) "1 10 20 21" else "1 10"));
+        // Once the statement has ended, the change works.
+        if (change.refused) try case.run(change.sql);
     };
 }

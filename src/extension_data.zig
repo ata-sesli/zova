@@ -100,16 +100,16 @@ pub fn read(allocator: std.mem.Allocator, db: *sqlite.Database, r: *const api.Da
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var stmt = switch (op) {
-        .graph_nodes_scan => try prepare(db, &buffer, "select node_key,node_id,kind,created_order from {s}_zova_graph_nodes where graph_key=?1 and (created_order,node_key)>(?2,?3) order by created_order,node_key limit ?4", .{prefix}),
-        .graph_edges_scan => try prepare(db, &buffer, "select e.edge_key,e.from_node_key,t.name,e.to_node_key,e.created_order from {s}_zova_graph_edges e join {s}_zova_graph_edge_types t on t.edge_type_key=e.edge_type_key where e.graph_key=?1 and (e.created_order,e.edge_key)>(?2,?3) order by e.created_order,e.edge_key limit ?4", .{ prefix, prefix }),
-        .graph_nodes_get => try prepare(db, &buffer, "select b.rowid-1,n.node_key is not null,b.value,n.node_id,n.kind,n.created_order from carray(?2) b left join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=b.value", .{prefix}),
-        .graph_edges_get => try prepare(db, &buffer, "select b.rowid-1,e.edge_key is not null,b.value,e.from_node_key,t.name,e.to_node_key,e.created_order from carray(?2) b left join {s}_zova_graph_edges e on e.graph_key=?1 and e.edge_key=b.value left join {s}_zova_graph_edge_types t on t.edge_type_key=e.edge_type_key", .{ prefix, prefix }),
+        .graph_nodes_scan => try prepare(db, &buffer, "select node_key,node_id,kind,created_order from {s}_zova_graph_nodes where graph_key=+?1 and (created_order,node_key)>(?2,?3) order by created_order,node_key limit +?4", .{prefix}),
+        .graph_edges_scan => try prepare(db, &buffer, "select e.edge_key,e.from_node_key,t.name,e.to_node_key,e.created_order from {s}_zova_graph_edges e join {s}_zova_graph_edge_types t on t.edge_type_key=e.edge_type_key where e.graph_key=+?1 and (e.created_order,e.edge_key)>(?2,?3) order by e.created_order,e.edge_key limit +?4", .{ prefix, prefix }),
+        .graph_nodes_get => try prepare(db, &buffer, "select b.rowid-1,n.node_key is not null,b.value,n.node_id,n.kind,n.created_order from carray(?2) b left join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=b.value", .{prefix}),
+        .graph_edges_get => try prepare(db, &buffer, "select b.rowid-1,e.edge_key is not null,b.value,e.from_node_key,t.name,e.to_node_key,e.created_order from carray(?2) b left join {s}_zova_graph_edges e on e.graph_key=+?1 and e.edge_key=b.value left join {s}_zova_graph_edge_types t on t.edge_type_key=e.edge_type_key", .{ prefix, prefix }),
         .graph_neighbors => try prepareNeighbors(db, &buffer, prefix, r.direction, edge_type.len != 0),
-        .graph_edge_payloads_get => try prepare(db, &buffer, "select b.rowid-1,e.edge_key is not null,b.value,e.payload from carray(?2) b left join {s}_zova_graph_edges e on e.graph_key=?1 and e.edge_key=b.value", .{prefix}),
+        .graph_edge_payloads_get => try prepare(db, &buffer, "select b.rowid-1,e.edge_key is not null,b.value,e.payload from carray(?2) b left join {s}_zova_graph_edges e on e.graph_key=+?1 and e.edge_key=b.value", .{prefix}),
         .graph_neighbors_keyed => unreachable,
         .vector_metadata => try prepare(db, &buffer, "select dimensions,element_type,metric,(select count(*) from {s}_zova_vectors where collection_key=?1) from {s}_zova_vector_collections where collection_key=?1", .{ prefix, prefix }),
-        .vectors_scan => try prepare(db, &buffer, "select vector_id,\"values\" from {s}_zova_vectors where collection_key=?1 and vector_id collate binary>?2 order by vector_id collate binary limit ?3", .{prefix}),
-        .vectors_get => try prepare(db, &buffer, "select b.rowid-1,v.vector_id is not null,cast(b.value as text),v.\"values\" from carray(?2) b left join {s}_zova_vectors v on v.collection_key=?1 and v.vector_id=cast(b.value as text)", .{prefix}),
+        .vectors_scan => try prepare(db, &buffer, "select vector_id,\"values\" from {s}_zova_vectors where collection_key=+?1 and vector_id collate binary>?2 order by vector_id collate binary limit +?3", .{prefix}),
+        .vectors_get => try prepare(db, &buffer, "select b.rowid-1,v.vector_id is not null,cast(b.value as text),v.\"values\" from carray(?2) b left join {s}_zova_vectors v on v.collection_key=+?1 and v.vector_id=cast(b.value as text)", .{prefix}),
     };
     defer stmt.deinit();
     try stmt.bindInt64(1, source_key);
@@ -185,7 +185,7 @@ fn prepareNeighbors(db: *sqlite.Database, buffer: []u8, prefix: []const u8, dire
         std.fmt.bufPrint(&filter_buffer, "e.edge_type_key=(select edge_type_key from {s}_zova_graph_edge_types where graph_key=?1 and name=?3)", .{prefix}) catch return error.InvalidArgument
     else
         "?3=''";
-    return prepare(db, buffer, "select e.edge_key,n.node_key,n.node_id,n.kind,t.name,e.created_order from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.graph_key=e.graph_key and n.node_key=e.{s} left join {s}_zova_graph_edge_types t on t.graph_key=e.graph_key and t.edge_type_key=e.edge_type_key where e.graph_key=?1 and e.{s}=(select node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and {s} and (e.created_order,e.edge_key)>(?4,?5) order by e.created_order,n.node_id collate binary,n.node_key limit ?6", .{ prefix, prefix, if (direction == 0) "to_node_key" else "from_node_key", prefix, if (direction == 0) "from_node_key" else "to_node_key", prefix, filter_sql });
+    return prepare(db, buffer, "select e.edge_key,n.node_key,n.node_id,n.kind,t.name,e.created_order from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.graph_key=e.graph_key and n.node_key=e.{s} left join {s}_zova_graph_edge_types t on t.graph_key=e.graph_key and t.edge_type_key=e.edge_type_key where e.graph_key=+?1 and e.{s}=(select node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and {s} and (e.created_order,e.edge_key)>(?4,?5) order by e.created_order,n.node_id collate binary,n.node_key limit +?6", .{ prefix, prefix, if (direction == 0) "to_node_key" else "from_node_key", prefix, if (direction == 0) "from_node_key" else "to_node_key", prefix, filter_sql });
 }
 
 /// One reusable single-node statement stepped per input key: rows arrive in
@@ -218,7 +218,7 @@ fn readNeighborsKeyed(db: *sqlite.Database, buffer: []u8, prefix: []const u8, gr
         "?3=''";
     const node_column = if (r.direction == 0) "from_node_key" else "to_node_key";
     const neighbor_column = if (r.direction == 0) "to_node_key" else "from_node_key";
-    var stmt = try prepare(db, buffer, "select e.edge_key,e.{s},t.name,e.created_order from {s}_zova_graph_edges e left join {s}_zova_graph_edge_types t on t.graph_key=e.graph_key and t.edge_type_key=e.edge_type_key where e.graph_key=?1 and e.{s}=?2 and {s} and (e.created_order,e.edge_key)>(?4,?5) order by e.created_order,e.{s},e.edge_key limit ?6", .{ neighbor_column, prefix, prefix, node_column, filter_sql, neighbor_column });
+    var stmt = try prepare(db, buffer, "select e.edge_key,e.{s},t.name,e.created_order from {s}_zova_graph_edges e left join {s}_zova_graph_edge_types t on t.graph_key=e.graph_key and t.edge_type_key=e.edge_type_key where e.graph_key=+?1 and e.{s}=+?2 and {s} and (e.created_order,e.edge_key)>(?4,?5) order by e.created_order,e.{s},e.edge_key limit +?6", .{ neighbor_column, prefix, prefix, node_column, filter_sql, neighbor_column });
     defer stmt.deinit();
     var page: api.DataPage = .{};
     var delivered: u64 = 0;

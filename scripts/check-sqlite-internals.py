@@ -8,7 +8,8 @@ with the committed list src/zova_sqlite_fingerprints.txt. Any difference
 means the amalgamation changed under the page module: the inventory must be
 reviewed again (Q3) before the list is updated with --update.
 
-Also checks that no new code steps a statement past zova_step (RAW_CALLS).
+Also checks that no new code steps a statement past zova_step (RAW_CALLS), or
+prepares one past zova_prepare (RAW_PREPARES).
 
     python3 scripts/check-sqlite-internals.py            # check
     python3 scripts/check-sqlite-internals.py --update   # rewrite the list
@@ -22,7 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SQLITE = ROOT / "vendor" / "sqlite3.53.4" / "sqlite3.c"
+DEFAULT_SQLITE = ROOT / "vendor" / "sqlite3.55.0" / "sqlite3.c"
 FINGERPRINTS = ROOT / "src" / "zova_sqlite_fingerprints.txt"
 
 # (kind, name, inventory item). Functions and structs are hashed from their
@@ -64,6 +65,7 @@ ITEMS = [
     ("function", "pagerWalFrames", "S4.4"),
     ("function", "pager_write_changecounter", "S4.5"),
     ("function", "walFrames", "S4.4"),
+    ("function", "walWriteOneFrame", "S4.4, S4.32"),
     ("function", "sqlite3WalBeginWriteTransaction", "S4.8"),
     ("function", "btreeInitPage", "S4.7"),
     ("function", "sqlite3_db_release_memory", "S4.7"),
@@ -92,7 +94,7 @@ ITEMS = [
     ("function", "sqlite3TriggerList", "S4.13"),
     # TEMP writes (#654): a compiled statement's program, S1/S2 and S4.16-18.
     ("function", "sqlite3Reprepare", "S1, S4.18"),
-    ("struct", "Vdbe", "S2: db, aOp, nOp, expired, eVdbeState, pProgram; S4.28: usesStmtJournal, rc, errorAction, nChange; S4.29: pFrame"),
+    ("struct", "Vdbe", "S2: db, aOp, nOp, expired, eVdbeState, pProgram; S4.27: cacheCtr; S4.28: usesStmtJournal, rc, errorAction, nChange; S4.29: pFrame"),
     ("struct", "VdbeFrame", "S2, S4.29"),
     ("macro", "VDBE_READY_STATE", "S2"),
     ("struct", "VdbeOp", "S2: opcode, p4type, p1, p2, p4"),
@@ -103,7 +105,7 @@ ITEMS = [
     ("struct", "FuncDef", "S2: funcFlags"),
     ("macro", "SQLITE_FUNC_BUILTIN", "S2, S4.17"),
     ("function", "sqlite3FinishCoding", "S4.16, S4.27"),
-    ("opcode", "OP_Transaction", "S4.16, S4.21, S4.30"),
+    ("opcode", "OP_Transaction", "S4.16, S4.21, S4.30, S4.33"),
     ("function", "sqlite3VdbeLinkSubProgram", "S4.17"),
     ("function", "sqlite3CreateFunc", "S4.17"),
     # Savepoints (#732): whether a RELEASE ends the transaction.
@@ -122,18 +124,25 @@ ITEMS = [
     ("function", "sqlite3BtreeTripAllCursors", "S4.25"),
     ("function", "btreeEndTransaction", "S4.25"),
     ("function", "checkActiveVdbeCnt", "S4.25"),
-    # A BEGIN beside an open write (#839): the statement savepoints' count.
-    ("function", "vdbeCloseStatement", "S4.26, S4.27"),
-    ("function", "sqlite3VdbeCloseStatement", "S1, S4.27, S4.30"),
+    # Writes that are open together, and a BEGIN beside one (#839, #841).
+    ("function", "sqlite3VdbeCloseStatement", "S4.26, S4.27, S4.30"),
+    ("function", "sqlite3VdbeCloseStatementIfNeeded", "S4.26, S4.28"),
     ("function", "sqlite3Error", "S1"),
-    ("opcode", "OP_ResultRow", "S4.27"),
+    ("function", "sqlite3ErrStr", "S1, S4.33"),
+    ("macro", "VDBE_HALT_STATE", "S2, S4.33"),
+    ("opcode", "OP_ResultRow", "S4.27, S4.28"),
+    ("function", "sqlite3VdbeRewind", "S4.27: Vdbe.cacheCtr"),
     ("function", "sqlite3Step", "S4.27: Vdbe.pResultRow; S4.28, S4.29"),
     ("function", "sqlite3VdbeReset", "S4.27: Vdbe.pResultRow; S4.28, S4.31"),
-    ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal, expired; S4.30"),
+    ("function", "sqlite3VdbeMakeReady", "S4.28: Vdbe.usesStmtJournal; S4.30"),
     ("macro", "OE_Fail", "S2, S4.28"),
     # A write that everything was rolled back under (#859). OP_OpenRead and
     # OP_OpenWrite share the code of OP_ReopenIdx.
     ("opcode", "OP_ReopenIdx", "S4.29: Vdbe.expired"),
+    ("opcode", "OP_TypeCheck", "S4.29: Vdbe.expired"),
+    ("opcode", "OP_Insert", "S4.29: Vdbe.expired"),
+    ("opcode", "OP_Delete", "S4.29: Vdbe.expired"),
+    ("opcode", "OP_IdxDelete", "S4.29: Vdbe.expired"),
     ("opcode", "OP_VUpdate", "S4.29"),
     ("opcode", "OP_Clear", "S4.29"),
     ("opcode", "OP_ParseSchema", "S4.29"),
@@ -155,6 +164,16 @@ ITEMS = [
     ("function", "rtreeClose", "S4.31"),
     ("struct", "Rtree", "S2: pNodeBlob, nCursor, inWrTrans"),
     ("struct", "VTable", "S2: pMod, pVtab"),
+    # A schema change that failed beside a running statement (#924).
+    ("function", "sqlite3ResetOneSchema", "S4.35"),
+    ("function", "sqlite3VdbeSchemaInUse", "S4.35"),
+    ("function", "schemaIsValid", "S4.35"),
+    ("function", "sqlite3SchemaClear", "S1, S4.35"),
+    ("function", "sqlite3ExpireStmtsUsingSchema", "S1, S4.35"),
+    ("function", "sqlite3BtreeGetMeta", "S1"),
+    ("function", "sqlite3VdbeDisplayP4", "S4.35"),
+    ("struct", "Incrblob", "S4.35: pTab"),
+    ("macro", "DB_ResetWanted", "S2, S4.35"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
@@ -176,7 +195,6 @@ WHERE = {
     "own": "the call that runs it: the transaction is its own, or it ends the caller's whatever its result",
     "statement": "the look after the caller's statement, in which it runs",
     "checked": "`Before` in sqlite.zig, around the call",
-    "test": "it runs only in a test",
 }
 RAW_CALLS = {
     "src/zova_sqlite.c": {
@@ -184,7 +202,6 @@ RAW_CALLS = {
         "zova_page_apply_register": ("own", "creates a virtual table, ends in the call; for a standby's applier and a resolution"),
     },
     "src/sqlite.zig": {
-        "stepRaw": ("test", "takes the fixes out"),
         "settle": ("own", "a rollback, which ends every statement's savepoint"),
     },
     "src/change_tracking.zig": {
@@ -217,8 +234,6 @@ RAW_CALLS = {
         "pageSize": ("own", "reads, in a cut"),
         "queryIs": ("own", "reads, in a begin or a commit"),
         "queryU64": ("own", "reads, in a begin or a commit"),
-        "exec": ("test", "takes the fixes out"),
-        "stepKept": ("test", "takes the fixes out"),
         "restoreMarker": ("private", "one write"),
         "abandonBegin": ("own", "a rollback, which ends every statement's savepoint"),
         # Also the lookup of `recordedPreparedOutcome`.
@@ -229,7 +244,6 @@ RAW_CALLS = {
     "src/database/cwal_set.zig": {
         "readStoreId": ("own", "reads, in `prepareTransaction`"),
         "resolveMembers": ("own", "reads, in a begin or an open"),
-        "loadSchemas": ("own", "reads, in a begin"),
         "overrideRow": ("own", "reads"),
     },
     "bindings/wasm/native/bridge.c": {
@@ -239,12 +253,19 @@ RAW_CALLS = {
     },
 }
 
+# S4 item 35: the functions that may call sqlite3_prepare themselves.
+RAW_PREPARES = {
+    ("src/zova_sqlite.c", "zova_prepare"),
+    # A private connection that runs one read.
+    ("bindings/wasm/native/bridge.c", "recover_main"),
+}
 
-def raw_calls():
-    """The functions outside tests that call sqlite3_step or sqlite3_exec."""
+
+def raw_calls(names):
+    """The functions outside tests that call a function of `names`."""
     zig = re.compile(r"\s*(?:pub |export |inline |extern )*fn (\w+)\(")
     native = re.compile(r"(?!typedef|#)\w[\w *]*?\b(\w+)\([^;]*$")
-    call = re.compile(r"\bsqlite3_(?:step|exec)\(")
+    call = re.compile(r"\b(?:" + names + r")\(")
     found = set()
     files = [p for p in (ROOT / "src").rglob("*") if p.suffix in (".zig", ".c")]
     files += (ROOT / "bindings" / "wasm" / "native").glob("*.c")
@@ -354,7 +375,8 @@ def main():
     args = parser.parse_args()
 
     listed = {(name, function) for name, functions in RAW_CALLS.items() for function in functions}
-    found = raw_calls()
+    found = raw_calls("sqlite3_step|sqlite3_exec")
+    prepares = raw_calls(r"sqlite3_prepare\w*")
     for name, function in sorted(found - listed):
         print(f"{name}: {function} calls sqlite3_step or sqlite3_exec; use zova_step, or see RAW_CALLS", file=sys.stderr)
     for name, function in sorted(listed - found):
@@ -362,7 +384,9 @@ def main():
     unanswered = [f"{name}: {function}" for name, functions in RAW_CALLS.items() for function, (where, _) in functions.items() if where not in WHERE]
     for entry in unanswered:
         print(f"{entry}: who notices a lost transaction? See WHERE", file=sys.stderr)
-    if found != listed or unanswered:
+    for name, function in sorted(prepares ^ RAW_PREPARES):
+        print(f"{name}: {function} calls sqlite3_prepare; use zova_prepare, or see RAW_PREPARES", file=sys.stderr)
+    if found != listed or unanswered or prepares != RAW_PREPARES:
         return 1
 
     current, missing = fingerprints(args.sqlite)
