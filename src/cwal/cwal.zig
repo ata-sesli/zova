@@ -24,6 +24,7 @@ const builtin = @import("builtin");
 const c = @import("sqlite_c");
 const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 /// The operating system calls (#304).
+pub const private_files = @import("private_files.zig");
 pub const os = if (builtin.os.tag == .windows) @import("os_windows.zig") else @import("os_posix.zig");
 /// The source history of a replication-enabled set (#360).
 pub const repl_source = @import("repl_source.zig");
@@ -2134,6 +2135,13 @@ const File = extern struct {
     /// The name SQLite opened the file by: a WAL's plain name, whatever its
     /// database file's layout. SQLite keeps it as long as the file.
     given: [*c]const u8,
+    /// A database file that `private_files` holds: nothing is written to it,
+    /// its locks are taken already, and the wal-index is `private_shm`.
+    private: bool,
+    /// The name of the private file open here instead of `path`.
+    private_name: [*c]u8,
+    private_shm: [*c]?*anyopaque,
+    private_shm_len: c_int,
 };
 
 /// SQLite's unix VFS limits paths to 512 bytes (MAX_PATHNAME); room for the
@@ -2658,6 +2666,47 @@ fn realMethods(f: *File) *const c.sqlite3_io_methods {
     return f.real.*.pMethods;
 }
 
+// The unix VFS's shared memory of `f`. For a private file it is memory of the
+// connection alone, so its locks have nobody to keep out.
+
+fn shmMap(f: *File, region: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) c_int {
+    if (!f.private) return realMethods(f).xShmMap.?(f.real, region, size, extend, out);
+    out.* = null;
+    if (region >= f.private_shm_len) {
+        if (extend == 0) return c.SQLITE_OK;
+        const grown = c.sqlite3_realloc64(@ptrCast(f.private_shm), @sizeOf(?*anyopaque) * (@as(u64, @intCast(region)) + 1)) orelse return c.SQLITE_IOERR_NOMEM;
+        f.private_shm = @ptrCast(@alignCast(grown));
+        while (f.private_shm_len <= region) : (f.private_shm_len += 1) {
+            const memory = c.sqlite3_malloc(size) orelse return c.SQLITE_IOERR_NOMEM;
+            @memset(@as([*]u8, @ptrCast(memory))[0..@intCast(size)], 0);
+            f.private_shm[@intCast(f.private_shm_len)] = memory;
+        }
+    }
+    out.* = f.private_shm[@intCast(region)];
+    return c.SQLITE_OK;
+}
+
+fn shmLock(f: *File, offset: c_int, n: c_int, flags: c_int) c_int {
+    return if (f.private) c.SQLITE_OK else realMethods(f).xShmLock.?(f.real, offset, n, flags);
+}
+
+fn shmBarrier(f: *File) void {
+    if (!f.private) realMethods(f).xShmBarrier.?(f.real);
+}
+
+fn shmUnmap(f: *File, delete_flag: c_int) c_int {
+    if (!f.private) return realMethods(f).xShmUnmap.?(f.real, delete_flag);
+    freePrivateShm(f);
+    return c.SQLITE_OK;
+}
+
+fn freePrivateShm(f: *File) void {
+    for (0..@intCast(f.private_shm_len)) |i| c.sqlite3_free(f.private_shm[i]);
+    c.sqlite3_free(@ptrCast(f.private_shm));
+    f.private_shm = null;
+    f.private_shm_len = 0;
+}
+
 fn pathSlice(f: *File) []const u8 {
     return std.mem.span(f.path);
 }
@@ -2677,6 +2726,10 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
     f.pinned = false;
     f.protected = false;
     f.next_protected = null;
+    f.private = false;
+    f.private_name = null;
+    f.private_shm = null;
+    f.private_shm_len = 0;
     if (name != null and f.kind != .other) {
         if (c.sqlite3_uri_parameter(name, "cwal")) |id| f.conn_id = std.fmt.parseInt(u32, std.mem.span(id), 10) catch 0;
         if (c.sqlite3_uri_parameter(name, "cwm")) |m| f.member = std.fmt.parseInt(u8, std.mem.span(m), 10) catch 0;
@@ -2690,6 +2743,7 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             return c.SQLITE_CANTOPEN;
         }
     }
+    if (f.kind == .main_db and name != null) f.private = private_files.holds(name) catch return c.SQLITE_CANTOPEN;
     // A protected file's WAL has the hidden name (P3).
     var open_name = name;
     if (f.kind == .wal) {
@@ -2700,10 +2754,25 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             f.path = open_name;
         }
     }
+    if (open_name != null and !f.private and private_files.active != null) {
+        var buf: os.PathBuf = undefined;
+        const used = private_files.at(open_name, &buf) catch return c.SQLITE_CANTOPEN;
+        if (used != @as([*:0]const u8, @ptrCast(open_name))) {
+            // `f.path` stays the set's own name, by which the rest of this
+            // file knows the WAL. SQLite's VFS keeps a pointer to `open_name`.
+            const len = std.mem.len(used);
+            const copy: [*]u8 = @ptrCast(c.sqlite3_malloc64(len + 2) orelse return c.SQLITE_NOMEM);
+            @memcpy(copy[0..len], used[0..len]);
+            @memset(copy[len..][0..2], 0);
+            f.private_name = copy;
+            open_name = copy;
+        }
+    }
     const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     const rc = unix_vfs.*.xOpen.?(unix_vfs, open_name, f.real, flags, out_flags);
     if (rc != c.SQLITE_OK) {
         if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
+        c.sqlite3_free(f.private_name);
         return rc;
     }
     f.base.pMethods = &io_methods;
@@ -2731,18 +2800,21 @@ fn vfsDelete(vfs: [*c]c.sqlite3_vfs, name: [*c]const u8, sync_dir: c_int) callco
         (protect.walPath(&buf, db, true) catch return c.SQLITE_IOERR_DELETE).ptr
     else
         name;
-    if (fault.powerLoss()) return overlay.delete(std.mem.span(target), sync_dir);
-    return unix_vfs.*.xDelete.?(unix_vfs, target, sync_dir);
+    var private: os.PathBuf = undefined;
+    const used = private_files.changing(target, &private) catch return c.SQLITE_IOERR_DELETE;
+    if (fault.powerLoss()) return overlay.delete(std.mem.span(used), sync_dir);
+    return unix_vfs.*.xDelete.?(unix_vfs, used, sync_dir);
 }
 
 fn vfsAccess(vfs: [*c]c.sqlite3_vfs, name: [*c]const u8, flags: c_int, out: [*c]c_int) callconv(.c) c_int {
     _ = vfs;
+    var private: os.PathBuf = undefined;
     if (protectedWalOf(name)) |db| {
         var buf: [wal_name_len]u8 = undefined;
         const hidden = protect.walPath(&buf, db, true) catch return c.SQLITE_IOERR_ACCESS;
-        return unix_vfs.*.xAccess.?(unix_vfs, hidden.ptr, flags, out);
+        return unix_vfs.*.xAccess.?(unix_vfs, private_files.at(hidden.ptr, &private) catch return c.SQLITE_IOERR_ACCESS, flags, out);
     }
-    return unix_vfs.*.xAccess.?(unix_vfs, name, flags, out);
+    return unix_vfs.*.xAccess.?(unix_vfs, private_files.at(name, &private) catch return c.SQLITE_IOERR_ACCESS, flags, out);
 }
 
 const io_methods = c.sqlite3_io_methods{
@@ -2775,6 +2847,8 @@ fn ioClose(file: [*c]c.sqlite3_file) callconv(.c) c_int {
             if (conn.member_db[f.member] == f) conn.member_db[f.member] = null;
         }
     } else if (f.kind == .wal) forgetWal(f);
+    freePrivateShm(f);
+    defer c.sqlite3_free(f.private_name);
     return realMethods(f).xClose.?(f.real);
 }
 
@@ -2807,6 +2881,7 @@ fn ioRead(file: [*c]c.sqlite3_file, buffer: ?*anyopaque, amount: c_int, offset: 
 /// changed in a copy, in one write, so no write leaves 2 on disk.
 fn ioWrite(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_int, offset: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.private) return c.SQLITE_READONLY;
     if (f.kind == .main_db) if (connFor(f)) |conn| {
         conn.liveChanging(f.member) catch return c.SQLITE_IOERR_WRITE;
     };
@@ -2889,6 +2964,7 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
 
 fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.private) return c.SQLITE_READONLY;
     if (f.kind == .main_db) if (connFor(f)) |conn| {
         conn.liveChanging(f.member) catch return c.SQLITE_IOERR_TRUNCATE;
     };
@@ -2979,16 +3055,20 @@ fn ioLock(file: [*c]c.sqlite3_file, level: c_int) callconv(.c) c_int {
             }
         }
     }
-    return realMethods(f).xLock.?(f.real, level);
+    return if (f.private) c.SQLITE_OK else realMethods(f).xLock.?(f.real, level);
 }
 
 fn ioUnlock(file: [*c]c.sqlite3_file, level: c_int) callconv(.c) c_int {
     const f = asFile(file);
-    return realMethods(f).xUnlock.?(f.real, level);
+    return if (f.private) c.SQLITE_OK else realMethods(f).xUnlock.?(f.real, level);
 }
 
 fn ioCheckReservedLock(file: [*c]c.sqlite3_file, out: [*c]c_int) callconv(.c) c_int {
     const f = asFile(file);
+    if (f.private) {
+        out.* = 0;
+        return c.SQLITE_OK;
+    }
     return realMethods(f).xCheckReservedLock.?(f.real, out);
 }
 
@@ -3021,7 +3101,7 @@ fn ioDeviceCharacteristics(file: [*c]c.sqlite3_file) callconv(.c) c_int {
 
 fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, out: [*c]?*volatile anyopaque) callconv(.c) c_int {
     const f = asFile(file);
-    var rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+    var rc = shmMap(f, page, size, extend, out);
     // The first opener truncates the file, which Windows refuses while a
     // process that is ending still has a view of it (3.7 of
     // notes/cwal-windows.md). SQLite reports an I/O error for that, not
@@ -3030,7 +3110,7 @@ fn ioShmMap(file: [*c]c.sqlite3_file, page: c_int, size: c_int, extend: c_int, o
         const deadline = monotonicNs() + os.remnant_ms * std.time.ns_per_ms;
         while (rc == c.SQLITE_IOERR_TRUNCATE and monotonicNs() < deadline) {
             os.sleepUs(1000);
-            rc = realMethods(f).xShmMap.?(f.real, page, size, extend, out);
+            rc = shmMap(f, page, size, extend, out);
         }
     }
     if (rc == c.SQLITE_OK and page == 0 and out.* != null) f.shm0 = @volatileCast(out.*);
@@ -3106,7 +3186,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         }
     }
     if (conn) |cn| if (offset == 1 and n >= 2 and flags == c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE) cn.rebuilt(f.member);
-    const rc = realMethods(f).xShmLock.?(f.real, offset, n, flags);
+    const rc = shmLock(f, offset, n, flags);
     if (conn) |cn| {
         if (offset == 1 and n >= 2 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE and rc == c.SQLITE_OK)
             cn.rebuildStarts(f.member);
@@ -3122,7 +3202,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             // then loads the counter). On ARM64 a seq_cst read-modify-write
             // does not order later plain loads after its store. SQLite's
             // walIndexReadHdr also issues one before the scan.
-            realMethods(f).xShmBarrier.?(f.real);
+            shmBarrier(f);
             cn.ckpt_ex[f.member] = true;
             cn.stats.ckpt_locks += 1;
             test_delay.point("ckpt-locked");
@@ -3132,7 +3212,7 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
         {
             if (cn.joined and !cn.joinRead(f.member)) {
-                _ = realMethods(f).xShmLock.?(f.real, offset, n, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+                _ = shmLock(f, offset, n, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
                 return cn.refusalCode();
             }
             cn.read_touched |= slotBit(f.member);
@@ -3183,7 +3263,7 @@ fn keepsReadMark(conn: *const Conn, f: *const File) bool {
 /// holds the write lock.
 fn pinWriteLock(f: *File) c_int {
     if (f.pinned or fault.mutated("no-write-lock-pin")) return c.SQLITE_OK;
-    const rc = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED);
+    const rc = shmLock(f, wal_write_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED);
     if (rc == c.SQLITE_OK) f.pinned = true;
     return rc;
 }
@@ -3194,7 +3274,7 @@ fn pinWriteLock(f: *File) c_int {
 /// until every connection to the file closed.
 fn unpinWriteLock(f: *File) void {
     if (!f.pinned) return;
-    _ = realMethods(f).xShmLock.?(f.real, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+    _ = shmLock(f, wal_write_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
     f.pinned = false;
 }
 
@@ -3228,13 +3308,13 @@ fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
             }
         }
     }
-    realMethods(f).xShmBarrier.?(f.real);
+    shmBarrier(f);
 }
 
 fn ioShmUnmap(file: [*c]c.sqlite3_file, delete_flag: c_int) callconv(.c) c_int {
     const f = asFile(file);
     unpinWriteLock(f);
-    return realMethods(f).xShmUnmap.?(f.real, delete_flag);
+    return shmUnmap(f, delete_flag);
 }
 
 // ---------------------------------------------------------------------------
@@ -4370,7 +4450,7 @@ fn walIndexFrame(f: *File, pgno: u32, mx: u32) error{ProtocolViolation}!?u32 {
     var region: usize = (mx + hash_npage - hash_npage_one - 1) / hash_npage;
     while (true) : (region -= 1) {
         var base: ?*volatile anyopaque = null;
-        if (realMethods(f).xShmMap.?(f.real, @intCast(region), shm_region_size, 0, &base) != c.SQLITE_OK or base == null) return error.ProtocolViolation;
+        if (shmMap(f, @intCast(region), shm_region_size, 0, &base) != c.SQLITE_OK or base == null) return error.ProtocolViolation;
         const words: [*]volatile u32 = @ptrCast(@alignCast(base.?));
         const slots: [*]volatile u16 = @ptrCast(@alignCast(words + hash_npage));
         const pgnos = if (region == 0) words + walindex_hdr_size / 4 else words;
@@ -4449,7 +4529,7 @@ fn hdrSeal(h: *[48]u8) void {
 fn shmOf(f: *File) ?[*]volatile u8 {
     if (f.shm0 == null) {
         var region: ?*volatile anyopaque = null;
-        if (realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) != c.SQLITE_OK or region == null) return null;
+        if (shmMap(f, 0, shm_region_size, 0, &region) != c.SQLITE_OK or region == null) return null;
         f.shm0 = @volatileCast(region);
     }
     return @ptrCast(f.shm0.?);
@@ -4461,7 +4541,7 @@ fn readHeaderCopies(f: *File, out: *[48]u8) ?bool {
     const shm = shmOf(f) orelse return null;
     var second: [48]u8 = undefined;
     for (out, 0..) |*b, i| b.* = shm[i];
-    realMethods(f).xShmBarrier.?(f.real);
+    shmBarrier(f);
     for (&second, 0..) |*b, i| b.* = shm[48 + i];
     return hdrValid(out, &second);
 }
@@ -9512,7 +9592,7 @@ pub const Conn = struct {
         if (f.shm0 != null) return false;
         var region: ?*volatile anyopaque = null;
         // Or its extended code READONLY_CANTINIT, when no other process has it.
-        return realMethods(f).xShmMap.?(f.real, 0, shm_region_size, 0, &region) & 0xff == c.SQLITE_READONLY;
+        return shmMap(f, 0, shm_region_size, 0, &region) & 0xff == c.SQLITE_READONLY;
     }
 
     fn needRebuild(conn: *Conn, m: usize) Error {
@@ -10382,14 +10462,14 @@ pub const Conn = struct {
             if (!conn.has(m)) continue;
             if (held[m]) {
                 const f = conn.member_db[m].?;
-                _ = realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+                _ = shmLock(f, wal_ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
             }
         };
         const deadline = monotonicNs() + 1_000_000_000;
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
             const f = conn.member_db[m] orelse return;
-            while (realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
+            while (shmLock(f, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) != c.SQLITE_OK) {
                 conn.stats.reset_waits += 1;
                 if (monotonicNs() > deadline) return;
                 os.sleepUs(100);
@@ -10698,7 +10778,7 @@ pub const Conn = struct {
         // Full barrier: the read mark SQLite stored during the open must be
         // visible before the counter is loaded (see ioShmLock). SQLite's
         // walTryBeginRead also issues one after setting the mark.
-        if (conn.member_db[member]) |f| realMethods(f).xShmBarrier.?(f.real);
+        if (conn.member_db[member]) |f| shmBarrier(f);
         const w = @atomicLoad(u64, &page.ckpt, .seq_cst);
         // The counter check and the head check below each keep a checkpoint
         // that started during the open from copying past the snapshot, so
@@ -11728,9 +11808,9 @@ pub const Conn = struct {
         hdrSeal(&h);
         const shm = shmOf(f) orelse return false;
         for (h, 0..) |byte, k| shm[48 + k] = byte;
-        realMethods(f).xShmBarrier.?(f.real);
+        shmBarrier(f);
         for (h, 0..) |byte, k| shm[k] = byte;
-        realMethods(f).xShmBarrier.?(f.real);
+        shmBarrier(f);
         return true;
     }
 
@@ -11866,11 +11946,11 @@ pub const Conn = struct {
     }
 
     fn ckptLock(f: *File) bool {
-        return realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK;
+        return shmLock(f, wal_ckpt_lock, 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK;
     }
 
     fn ckptUnlock(f: *File) void {
-        _ = realMethods(f).xShmLock.?(f.real, wal_ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+        _ = shmLock(f, wal_ckpt_lock, 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
     }
 
     /// m's `nBackfillAttempted`, in the wal-index after the two headers,
@@ -14286,9 +14366,10 @@ pub const Conn = struct {
 
     fn scanSidecars(main_path: []const u8, out: []Xid, remove_tmp: bool, retired: ?*usize) Error!usize {
         var dir_buf: [1100]u8 = undefined;
+        var private: os.PathBuf = undefined;
         const dir = try sidecarDir(&dir_buf, main_path);
         const io = std.Io.Threaded.global_single_threaded.io();
-        var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+        var handle = std.Io.Dir.cwd().openDir(io, std.mem.span(private_files.at(dir, &private) catch return error.Io), .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return 0,
             else => return error.Io,
         };
@@ -15628,9 +15709,10 @@ pub const Conn = struct {
     /// how many there are.
     fn scanRetired(main_path: []const u8, out: []Xid) Error!usize {
         var dir_buf: [1100]u8 = undefined;
+        var private: os.PathBuf = undefined;
         const dir = try sidecarDir(&dir_buf, main_path);
         const io = std.Io.Threaded.global_single_threaded.io();
-        var handle = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+        var handle = std.Io.Dir.cwd().openDir(io, std.mem.span(private_files.at(dir, &private) catch return error.Io), .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return 0,
             else => return error.Io,
         };
@@ -16032,7 +16114,7 @@ pub const Conn = struct {
         // frames: wait until they are gone, and keep them out meanwhile.
         var readers: u32 = 0;
         defer for (1..5) |r| {
-            if (readers & slotBit(r) != 0) _ = realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
+            if (readers & slotBit(r) != 0) _ = shmLock(f, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_EXCLUSIVE);
         };
         const keep = if (target_mx != 0) frameEnd(&target) else emptied_wal_size;
         const leave = after_prepare and got == file_hdr.len and conn.leavesFrames(std.mem.readInt(u32, file_hdr[8..12], .big), size - keep);
@@ -16055,7 +16137,7 @@ pub const Conn = struct {
                     if (readers & slotBit(r) != 0) continue;
                     const mark = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(@volatileCast(shm + 100 + 4 * r)))), .seq_cst);
                     if (mark == 0xffffffff or mark <= target_mx) continue;
-                    if (realMethods(f).xShmLock.?(f.real, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK) readers |= slotBit(r) else waiting = true;
+                    if (shmLock(f, @intCast(wal_read_lock0 + r), 1, c.SQLITE_SHM_LOCK | c.SQLITE_SHM_EXCLUSIVE) == c.SQLITE_OK) readers |= slotBit(r) else waiting = true;
                 }
                 if (!waiting) {
                     if (published) break;
@@ -16127,10 +16209,10 @@ pub const Conn = struct {
         }
         hdrSeal(target);
         for (target, 0..) |byte, k| shm[48 + k] = byte;
-        realMethods(f).xShmBarrier.?(f.real);
+        shmBarrier(f);
         test_delay.hitm("fence-header-m", s);
         for (target, 0..) |byte, k| shm[k] = byte;
-        realMethods(f).xShmBarrier.?(f.real);
+        shmBarrier(f);
         test_delay.hitm("fence-published-m", s);
     }
 

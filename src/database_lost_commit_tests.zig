@@ -85,7 +85,7 @@ pub const Set = struct {
     }
 
     /// The WAL of `file` as it was. The caller frees it.
-    fn damage(set: *Set, file: usize, how: Damage) ![]u8 {
+    pub fn damage(set: *Set, file: usize, how: Damage) ![]u8 {
         var buf: [32]u8 = undefined;
         const wal = try set.walName(&buf, file);
         const bytes = (try set.read(wal)).?;

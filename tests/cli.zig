@@ -4571,6 +4571,40 @@ fn expectSalvagedAt(result: *const CliResult, group: []const u8, expected: i64, 
     try std.testing.expectEqual(one_moment, (parsed.value.object.get("one_moment") orelse return error.TestUnexpectedResult).bool);
 }
 
+test "cli salvage copies a set that replicates and changes none of its files, and copies a standby (#938)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [6][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "source.zova");
+    const objects = try testingDbPath(&buffers[1], tmp.sub_path[0..], "source-objects.zova");
+    const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "source-vectors.zova");
+    const standby = try testingDbPath(&buffers[3], tmp.sub_path[0..], "standby.zova");
+    const bootstrap = try testingDbPath(&buffers[4], tmp.sub_path[0..], "bootstrap");
+    try CommitBetweenReads.create(main_path, .{ objects, vectors });
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try CommitBetweenReads.add(&db, "two");
+        _ = try db.exportBootstrap(bootstrap, null);
+    }
+    try zova.replication.Standby.create(standby, bootstrap);
+    for ([_][:0]const u8{ main_path, standby }, [_][]const u8{ "copy-a.zova", "copy-b.zova" }) |source, name| {
+        // `runCli` checks the files, but the open of a standby can change them.
+        SalvageSource.open = source.ptr == standby.ptr;
+        defer SalvageSource.open = false;
+        errdefer std.debug.print("{s}\n", .{source});
+        var plan = try runCli(&.{ "zova", "salvage", "--dry-run", "--json", source });
+        defer plan.deinit();
+        try expectSalvaged(&plan, "recoverable", 2);
+        var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy = try testingDbPath(&copy_buffer, tmp.sub_path[0..], name);
+        var result = try runCli(&.{ "zova", "salvage", "--json", source, copy });
+        defer result.deinit();
+        try expectSalvaged(&result, "copied", 2);
+    }
+}
+
 test "cli salvage copies one moment beside a writer (#848)" {
     defer cli.common.read_hook = null;
     // The commit comes while the plan is made, or during the copy.
@@ -4585,6 +4619,11 @@ test "cli salvage copies one moment beside a writer (#848)" {
         const vectors = try testingDbPath(&buffers[2], tmp.sub_path[0..], "moment-vectors.zova");
         const copy = try testingDbPath(&buffers[3], tmp.sub_path[0..], "moment-copy.zova");
         try CommitBetweenReads.create(main_path, if (bound) .{ objects, vectors } else null);
+        // Salvage keeps other programs off a set that nobody has open.
+        var writer = try zova.Database.open(main_path);
+        defer writer.deinit();
+        SalvageSource.open = true;
+        defer SalvageSource.open = false;
         CommitBetweenReads.arm(main_path);
         CommitBetweenReads.skip = skip;
         var beside = try runCli(if (dry_run)
@@ -10454,13 +10493,88 @@ const ProcessResult = struct {
     }
 };
 
+/// The files in the directory of the database that `zova salvage` reads: it
+/// changes none and adds none but the destination (#938).
+const SalvageSource = struct {
+    /// The test has the source open, so it can change.
+    var open: bool = false;
+
+    dir: []const u8,
+    /// Without `.zova`: its stores have names of their own.
+    destination: ?[]const u8,
+    files: std.StringArrayHashMapUnmanaged(u64) = .empty,
+
+    /// Null for every other command, and for a source that is not there.
+    fn look(args: []const []const u8) !?SalvageSource {
+        if (open or args.len < 3 or !std.mem.eql(u8, args[1], "salvage")) return null;
+        var paths: [2]?[]const u8 = .{ null, null };
+        var count: usize = 0;
+        for (args[2..]) |arg| if (std.mem.endsWith(u8, arg, ".zova") and count < 2) {
+            paths[count] = arg;
+            count += 1;
+        };
+        const source = paths[0] orelse return null;
+        std.Io.Dir.cwd().access(std.testing.io, source, .{}) catch return null;
+        var self: SalvageSource = .{
+            .dir = std.fs.path.dirname(source) orelse ".",
+            .destination = if (paths[1]) |path| std.fs.path.stem(path) else null,
+        };
+        errdefer self.deinit();
+        try self.read(&self.files);
+        return self;
+    }
+
+    fn read(self: *const SalvageSource, files: *std.StringArrayHashMapUnmanaged(u64)) !void {
+        const allocator = std.testing.allocator;
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, self.dir, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(allocator);
+        defer walker.deinit();
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (self.destination) |name| if (std.mem.startsWith(u8, entry.path, name)) continue;
+            var hash: u64 = 0;
+            if (dir.readFileAlloc(std.testing.io, entry.path, allocator, .limited(64 << 20))) |bytes| {
+                defer allocator.free(bytes);
+                hash = std.hash.Wyhash.hash(0, bytes);
+            } else |err| if (err != error.AccessDenied) return err;
+            const name = try allocator.dupe(u8, entry.path);
+            errdefer allocator.free(name);
+            try files.put(allocator, name, hash);
+        }
+    }
+
+    fn expectUnchanged(self: *const SalvageSource) !void {
+        var now: SalvageSource = .{ .dir = self.dir, .destination = self.destination };
+        defer now.deinit();
+        try now.read(&now.files);
+        for (now.files.keys(), now.files.values()) |name, hash| {
+            errdefer std.debug.print("salvage changed or added {s}\n", .{name});
+            const before = self.files.get(name) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(before, hash);
+        }
+        try std.testing.expectEqual(self.files.count(), now.files.count());
+    }
+
+    fn deinit(self: *SalvageSource) void {
+        for (self.files.keys()) |name| std.testing.allocator.free(name);
+        self.files.deinit(std.testing.allocator);
+    }
+};
+
 fn runCli(args: []const []const u8) !CliResult {
     var stdout_buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer stdout_buffer.deinit();
     var stderr_buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer stderr_buffer.deinit();
 
+    var before = try SalvageSource.look(args);
+    defer if (before) |*files| files.deinit();
     const code = try cli.run(std.testing.allocator, args, &stdout_buffer.writer, &stderr_buffer.writer);
+    if (before) |*files| {
+        errdefer std.debug.print("{s}", .{stderr_buffer.written()});
+        try files.expectUnchanged();
+    }
     return .{
         .code = code,
         .stdout = try std.testing.allocator.dupe(u8, stdout_buffer.written()),

@@ -511,7 +511,8 @@ fn segmentPath(src: *const Source, first_k: u64, buf: []u8) Error![:0]u8 {
 /// The first k of every segment file, ascending.
 fn listSegments(src: *const Source, a: std.mem.Allocator) Error![]u64 {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var dir = std.Io.Dir.cwd().openDir(io, src.dir, .{ .iterate = true }) catch return error.Io;
+    var private: os.PathBuf = undefined;
+    var dir = std.Io.Dir.cwd().openDir(io, std.mem.span(cwal.private_files.at(src.dir, &private) catch return error.Io), .{ .iterate = true }) catch return error.Io;
     defer dir.close(io);
     var list: std.ArrayList(u64) = .empty;
     errdefer list.deinit(a);

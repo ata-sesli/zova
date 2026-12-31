@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const sys = @import("cwal_sys");
 const cwal = @import("cwal.zig");
 const max_path_bytes = @import("path_limit.zig").max_path_bytes;
+const private_files = @import("private_files.zig");
 const FileId = cwal.FileId;
 const FileStamp = cwal.FileStamp;
 
@@ -62,6 +63,9 @@ pub const OpenFlags = struct {
 
 /// Open a file; a child process does not inherit it.
 pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
+    if (flags.access != .read and private_files.isDatabase(path)) return error.Io;
+    const private = try private_files.Opening.begin(path, flags.access != .read);
+    defer private.end();
     return openWith(path, .{
         .ACCMODE = switch (flags.access) {
             .read => .RDONLY,
@@ -83,7 +87,8 @@ pub fn openDir(path: [*:0]const u8) Error!c_int {
 }
 
 fn openWith(path: [*:0]const u8, flags: std.c.O) Error!c_int {
-    const fd = std.c.open(path, flags, @as(c_uint, 0o644));
+    var buf: PathBuf = undefined;
+    const fd = std.c.open(try private_files.at(path, &buf), flags, @as(c_uint, 0o644));
     if (fd < 0) return failed();
     held_locks.forget(fd);
     return fd;
@@ -173,7 +178,8 @@ pub fn sync(fd: c_int, kind: SyncKind) Error!void {
 
 /// Whether `path` names something, or why that cannot be told.
 pub fn access(path: [*:0]const u8) Error!void {
-    return check(sys.access(path, sys.F_OK));
+    var buf: PathBuf = undefined;
+    return check(sys.access(try private_files.at(path, &buf), sys.F_OK));
 }
 
 pub fn exists(path: [*:0]const u8) bool {
@@ -181,24 +187,31 @@ pub fn exists(path: [*:0]const u8) bool {
 }
 
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
-    return check(sys.rename(from, to));
+    var from_buf: PathBuf = undefined;
+    var to_buf: PathBuf = undefined;
+    return check(sys.rename(try private_files.changing(from, &from_buf), try private_files.changing(to, &to_buf)));
 }
 
 pub fn unlink(path: [*:0]const u8) Error!void {
-    return check(sys.unlink(path));
+    var buf: PathBuf = undefined;
+    return check(sys.unlink(try private_files.changing(path, &buf)));
 }
 
 /// Give the file at `from` the second name `to`.
 pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
-    return check(sys.link(from, to));
+    var from_buf: PathBuf = undefined;
+    var to_buf: PathBuf = undefined;
+    return check(sys.link(try private_files.changing(from, &from_buf), try private_files.changing(to, &to_buf)));
 }
 
 pub fn mkdir(path: [*:0]const u8) Error!void {
-    return check(std.c.mkdir(path, 0o755));
+    var buf: PathBuf = undefined;
+    return check(std.c.mkdir(try private_files.changing(path, &buf), 0o755));
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {
-    return check(sys.rmdir(path));
+    var buf: PathBuf = undefined;
+    return check(sys.rmdir(try private_files.changing(path, &buf)));
 }
 
 /// The absolute path of `path` without symbolic links; null if it does not
@@ -229,7 +242,9 @@ pub fn fdPath(fd: c_int, buf: *PathBuf) ?[:0]const u8 {
 
 /// stat(2) of a path, following symlinks. Zig's libc bindings give struct
 /// stat only outside Linux, and statx(2) on Linux.
-pub fn fileId(path: [*:0]const u8) Error!FileId {
+pub fn fileId(given: [*:0]const u8) Error!FileId {
+    var buf: PathBuf = undefined;
+    const path = try private_files.at(given, &buf);
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
         try check(std.c.statx(std.c.AT.FDCWD, path, 0, .{ .NLINK = true, .INO = true, .BTIME = true }, &stx));
@@ -267,7 +282,9 @@ pub fn fileStamp(path: [*:0]const u8) ?FileStamp {
 }
 
 /// stat(2) of a path, following symlinks.
-pub fn readStamp(path: [*:0]const u8) Error!FileStamp {
+pub fn readStamp(given: [*:0]const u8) Error!FileStamp {
+    var buf: PathBuf = undefined;
+    const path = try private_files.at(given, &buf);
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
         try check(std.c.statx(std.c.AT.FDCWD, path, 0, .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true }, &stx));

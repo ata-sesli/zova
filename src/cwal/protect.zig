@@ -152,6 +152,26 @@ const DbFile = struct {
     }
 };
 
+/// A database file that no other connection can open while this is
+/// (private_files.zig). This process's own connections to it take no lock.
+pub const LockedFile = struct {
+    file: DbFile,
+
+    /// `Busy` if a connection has it open.
+    pub fn open(path: []const u8) Error!LockedFile {
+        const file = try DbFile.open(path, true) orelse return error.Io;
+        errdefer file.close();
+        for ([_]c_int{ c.SQLITE_LOCK_SHARED, c.SQLITE_LOCK_EXCLUSIVE }) |level| {
+            if (file.file().pMethods.*.xLock.?(file.file(), level) != c.SQLITE_OK) return error.Busy;
+        }
+        return .{ .file = file };
+    }
+
+    pub fn close(self: LockedFile) void {
+        self.file.close();
+    }
+};
+
 /// What `readDatabaseFile` found.
 pub const Read = enum { missing, short, full };
 

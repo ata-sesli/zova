@@ -1322,7 +1322,15 @@ into a new file:
 zova salvage damaged.zova recovered.zova
 ```
 
-Salvage never mutates the source file and never overwrites the destination. A
+Salvage never overwrites the destination. It changes none of the source's
+files, its `-wal` files included, unless another program has the source open,
+you may not write to it, or it is a replication standby. For that it locks the
+source: a program that opens it meanwhile waits, and after its busy timeout, 10
+seconds at least, gets `Busy`. Salvage also copies what is beside the source's database files, mostly the
+`-wal` files, into a directory `zova-salvage-<random>` and deletes it at the
+end. The directory is beside the destination, and with `--dry-run` in `TMPDIR`
+(`TEMP` on Windows) or `/var/tmp`. If it cannot be written, salvage stops with
+`CantOpen`. If salvage is killed, delete the directory. A
 good backup is still preferred when one exists. `check`, `doctor`, `info`,
 `stats`, and `salvage` cover every bound store, and an issue in a store names it
 (`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a set whose
@@ -1369,9 +1377,9 @@ graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
 
-Salvage reads the source at one moment, also in a dry run, so other programs may
-keep writing to it. (Before 2.0.0-alpha.4 the copy could hold a part of a commit
-that another program made meanwhile.) If it cannot hold such a read, it goes on
+Salvage reads the source at one moment, also in a dry run, so programs that
+have it open already may keep writing to it. (Before 2.0.0-alpha.4 the copy
+could hold a part of a commit that another program made meanwhile.) If it cannot hold such a read, it goes on
 without one and says so with a line `one_moment: false`; the copy may then mix
 the states before and after a commit made during the salvage. That happens to a
 set that Zova refuses to open, to a set of several files without CWAL, and after

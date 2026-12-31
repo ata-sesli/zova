@@ -1685,7 +1685,9 @@ database is written only through its own worker connection.
   A read-only handle does not: if it closes last while `app.zova-wal` still has
   commits, for example after a crash, the file stays until a read-write handle
   has opened and closed the database. This also holds for `zova check`, `info`,
-  `stats`, `doctor` and `salvage`. Never delete a `-wal` file that stayed, and
+  `stats` and `doctor`. `zova salvage` changes no file of a database that no
+  other program has open, unless it is a replication standby: it works on
+  copies of the files beside the database files. Never delete a `-wal` file that stayed, and
   never copy `app.zova` without it: its commits would be missing.
 - **Read-only handles need the directory to be writable,** or the `-wal` and
   `-shm` files to exist already, because every handle uses the shared `-shm`
@@ -1735,7 +1737,8 @@ database is written only through its own worker connection.
   writer begins. For that the writer waits for the reads that are open: 10 ms at
   first, and up to 250 ms twice for each file after tries that failed. If reads
   follow each other without a gap and each lasts longer than 250 ms, the WAL can
-  still keep growing. `zova salvage` is one such read from its start to its end:
+  still keep growing. `zova salvage` of a database that another program has open
+  is one such read from its start to its end:
   while it copied a database of 200 MiB, another program committed 92 MiB, and
   the WAL grew to 92 MiB.
 
