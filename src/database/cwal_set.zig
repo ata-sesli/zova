@@ -1342,7 +1342,8 @@ fn reconcileOpen(conn: *Conn) Error!void {
 /// a store it no longer lists (the removal or the undo committed, or the
 /// key is gone) is stale, and the open goes on without it, as with one
 /// that only a dead bind's pending key lists (#710); one with a row belongs
-/// to this set: `MemberOwned`.
+/// to this set: `MemberOwned`. Without a record, the binding of the row
+/// decides first (#917): the refresh claims the store, or refuses it.
 fn checkOwnedElsewhere(conn: *Conn) Error!void {
     var listing: cwal.Listing = .{};
     defer listing.deinit();
@@ -1351,6 +1352,11 @@ fn checkOwnedElsewhere(conn: *Conn) Error!void {
         if (conn.owned_elsewhere & (@as(u32, 1) << @intCast(slot)) == 0) continue;
         const path = listing.paths[slot] orelse continue;
         if (listing.pending & (@as(u32, 1) << @intCast(slot)) != 0) continue;
+        if (conn.elsewhere_unnamed & (@as(u32, 1) << @intCast(slot)) != 0 and !mutated("unnamed-refused")) {
+            if (conn.refreshMembers(true)) |_| continue else |err| if (err != error.MemberOwned) return mapError(err);
+            // It refused another one.
+            if (conn.present & (@as(u32, 1) << @intCast(slot)) != 0) continue;
+        }
         ownedElsewhereDetail(path);
         return error.MemberOwned;
     }

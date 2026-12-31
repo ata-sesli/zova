@@ -662,6 +662,62 @@ fn damagedBinding(in_wal: bool) !void {
     try testing.expectEqualStrings("main.zova", recorded(try read(&d, store, "-cwal-own")) orelse return error.NoRecord);
 }
 
+/// The store loses its record while a handle has the set open, so that a
+/// second one recovers nothing. It opens the store by its binding; `replaced`:
+/// the file there is one that another database bound, which it leaves alone.
+fn lostBeside(replaced: bool) !void {
+    errdefer std.debug.print("#917 beside an open handle, {s}\n", .{if (replaced) "another store" else "the same store"});
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    const other = try d.path("other.zova");
+    for ([_][:0]const u8{ main, other }, [_][:0]const u8{ store, try d.path("second.zova") }) |path, own| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try zova.createVectorStore(own);
+        try bindStore(path, own);
+    }
+    var first = try open(main);
+    defer first.deinit();
+    try d.tmp.dir.deleteFile(testing.io, "store.zova-cwal-own");
+    if (replaced) {
+        for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+            const name = try std.fmt.allocPrint(d.arena.allocator(), "store.zova{s}", .{suffix});
+            d.tmp.dir.deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+        }
+        try write(&d, store, "", try read(&d, try d.path("second.zova"), ""));
+        const before = try read(&d, store, "");
+        for ([_]bool{ true, false }) |read_only| {
+            try expectNamed(error.MemberOwned, Database.openWithOptions(main, .{ .read_only = read_only }), &.{ "store.zova", "zova salvage" });
+        }
+        try testing.expectEqualSlices(u8, before, try read(&d, store, ""));
+        try testing.expectEqual(null, recorded(try read(&d, store, "-cwal-own")));
+        return;
+    }
+    for ([_]bool{ true, false }) |read_only| {
+        var db = try Database.openWithOptions(main, .{ .read_only = read_only });
+        defer db.deinit();
+        _ = try db.storeView(.vector, "img");
+        try membership.expectHealthy(&db);
+        try testing.expectEqualStrings("main.zova", recorded(try read(&d, store, "-cwal-own")) orelse return error.NoRecord);
+    }
+}
+
+test "#917 a store that loses its record while the set is open opens by its binding" {
+    // Windows deletes no file that another handle has open; there
+    // `RoutedSet.moveOpenStore` makes such a store.
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replaced| try lostBeside(replaced);
+}
+
+test "#917 mutation unnamed-refused is caught" {
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    defer setMutation("");
+    setMutation("unnamed-refused");
+    try testing.expectError(error.MemberOwned, lostBeside(false));
+}
+
 test "#917 a store without a record whose binding cannot be read is not another database's" {
     if (!cwal_set.available) return error.SkipZigTest;
     for ([_]bool{ true, false }) |in_wal| try damagedBinding(in_wal);

@@ -440,6 +440,8 @@ pub const fault = struct {
     /// as moved),
     /// "relocate-unlisted-refused" (a relocation does not take back the torn
     /// unbind of a store that it names, #930),
+    /// "unnamed-refused" (an open beside another handle refuses a store without
+    /// a record, whatever its binding, #917),
     /// "relocate-unlisted-unsaid" (one that finds none to take back gives
     /// another reason than that the store is not bound),
     /// "salvage-hides-unbind" (salvage does not say that it leaves out a
@@ -5040,6 +5042,10 @@ pub const Conn = struct {
     /// store (#295 section 9.3); the open fails with MemberOwned if main
     /// still lists one once SQL sees its WAL.
     owned_elsewhere: u32 = 0,
+    /// Those of `owned_elsewhere` whose store has no record, so that only its
+    /// binding shows whose it is. A recovery asks for it (`addWalListed`);
+    /// an open beside another handle runs none.
+    elsewhere_unnamed: u32 = 0,
     /// Their paths.
     elsewhere: [max_members]?[:0]u8 = @splat(null),
     /// Of those, the slots whose row only main's WAL has: the activation of
@@ -6876,6 +6882,7 @@ pub const Conn = struct {
     /// Leave out the store of slot `s`, which another set owns. Takes `path`.
     fn leaveOut(conn: *Conn, s: usize, path: [:0]u8) void {
         conn.owned_elsewhere |= slotBit(s);
+        conn.elsewhere_unnamed &= ~slotBit(s);
         if (conn.elsewhere[s]) |old| allocator.free(old);
         conn.elsewhere[s] = path;
     }
@@ -7304,6 +7311,7 @@ pub const Conn = struct {
                 if (err != error.MemberOwned or i == 0 or conn.resolver == null) return err;
                 conn.log("slot {d}: {s} is owned by another set; opening without it", .{ i, conn.paths[i] });
                 conn.leaveOut(i, conn.paths[i]);
+                if (refused == .unnamed) conn.elsewhere_unnamed |= slotBit(i);
                 conn.present &= ~slotBit(i);
                 conn.pending &= ~slotBit(i);
                 allocator.free(conn.schemas[i]);
@@ -7372,6 +7380,9 @@ pub const Conn = struct {
         held,
         /// Nobody has it open, and it is another set's by its record.
         recorded,
+        /// As `recorded`, but it has no record: it is another set's if main's
+        /// row, which this claim does not know, has another binding (#917).
+        unnamed,
         /// As `recorded`, and the other set lists it by the same binding, so
         /// one main is a file copy of the other (#632).
         shared,
@@ -7487,10 +7498,13 @@ pub const Conn = struct {
             .row => |row| {
                 const binding = row.binding;
                 var store: Peeked = .{};
-                conn.peekInto(path, &store) catch |err| {
+                // Beside another handle of this set, that one has the store
+                // open: its record was lost since.
+                const beside = recorded == .none and !row.deferred;
+                conn.peekInto(path, &store, if (beside) 0 else conn.wait_ms) catch |err| {
                     // A binding that cannot be read is not another one.
                     // Recovery may restore the file, and the open checks it.
-                    if (recorded == .none and (store.seen.damaged or err == error.MemberOwned) and !fault.mutated("unread-binding-refused")) return .yes;
+                    if (recorded == .none and (store.seen.damaged or err == error.MemberOwned or (beside and err == error.Busy)) and !fault.mutated("unread-binding-refused")) return .yes;
                     return err;
                 };
                 const found = store.seen.binding;
@@ -7548,12 +7562,13 @@ pub const Conn = struct {
     /// files.
     fn peekStore(conn: *Conn, path: [:0]const u8) Error!Peeked {
         var out: Peeked = .{};
-        try conn.peekInto(path, &out);
+        try conn.peekInto(path, &out, conn.wait_ms);
         return out;
     }
 
-    /// `peekStore`, for a caller that asks why it failed.
-    fn peekInto(conn: *Conn, path: [:0]const u8, out: *Peeked) Error!void {
+    /// `peekStore`, for a caller that asks why it failed, waiting for at most
+    /// `ms` while someone has the store open.
+    fn peekInto(conn: *Conn, path: [:0]const u8, out: *Peeked, ms: u64) Error!void {
         const peek = conn.peek orelse return error.ProtocolViolation;
         const state = try protect.inspect(path);
         out.* = .{
@@ -7563,7 +7578,7 @@ pub const Conn = struct {
         var owner: ?*c.sqlite3 = null;
         defer _ = c.sqlite3_close(owner);
         if (out.frames) {
-            owner = try ownMember(path, std.math.cast(c_int, conn.wait_ms) orelse std.math.maxInt(c_int));
+            owner = try ownMember(path, std.math.cast(c_int, ms) orelse std.math.maxInt(c_int));
             // This process cannot write the store, so it cannot read it alone.
             if (owner == null) return error.MemberOwned;
         }
@@ -7606,7 +7621,7 @@ pub const Conn = struct {
                         return error.Busy;
                     }
                     test_delay.hit("claim-waits");
-                } else if (refused.* == .recorded or refused.* == .shared or monotonicNs() >= deadline) return err;
+                } else if (refused.* == .recorded or refused.* == .unnamed or refused.* == .shared or monotonicNs() >= deadline) return err;
                 os.sleepUs(1000);
                 continue;
             };
@@ -7734,7 +7749,7 @@ pub const Conn = struct {
                 const recorded = try conn.recordedSet(fd, id);
                 if (recorded != .ours) switch (try conn.mayTake(path, claim, recorded, fd)) {
                     .no, .shared => |taking| {
-                        refused.* = if (taking == .shared) .shared else .recorded;
+                        refused.* = if (taking == .shared) .shared else if (recorded == .none) .unnamed else .recorded;
                         return error.MemberOwned;
                     },
                     .yes => {},
