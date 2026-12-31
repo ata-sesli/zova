@@ -789,6 +789,25 @@ test "mutation recovered-under-main-only: recoveries that die between two of the
     }
 }
 
+test "#937: a dead removal in main alone does not prove that the commit under it was finished" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The mutation takes the removal, which recovery drops too, as the proof.
+    for ([_][]const u8{ "", "dropped-proves" }) |mutation| {
+        errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
+        var set = try Set.init();
+        defer set.deinit();
+        try (Three{}).makeFirst(&set);
+        try killedAt(&set, only_main, "", dropImages);
+        try moveImages(&set, false);
+        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        const opened = std.meta.eql(try child.wait(), .{ .exited = 0 });
+        try testing.expectEqual(mutation.len == 0, opened);
+        if (!opened) continue;
+        try moveImages(&set, true);
+        try testing.expect(!try Three.check(&set));
+    }
+}
+
 /// The number of the newest commit that the file `path` has, read by plain
 /// SQLite through its WAL.
 fn markerOf(path: [:0]const u8) !i64 {

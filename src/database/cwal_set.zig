@@ -688,6 +688,7 @@ pub fn mapError(err: anyerror) Error {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
+    if (available and err == error.ProtocolViolation) if (cwal.lacks_commit.take()) |path| lacksCommitDetail(path);
     if (available and err == error.ProtocolViolation) if (cwal.relisted.take()) |schema| relistedDetail(schema);
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
@@ -714,6 +715,22 @@ pub fn mapError(err: anyerror) Error {
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         else => error.SqliteError,
     };
+}
+
+/// The detail of an open refused because the member at `path` lacks a commit
+/// that another member has under newer ones (#937).
+fn lacksCommitDetail(path: []const u8) void {
+    const wal = cwal.lacks_commit_wal.take() orelse return;
+    const format = "{s} lacks a commit that another file of this database has with newer ones after it, as if {s} was lost, cut short or replaced by an older copy; nothing was changed; put that file back as it was, or restore a backup";
+    const drop = "to give up this store and all its data, move its file away, " ++ bound_stores.with_its_wal ++ ", and run `zova drop-lost-stores`";
+    // `zova salvage` does not read the files of a replication-enabled set.
+    const replicated = std.mem.endsWith(u8, wal, "-zwal");
+    const args = .{ path, wal };
+    if (cwal.lacks_commit_main) {
+        if (replicated) filesystem.setDetail(error.CommitSetNeedsRepair, format, args) else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; to copy what each file holds, run `zova salvage`", args);
+    } else {
+        if (replicated) filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; " ++ drop, args) else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; to copy what each file holds, run `zova salvage`; " ++ drop, args);
+    }
 }
 
 /// The detail of an open refused because a relocation saved a new path of the

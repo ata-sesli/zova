@@ -38,9 +38,10 @@ Use one handle per concurrent writer and one per concurrent reader.
    use it without setting it again. Every member of a set with bound stores
    uses WAL as well; see [Bound stores](#bound-stores).
 
-Zova leaves `synchronous` at SQLite's default. SQLite documents that
-`synchronous=NORMAL` in WAL mode keeps the file consistent but can lose the
-most recent commits on power loss. That trade is the application's to make.
+Zova writes every commit of a native database to the disk before the commit
+returns (`synchronous=FULL`), in every file that it changed, and refuses to
+change `synchronous`. Recovery relies on it; see
+[a file that lost commits](#a-file-that-lost-commits).
 
 The busy timeout is available at open and on an open handle:
 
@@ -734,6 +735,9 @@ that each file holds into a new database, can include part of the commit that
 died, and cannot read a replication-enabled set. To get a consistent database,
 restore a backup.
 
+If the message says that a file lacks a commit, see
+[a file that lost commits](#a-file-that-lost-commits).
+
 Recovery can also refuse a set that was safe, because an unchanged page looks
 the same as a copied one. This can happen after these crashes, all inside a
 cross-file commit:
@@ -776,6 +780,40 @@ closing it is enough to cause this, because it checkpoints.
 One case is not detected: a checkpoint by another connection that a power
 loss or system crash interrupts, because its writes can then reach the disk
 in any order.
+
+### A file that lost commits
+
+If the `-wal` file of one member is deleted, cut short or replaced by an older
+copy after a crash, that member lacks commits that the others have. (In a
+replication-enabled set the file is called `-zwal`.) Zova finishes each commit
+in all of its files before the next one can start in any of them. So when
+another file has a later commit, the missing one was not interrupted, it was
+lost. The open then fails with `CommitSetNeedsRepair`, names the file, and
+changes no commit in any file.
+
+- Put the lost `-wal` file back as it was, if you still have it. Every commit is
+  there again.
+- Otherwise restore a backup, or copy out what each file holds with `zova
+  salvage`. The copy can have a part of a commit.
+- Or give up that store and all its data: move its file away, as the message
+  says, and run `zova drop-lost-stores`. The other files keep all their commits.
+
+A disk that loses data after it has reported it as saved can cause the same after
+a power loss.
+
+Zova cannot notice every such loss. It opens the set without a message in these
+cases:
+
+- **Nothing later shows that the missing commits were finished.** They are the
+  newest ones in every file that has them, so they look as if the crash had
+  interrupted them, and Zova removes them from the other files too.
+- **Every other file of the missing commit has a later one without the damaged
+  file.** The other files then keep their part of the missing commit.
+- **The missing commits had changed only the damaged file.** No other file knows
+  about them.
+
+So keep the `-wal` files together with their databases, and do not delete or
+replace one by hand.
 
 ### Several writers on a CWAL set
 

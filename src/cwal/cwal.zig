@@ -1988,6 +1988,11 @@ const whole_wal: i64 = std.math.maxInt(i64);
 /// WALs end where the passes before it are going to cut them.
 const Cuts = struct {
     list: std.ArrayList(Cut) = .empty,
+    /// The newest commit among them that no death can have interrupted, or 0
+    /// (`recoverOnce`).
+    finished: u64 = 0,
+    /// The first member that lacks it.
+    lacks: StorePath = .{},
 
     /// The cuts of the recovery that runs on this thread.
     threadlocal var current: ?*const Cuts = null;
@@ -8670,7 +8675,9 @@ pub const Conn = struct {
     /// dropped from the members whose newest commit it is. A dead or failed
     /// commit's members were fenced, so nothing committed on them after it.
     /// Repeated until nothing is torn, and only then are the WALs cut
-    /// (`Cuts`), so that a refusal leaves the set as the crash left it. The commit under a dropped one is as a
+    /// (`Cuts`), so that a refusal leaves the set as the crash left it. If a
+    /// member lacks a commit that was finished, its WAL was lost or damaged,
+    /// and the set is refused. The commit under a dropped one is as a
     /// rule whole: its members were not fenced when the newer one began. But
     /// the removal of a lost store (`Lost`) can follow a commit that the store
     /// lacks (#630), and a dead bind can hide that the store has another set
@@ -8802,6 +8809,7 @@ pub const Conn = struct {
             if (fd >= 0) os.close(fd);
         };
         var keep: [max_members]i64 = @splat(0);
+        var dropped: u32 = 0;
         var done: u32 = 0;
         var newest_only = fault.mutated("single-newest-recovery");
         while (true) {
@@ -8850,6 +8858,16 @@ pub const Conn = struct {
                 if (lacks) lacking |= slotBit(i);
             }
             if (lacking != 0) torn = true;
+            // A dead or failed commit keeps its members until it is cut, and
+            // each commit is synced in all of them before the next can begin
+            // there. So a later one that stays, in any member, shows that this
+            // one was finished: the member that lacks it lost it (#937). Not
+            // seen: a commit that is no member's newest one.
+            if (torn and cuts.finished == 0 and !fault.mutated("finished-undone")) for (0..max_members) |i| {
+                if (needed & ~(if (fault.mutated("dropped-proves")) 0 else dropped) & slotBit(i) == 0 or markers[i].txn <= n) continue;
+                cuts.finished = n;
+                if (lacking != 0) cuts.lacks.set(conn.paths[@ctz(lacking)]);
+            };
             // An older copy of a moved store lacks a commit too.
             if (torn) if (conn.relocation) |r| if ((conn.lost == null and !r.unlisted or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
                 r.refused = true;
@@ -8875,7 +8893,10 @@ pub const Conn = struct {
                     // one: that one is not the last, and dropping it would
                     // delete the other. One that writes every page (VACUUM)
                     // writes the marker's root page too, with its number.
-                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask)).marked != last.start) return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
+                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask)).marked != last.start) {
+                        if (lacking != 0) conn.nameLacking(conn.paths[@ctz(lacking)]);
+                        return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
+                    }
                     // A torn commit is never checkpointed: its members are
                     // fenced. A connection outside the protocol may have
                     // checkpointed it, and may then have written a commit of
@@ -8897,6 +8918,7 @@ pub const Conn = struct {
                         return conn.refuseRecovery("torn commit already checkpointed", n);
                     }
                     keep[i] = last.start;
+                    dropped |= slotBit(i);
                 }
             }
             if (newest_only) {
@@ -8931,6 +8953,11 @@ pub const Conn = struct {
         // Test mutation: each pass cuts what it found, as before #930.
         if (next and !fault.mutated("cut-each-pass")) return true;
         if (!next and cuts.list.items.len != 0 and !fault.mutated("cut-before-check")) try conn.requireBound(members, &markers, &owners);
+        // Last, so that a refusal that knows the cause comes first.
+        if (!next and cuts.finished != 0) {
+            if (cuts.lacks.take()) |path| conn.nameLacking(path);
+            return conn.refuseRecovery("a member lacks a finished commit", cuts.finished);
+        }
         try conn.cutAll(cuts, if (owning) &owners else null);
         return next;
     }
@@ -9245,6 +9272,15 @@ pub const Conn = struct {
         defer os.close(fd);
         const size = fileSize(fd) orelse return true;
         return @min(size, Cuts.end(wal)) > wal_header_size;
+    }
+
+    /// For the error of a refusal: the member at `path` lacks a commit.
+    fn nameLacking(conn: *const Conn, path: []const u8) void {
+        if (fault.mutated("lacking-unnamed")) return;
+        var buf: [1100]u8 = undefined;
+        lacks_commit_wal.set(memberWalPath(&buf, path) catch return);
+        lacks_commit.set(path);
+        lacks_commit_main = std.mem.eql(u8, path, conn.paths[0]);
     }
 
     fn refuseRecovery(conn: *Conn, why: []const u8, n: u64) Error {
@@ -16184,6 +16220,13 @@ pub threadlocal var store_changed: StorePath = .{};
 /// Whether that set is a standby.
 pub threadlocal var store_changed_standby: bool = false;
 
+/// The file that made this thread's last recovery fail with
+/// `ProtocolViolation`: it lacks a commit that another member has under newer
+/// ones (#937). Its WAL, and whether it is main.
+pub threadlocal var lacks_commit: StorePath = .{};
+pub threadlocal var lacks_commit_wal: StorePath = .{};
+pub threadlocal var lacks_commit_main: bool = false;
+
 /// The schema name of the store that made this thread's last recovery fail
 /// with `ProtocolViolation`: main's file lists it at `relisted_from`, where
 /// there is a file, and main's WAL at `relisted_to`, as after a relocation
@@ -16197,7 +16240,7 @@ pub threadlocal var relisted_to: StorePath = .{};
 /// `missing` itself.
 pub fn forgetNamed() void {
     if (fault.mutated("old-names-kept")) return;
-    for ([_]*StorePath{ &unclaimed, &emptied, &elsewhere, &shared, &marker_reset, &store_changed, &relisted, &relisted_from, &relisted_to }) |name| name.len = 0;
+    for ([_]*StorePath{ &unclaimed, &emptied, &elsewhere, &shared, &marker_reset, &store_changed, &lacks_commit, &lacks_commit_wal, &relisted, &relisted_from, &relisted_to }) |name| name.len = 0;
 }
 
 pub const monotonicNs = os.monotonicNs;

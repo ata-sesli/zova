@@ -1713,8 +1713,9 @@ out of its protocol, such as a change of `application_id`, which marks the set.
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use
 `PRAGMA auto_vacuum = INCREMENTAL` (since format 13), so `zova reclaim` can release
-free pages in place; Zova never vacuums automatically and leaves `synchronous` at
-SQLite's default.
+free pages in place; Zova never vacuums automatically. Every commit of a native
+database is written to the disk before it returns (`synchronous=FULL`), and Zova
+refuses to change that.
 
 ## Current Boundaries
 
