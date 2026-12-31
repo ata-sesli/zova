@@ -7,6 +7,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const filesystem = @import("database/filesystem.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingNamesPath = @import("zova_test_support.zig").testingNamesPath;
+const testingNextFileTime = @import("zova_test_support.zig").testingNextFileTime;
 
 const Database = zova.Database;
 const testing = std.testing;
@@ -61,8 +62,11 @@ pub const Set = struct {
 
     /// Replace main with a copy of itself, a new file: its stamp no longer
     /// matches the last clean close, so the next open reads the markers, as
-    /// after a crash.
+    /// after a crash. With the time that the close recorded, main would count
+    /// as unchanged, and a store that a test changes then would be refused for
+    /// that first (#631).
     pub fn copyMain(set: *Set) !void {
+        try testingNextFileTime();
         try set.tmp.dir.copyFile("main.zova", set.tmp.dir, "copy", testing.io, .{});
         try set.tmp.dir.deleteFile(testing.io, "main.zova");
         try set.rename("copy", "main.zova");

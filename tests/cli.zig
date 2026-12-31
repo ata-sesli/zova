@@ -5886,7 +5886,9 @@ test "cli salvage, check and doctor name a damaged store and its damage" {
             try db.bindObjectStore(store_path);
         }
         const io = std.testing.io;
-        // A new main file: the next open reads the store as after a crash.
+        // A new main file with a later time than the close recorded: the next
+        // open reads the store as after a crash.
+        try std.Io.sleep(io, .fromMilliseconds(20), .awake);
         try tmp.dir.copyFile("damaged-main.zova", tmp.dir, "copy", io, .{});
         try tmp.dir.rename("copy", tmp.dir, "damaged-main.zova", io);
         const bytes = try tmp.dir.readFileAlloc(io, "damaged-objects.zova", std.testing.allocator, .limited(1 << 24));
