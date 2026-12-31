@@ -506,10 +506,13 @@ const Dead = struct {
 
     /// The dead transaction saw no `t2`. Once `b` has created it, a handle
     /// that sees `t2` sees the dead transaction's rows or never will. A query
-    /// reads beside a commit that is not recovered yet, as if it had not begun.
+    /// that cannot recover a commit, as one of a read-only handle, reads beside
+    /// it as if it had not begun; others recover it first (#906).
     fn afterPartial(set: *Set) !void {
         try set.b.exec("create table vector_store.t2(x)");
-        const rows = try number(&set.a, "select count(*) from main.r where x = 7 and exists (select 1 from vector_store.sqlite_schema where name = 't2')");
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        const rows = try number(&reader, "select count(*) from main.r where x = 7 and exists (select 1 from vector_store.sqlite_schema where name = 't2')");
         try set.a.exec("insert into g values (1); insert into r values (3)");
         try testing.expectEqual(rows, try number(&set.a, "select count(*) from main.r where x = 7"));
         try testing.expectEqual(rows, try number(&set.a, "select count(*) from graph_store.g where x = 7"));
