@@ -19,6 +19,15 @@ lines. The final text goes to `.github/release-notes/`.
 
 ### Changed behavior
 
+**Read-only handles**
+
+- A read-only handle no longer changes a database file when it closes. If it closes last
+  while a `-wal` file still has commits, for example after a crash, that file now stays
+  until a read-write handle has opened and closed the database. Before, the read-only handle
+  copied it into the database file and deleted it. This also holds for `zova check`,
+  `info`, `stats`, `doctor` and `salvage`. Do not delete such a `-wal` file, and do not copy
+  the `.zova` file without it: the newest commits would be missing (#938).
+
 **Transactions**
 
 - If a write with `returning` fails after it has returned its first row, for example

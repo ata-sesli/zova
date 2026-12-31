@@ -1678,7 +1678,13 @@ database is written only through its own worker connection.
 
 - **Extra files.** A WAL-mode file `app.zova` has `app.zova-wal` and
   `app.zova-shm` beside it while handles are open. Copy a live database with
-  `zova backup` or the backup API, not by copying files.
+  `zova backup` or the backup API, not by copying files. The last read-write
+  handle to close copies the `-wal` file into the database file and deletes it.
+  A read-only handle does not: if it closes last while `app.zova-wal` still has
+  commits, for example after a crash, the file stays until a read-write handle
+  has opened and closed the database. This also holds for `zova check`, `info`,
+  `stats`, `doctor` and `salvage`. Never delete a `-wal` file that stayed, and
+  never copy `app.zova` without it: its commits would be missing.
 - **Read-only handles need the directory to be writable,** or the `-wal` and
   `-shm` files to exist already, because every handle uses the shared `-shm`
   file. On a CWAL set a reader also writes its coordination files, so in a

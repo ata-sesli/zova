@@ -17,13 +17,13 @@ const io = testing.io;
 const Database = zova.Database;
 const setMutation = membership.setMutation;
 
-const names = [_][]const u8{ "m.zova", "a.zova", "b.zova", "c.zova" };
+pub const names = [_][]const u8{ "m.zova", "a.zova", "b.zova", "c.zova" };
 const schemas = [_][]const u8{ "main", "vector_store", "vector_store_b", "vector_store_c" };
 const m = 1;
 const a = 2;
 const b = 4;
 const c = 8;
-const all = m | a | b | c;
+pub const all = m | a | b | c;
 
 /// Commit `i`, from 1, writes the number `i` into each file of `masks[i - 1]`,
 /// a file per bit. A text, because a child process gets it as an argument.
@@ -43,12 +43,12 @@ fn write(db: *Database, mask: usize, value: usize) !void {
     try db.exec("commit");
 }
 
-const Set = struct {
+pub const Set = struct {
     d: membership.Dir,
     main: [:0]const u8,
     replicated: bool,
 
-    fn init(set: *Set, masks: []const u8, replicated: bool) !void {
+    pub fn init(set: *Set, masks: []const u8, replicated: bool) !void {
         set.d = membership.Dir.init();
         errdefer set.d.deinit();
         set.main = try set.d.path(names[0]);
@@ -72,15 +72,15 @@ const Set = struct {
         try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
     }
 
-    fn deinit(set: *Set) void {
+    pub fn deinit(set: *Set) void {
         set.d.deinit();
     }
 
-    fn walName(set: *const Set, buf: []u8, file: usize) ![]const u8 {
+    pub fn walName(set: *const Set, buf: []u8, file: usize) ![]const u8 {
         return std.fmt.bufPrint(buf, "{s}{s}", .{ names[file], if (set.replicated) "-zwal" else "-wal" });
     }
 
-    fn read(set: *Set, name: []const u8) !?[]u8 {
+    pub fn read(set: *Set, name: []const u8) !?[]u8 {
         return set.d.tmp.dir.readFileAlloc(io, name, gpa, .limited(16 << 20)) catch |err| if (err == error.FileNotFound) null else err;
     }
 
@@ -103,7 +103,7 @@ const Set = struct {
     }
 
     /// Every file that holds data. Free with `freeAll`.
-    fn readAll(set: *Set) ![2 * names.len]?[]u8 {
+    pub fn readAll(set: *Set) ![2 * names.len]?[]u8 {
         var files: [2 * names.len]?[]u8 = @splat(null);
         errdefer freeAll(files);
         for (names, 0..) |name, i| {
@@ -115,7 +115,7 @@ const Set = struct {
     }
 
     /// The commits in each file, as in `commitDie`'s masks.
-    fn expectCommits(set: *Set, masks: []const u8) !void {
+    pub fn expectCommits(set: *Set, masks: []const u8) !void {
         var db = try membership.openWaiting(set.main);
         defer db.deinit();
         try expectIn(&db, masks, all);
@@ -123,11 +123,11 @@ const Set = struct {
     }
 };
 
-fn freeAll(files: [2 * names.len]?[]u8) void {
+pub fn freeAll(files: [2 * names.len]?[]u8) void {
     for (files) |file| if (file) |bytes| gpa.free(bytes);
 }
 
-fn expectIn(db: *Database, masks: []const u8, files: usize) !void {
+pub fn expectIn(db: *Database, masks: []const u8, files: usize) !void {
     for (schemas, 0..) |schema, i| {
         const bit = @as(usize, 1) << @intCast(i);
         if (files & bit == 0) continue;

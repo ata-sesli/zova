@@ -96,6 +96,10 @@ test "database_store_file_safety_tests suite" {
     _ = @import("database_store_file_safety_tests.zig");
 }
 
+test "database_read_only_files_tests suite" {
+    _ = @import("database_read_only_files_tests.zig");
+}
+
 test "database_lost_commit_tests suite" {
     _ = @import("database_lost_commit_tests.zig");
 }

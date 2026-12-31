@@ -6008,6 +6008,11 @@ pub const Conn = struct {
         // rollback hook: the page and the lock file stay until it is done.
         conn.finalizeCached();
         if (conn.alone_held) conn.replCloseRule();
+        // A handle that only reads changes no file, also when it closes last:
+        // the next writer that does copies the WALs (#938). Empty ones go.
+        if (conn.role == .reader and conn.anyWalFrames() and !fault.mutated("reader-checkpoints")) if (conn.db) |db| {
+            _ = c.sqlite3_db_config(db, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null));
+        };
         if (conn.db) |db| _ = c.sqlite3_close_v2(db);
         conn.db = null;
         if (conn.repl) |r| r.close();
