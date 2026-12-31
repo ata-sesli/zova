@@ -115,7 +115,8 @@ export. The new store's file is protected from the bind on, like every
 member's. The store joins the history at the next cut: that envelope holds a
 bootstrap entry for it, with every page, including what the store received
 before that cut. Standbys that follow the history add the store when they
-apply the envelope and need no new export. Binding one of the set's files to
+apply the envelope and need no new export. A transaction that was prepared on
+the store before that cut is in the envelope too, and resolves as usual. Binding one of the set's files to
 another database is refused with `ZOVA_BOUND_STORE_INVALID`.
 
 An unbound store leaves the history at the next cut: that envelope has no entry

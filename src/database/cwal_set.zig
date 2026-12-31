@@ -679,7 +679,7 @@ pub fn mapError(err: anyerror) Error {
         error.Broken, error.Fenced => error.CommitSetBroken,
         error.ProtocolViolation => error.CommitSetNeedsRepair,
         error.MemberOwned => error.MemberOwned,
-        error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale => error.Busy,
+        error.WriterBusy, error.Busy, error.Retry, error.Rebuild, error.Stale, error.Untranslated => error.Busy,
         error.Conflict => error.Conflict,
         error.MemberChanged => error.PreparedMemberChanged,
         error.ReplicationBackpressure => error.ReplicationBackpressure,
@@ -3562,7 +3562,11 @@ fn unresolvableDetail(conn: *Conn, xid: *const [16]u8) void {
 pub fn resolvePrepared(conn: *Conn, xid: [16]u8, commit_it: bool) Error!PreparedResolution {
     if (!available) return error.UnsupportedZovaVersion;
     try payOwedTranslation(conn);
-    const r = conn.resolveOutcome(xid, commit_it) catch |err| {
+    const r = conn.resolveOutcome(xid, commit_it) catch |first| again: {
+        const err = if (first != error.Untranslated or mutated("resolve-untranslated")) first else blk: {
+            try translatePrepares(conn);
+            break :again conn.resolveOutcome(xid, commit_it) catch |second| break :blk second;
+        };
         if (err == error.ProtocolViolation) unresolvableDetail(conn, &xid);
         return mapError(err);
     };
@@ -4197,9 +4201,12 @@ fn checkOutstandingPrepares(conn: *Conn, comptime of: enum { enable, remint }) E
 /// Give the prepares made before the source history the store identities of
 /// their members in it (#416, decision 6), at each writer's open of a
 /// replication-enabled set, under the gate, once the streams have started
-/// and any interrupted transition is rolled back. Only the file's recorded
-/// identities decide, so an open after a crash, a failed write or an
-/// invalidation of the history goes on where the last one stopped:
+/// and any interrupted transition is rolled back. Also when a resolution, a
+/// cut or an export finds a store whose stream began after the prepare
+/// (`Untranslated`, #936); it holds no lock and no read then. Only the
+/// file's recorded identities decide, so an open after a crash, a failed
+/// write or an invalidation of the history goes on where the last one
+/// stopped:
 ///
 /// - already the identity now: nothing to do;
 /// - the store's at incarnation 0: the file is replaced by the same one
@@ -4218,6 +4225,7 @@ pub fn translatePrepares(conn: *Conn) Error!void {
     for (conn.holdsNow()) |hold| {
         if (hold.state == 2) break;
     } else return;
+    hit("translate-prepares");
     conn.lockGate() catch |err| return mapError(err);
     defer conn.unlockGate();
     for (conn.holdsNow()) |hold| {
@@ -4851,7 +4859,11 @@ pub fn replicationCut(conn: *Conn) Error!u64 {
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null) return error.Misuse;
     if (conn.txn != .none or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
-    return conn.replCut() catch |err| mapError(err);
+    return conn.replCut() catch |err| {
+        if (err != error.Untranslated or mutated("cut-untranslated")) return mapError(err);
+        try translatePrepares(conn);
+        return conn.replCut() catch |second| mapError(second);
+    };
 }
 
 /// Take the source history's producer lease (#362) and return the
@@ -4940,12 +4952,22 @@ pub fn exportBootstrap(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const
     if (!available) return error.UnsupportedZovaVersion;
     if (conn.repl == null) return error.Misuse;
     if (conn.txn != .none or sqlite.c.sqlite3_get_autocommit(conn.db) == 0) return error.ObjectTransactionActive;
-    const p = replication_export.exportBootstrap(conn, dest_dir, standby_name) catch |err| return switch (err) {
+    const p = exportTranslated(conn, dest_dir, standby_name) catch |err| return switch (err) {
         error.DestinationExists => error.DestinationExists,
         error.NoMemory => error.NoMemory,
         else => mapError(err),
     };
     return .{ .history_id = p.history_id, .k = p.k };
+}
+
+/// The export's cut can start a store's stream too, as `replicationCut` does.
+/// The failed export has taken away what it made at `dest_dir`.
+fn exportTranslated(conn: *Conn, dest_dir: []const u8, standby_name: ?[]const u8) !replication_export.Position {
+    return replication_export.exportBootstrap(conn, dest_dir, standby_name) catch |err| {
+        if (err != error.Untranslated or mutated("cut-untranslated")) return err;
+        try translatePrepares(conn);
+        return replication_export.exportBootstrap(conn, dest_dir, standby_name);
+    };
 }
 
 /// Record a standby's acknowledged positions (`Database.acknowledge`,

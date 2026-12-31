@@ -326,18 +326,19 @@ test "re-mint: another handle or a producer makes it Busy, and nothing changes" 
 const stops = [_]cwal_set.Step{ .repl_remint_invalidate, .repl_remint_out, .repl_remint_mint, .repl_remint_restart, .repl_remint_start, .repl_remint_in };
 
 fn checkStops() !void {
-    for (stops) |stop| checkStop(stop) catch |err| {
-        if (cwal.fault.mutate.len == 0) std.debug.print("re-mint stopped after {s}\n", .{@tagName(stop)});
+    for (stops) |stop| for ([_]bool{ false, true }) |cut| checkStop(stop, cut) catch |err| {
+        if (cwal.fault.mutate.len == 0) std.debug.print("re-mint stopped after {s}, cut {}\n", .{ @tagName(stop), cut });
         return err;
     };
 }
 
-/// A re-mint stopped after `stop`, as a process that died there: a cut on
-/// its handle is refused while a file is not current; a reader reads,
+/// A re-mint stopped after `stop`, as a process that died there. With `cut`,
+/// its handle then tries one: that makes every file current first (#936), and
+/// is still refused while the history is invalidated. A reader reads,
 /// cannot resolve, cut or export, and changes no file; the next writer open
 /// makes every file current, back to history 1 or on to the new one, with
 /// no discontinuity; every prepare resolves, and a re-mint completes.
-fn checkStop(stop: cwal_set.Step) !void {
+fn checkStop(stop: cwal_set.Step, cut: bool) !void {
     var set: Set = undefined;
     try initEnabled(&set);
     defer set.deinit();
@@ -350,20 +351,21 @@ fn checkStop(stop: cwal_set.Step) !void {
         cwal_set.test_stop = stop;
         defer cwal_set.test_stop = null;
         try testing.expectError(error.Interrupt, db.remintHistory());
-        // A file at incarnation 0 is never cut (R-cut); before any is, the
-        // history is invalidated.
-        switch (stop) {
-            .repl_remint_invalidate => try testing.expectError(error.ReplicationHistoryInvalidated, fx.cut(&db)),
-            // One file at 0: refused at it or at the invalidation first.
-            .repl_remint_out => if (fx.cut(&db)) |_| return error.TestUnexpectedResult else |err| {
-                if (err != error.Busy and err != error.ReplicationHistoryInvalidated) return err;
+        // A file at incarnation 0 is never cut (R-cut).
+        if (cut) switch (stop) {
+            .repl_remint_invalidate, .repl_remint_out, .repl_remint_mint => {
+                try testing.expectError(error.ReplicationHistoryInvalidated, fx.cut(&db));
+                try set.expectOriginals(0);
             },
             // Streams not started: this handle stands for a dead process,
             // whose cut is refused; a failed call starts them (`settleRemint`).
             .repl_remint_restart => if (fx.cut(&db)) |_| return error.TestUnexpectedResult else |_| {},
-            .repl_remint_in => {},
-            else => try testing.expectError(error.Busy, fx.cut(&db)),
-        }
+            .repl_remint_start, .repl_remint_in => {
+                _ = try fx.cut(&db);
+                try set.expectOriginals(0);
+            },
+            else => unreachable,
+        };
     }
     {
         const before = try set.files();
@@ -372,7 +374,10 @@ fn checkStop(stop: cwal_set.Step) !void {
         defer reader.deinit();
         try testing.expect(!try re.has(&reader, .a, "prepared"));
         try testing.expectError(error.ReadOnly, reader.resolvePrepared(on_one, .commit));
-        if (fx.cut(&reader)) |_| return error.ReaderCut else |_| {}
+        // Once the files are current, as after a cut into the new history, a
+        // reader can cut as on any set.
+        const current = cut and (stop == .repl_remint_start or stop == .repl_remint_in);
+        if (!current) if (fx.cut(&reader)) |_| return error.ReaderCut else |_| {};
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         try testing.expectError(error.ReadOnly, reader.exportBootstrap(try set.path(&buffer, "bootstrap"), null));
         const after = try set.files();
@@ -703,7 +708,8 @@ test "re-mint mutations: no preflight, a late outcome check, no sweep of resolve
         .{ "remint-out-unverified", checkUnverified },
         .{ "remint-restart-before-out", checkStops },
         .{ "remint-open-skips", checkStops },
-        .{ "remint-owed-ignored", checkFailures },
+        // A resolution would translate the file itself (#936).
+        .{ "remint-owed-ignored,resolve-untranslated", checkFailures },
         .{ "remint-hold-alone-plain", checkRemint },
         .{ "reenable-cut-untranslated", checkStops },
     };

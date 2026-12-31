@@ -52,6 +52,14 @@ A handle could get `Busy` from every call, even from `resolvePrepared`, after
 another one had unbound a store, bound a new one and prepared a transaction that
 writes it. The handle now goes on, and can resolve the transaction (#932).
 
+## A transaction prepared on a new store, with replication
+
+With replication, a transaction could be prepared on a store that had just been
+bound or split off. The first cut after that failed with `Busy`, and so did every
+later cut and bootstrap export; the transaction could not be committed
+(`PreparedMemberChanged`), and if it wrote only that store, not aborted either,
+until the database was opened for writing again. Both now work at once (#936).
+
 ## A store that another database bound
 
 - If a store's file was moved without its `-cwal-own` file, another database can

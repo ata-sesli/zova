@@ -281,6 +281,9 @@ pub const fault = struct {
     /// its hold, #407), "prep-no-sweep" (an open leaves holds whose outcome
     /// is recorded, #407), "prep-no-store-check" (a resolution writes
     /// members without checking their store identity, #407),
+    /// "cut-untranslated" (a cut or an export) and "resolve-untranslated"
+    /// (a resolution) end `Busy` at a prepare made before the first cut
+    /// started its store's stream (both #936),
     /// "prep-forget-held-ok" (a forget deletes the outcome record of a
     /// held id, #410),
     /// "outcome-any-member" (a record in any file counts for a held id),
@@ -4437,11 +4440,14 @@ pub const Role = enum { writer, reader };
 /// `MemberChanged`: a commit resolution found a member it writes changed
 /// since the prepare (its base, #405, or its store identity, #407), or an
 /// abort its lowest write member (its store identity).
+/// `Untranslated`: a prepare's file records a store as it was before the
+/// store's stream in the history began (#936). The caller gives the file the
+/// identities of now (cwal_set.zig `translatePrepares`) and tries again.
 /// `OpenAgain`: only `Conn.open` returns it. Another handle holds the set
 /// alone (`holdAlone`) and may be changing what the caller read before the
 /// open, or one did so before this open got the gate (`Options.current`). The
 /// caller reads all of it again and opens again.
-pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged, OpenAgain };
+pub const Error = error{ Sqlite, Broken, WriterBusy, Io, ProtocolViolation, MemberOwned, Busy, Conflict, Fenced, Retry, Rebuild, Stale, ReplicationBackpressure, MemberChanged, Untranslated, OpenAgain };
 
 /// The error of a rename or a delete that failed: `Busy` if another handle
 /// refuses it, which only Windows does.
@@ -6391,15 +6397,14 @@ pub const Conn = struct {
     }
 
     /// A prepare enters the history only with the identities its stores
-    /// have in it (#416). One made before the history and not translated
-    /// yet is `Busy`: the next writer's open translates it
-    /// (cwal_set.zig `translatePrepares`), and a reader can be here before
-    /// that. One of other stores is a discontinuity.
+    /// have in it (#416). One made before the history, or before this very
+    /// cut started the stream of a store it names (#936), is `Untranslated`.
+    /// One of other stores is a discontinuity.
     fn checkCutStores(conn: *Conn, sc: *const Sidecar) ReplError!void {
         if (fault.mutated("reenable-cut-untranslated")) return;
         switch (try conn.sidecarStores(sc)) {
             .current => {},
-            .original => return error.Busy,
+            .original => return error.Untranslated,
             .other => {
                 try conn.replInvalidateDiscontinuity();
                 return error.ReplicationHistoryDiscontinuity;
@@ -14948,6 +14953,7 @@ pub const Conn = struct {
             return .{ .outcome = o, .recorded = false };
         };
         defer sc.deinit();
+        test_delay.hit("resolve-read");
         const lowest: usize = @ctz(sc.wmask);
         conn.resolve_xid = xid;
         defer conn.resolve_xid = null;
@@ -15168,11 +15174,15 @@ pub const Conn = struct {
     }
 
     /// Each member of `sc` in `mask` still has its recorded store identity.
+    /// `Untranslated` if one has not only because a cut has started its stream
+    /// since. No member outside `mask` may be another store then: such a file
+    /// cannot be translated.
     fn checkStores(conn: *Conn, sc: *const Sidecar, mask: u32) Error!void {
         for (sc.members[0..sc.nmembers]) |m| {
             if (mask & slotBit(m.slot) == 0) continue;
             const now = try conn.storeIdentityNow(m.slot);
             if (now != null and std.mem.eql(u8, &now.?, &m.store)) continue;
+            if (now != null and try conn.sidecarStores(sc) == .original) return error.Untranslated;
             conn.stats.identity_mismatches += 1;
             conn.log("resolve: member {d} is not the prepare's store", .{m.slot});
             return error.MemberChanged;

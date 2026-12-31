@@ -1192,6 +1192,7 @@ pub fn build(b: *std.Build) void {
             .filters = &.{
                 "replicated_prepare_base_tests",
                 "replicated_prepare_reenable_tests",
+                "replicated_prepare_new_store_tests",
                 "replicated_prepare_process_tests",
                 "replicated_prepare_remint_tests",
                 // The standby tests and one source test that need the hooks.
