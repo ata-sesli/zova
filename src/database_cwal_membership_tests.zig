@@ -28,9 +28,21 @@ fn sleepMs(ms: u64) void {
 pub const Dir = struct {
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
+    folder: []const u8 = "",
 
     pub fn init() Dir {
         return .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(gpa) };
+    }
+
+    /// Everything is in a new folder of this name.
+    pub fn in(folder: []const u8) !Dir {
+        var d = init();
+        errdefer d.deinit();
+        const inner = try d.tmp.dir.createDirPathOpen(std.testing.io, folder, .{ .open_options = .{ .iterate = true } });
+        d.tmp.dir.close(std.testing.io);
+        d.tmp.dir = inner;
+        d.folder = folder;
+        return d;
     }
 
     pub fn deinit(d: *Dir) void {
@@ -40,7 +52,8 @@ pub const Dir = struct {
 
     pub fn path(d: *Dir, name: []const u8) ![:0]const u8 {
         const buf = try d.arena.allocator().alloc(u8, std.fs.max_path_bytes);
-        return testingDbPath(buf, d.tmp.sub_path[0..], name);
+        if (d.folder.len == 0) return testingDbPath(buf, d.tmp.sub_path[0..], name);
+        return testingDbPath(buf, d.tmp.sub_path[0..], try std.fs.path.join(d.arena.allocator(), &.{ d.folder, name }));
     }
 };
 

@@ -49,7 +49,12 @@ pub const Set = struct {
     replicated: bool,
 
     pub fn init(set: *Set, masks: []const u8, replicated: bool) !void {
-        set.d = membership.Dir.init();
+        return set.initIn(membership.Dir.init(), masks, replicated);
+    }
+
+    /// Takes `dir`, which is empty.
+    pub fn initIn(set: *Set, dir: membership.Dir, masks: []const u8, replicated: bool) !void {
+        set.d = dir;
         errdefer set.d.deinit();
         set.main = try set.d.path(names[0]);
         set.replicated = replicated;

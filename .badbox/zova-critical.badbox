@@ -1002,6 +1002,21 @@ rule zig/panics-on-windows for zig {
   }
 }
 
+# #938: when the system's own copy call fails, as on a full disk, Zig 0.17's
+# `Dir.copyFile` reads an error that it never stored.
+rule zig/panics-on-full-disk for zig {
+  summary "A file is copied with the standard library's copyFile"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwd(\\(\\))?|dir)\\.copyFile(Absolute)?$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It aborts the program on a full disk; copy with reads and writes"
+    evidence "copies that abort on a write error"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1460,6 +1475,14 @@ test zig/panics-on-windows "reports a time that is set through the path" {
   expect findings 1
 }
 test zig/panics-on-windows "accepts one that is set through the open file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/panics-on-full-disk "reports a copy with the standard library's copyFile" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/panics-on-full-disk "accepts one with reads and writes" {
   input "fixtures/good.zig"
   expect findings 0
 }

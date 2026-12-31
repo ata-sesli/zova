@@ -3,6 +3,7 @@
 //! test-cwal-membership).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
 const lost_commit = @import("database_lost_commit_tests.zig");
@@ -338,7 +339,10 @@ test "#938: salvage opens a set that another program has open the usual way" {
     var unchanged: zova.UnchangedSource = .{};
     defer unchanged.end();
     const copies = try set.d.path("copies");
+    // At once: it does not wait for a program that stays.
+    const began = cwal.os.monotonicNs();
     try unchanged.begin(set.main, copies);
+    try testing.expect(cwal.os.monotonicNs() - began < 5 * std.time.ns_per_s);
     try testing.expectEqual(null, unchanged.files);
     try testing.expectError(error.FileNotFound, set.d.tmp.dir.access(testing.io, "copies", .{}));
 }
@@ -355,12 +359,14 @@ test "#938: salvage gives up on a set of which another program has one store ope
     defer before.deinit();
     var unchanged: zova.UnchangedSource = .{};
     defer unchanged.end();
+    const began = cwal.os.monotonicNs();
     try unchanged.begin(set.main, try set.d.path("copies"));
     if (Database.openWithOptions(set.main, .{ .read_only = true })) |opened| {
         var db = opened;
         db.deinit();
         return error.TestUnexpectedResult;
     } else |_| {}
+    try testing.expect(cwal.os.monotonicNs() - began < 5 * std.time.ns_per_s);
     try testing.expect(!try unchanged.opened());
     unchanged.end();
     try before.expectNow(&set);
@@ -448,6 +454,51 @@ test "#938: salvage reads what a set keeps for its standbys, and changes none of
     try testing.expectEqual(statuses[1], statuses[0]);
 }
 
+test "#938: salvage reads its own copy of a segment or an archive that it changed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const os = cwal.os;
+    var set: Set = undefined;
+    try set.init(&commits, true);
+    defer set.deinit();
+    var child = try test_child.spawn(replicateDie, .{ set.main, "" }, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    var before = try Snapshot.take(&set);
+    defer before.deinit();
+    {
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        defer salvage.close();
+        const sizeOf = struct {
+            fn sizeOf(path: [:0]const u8, flags: os.OpenFlags) !i64 {
+                const fd = try os.open(path, flags);
+                defer os.close(fd);
+                return os.fileSize(fd).?;
+            }
+        }.sizeOf;
+        var found: usize = 0;
+        for (before.files.keys(), before.files.values()) |name, bytes| {
+            if (std.mem.indexOf(u8, name, "segment-") == null and std.mem.indexOf(u8, name, "archive-") == null) continue;
+            errdefer std.debug.print("{s}\n", .{name});
+            found += 1;
+            const path = try set.d.path(name);
+            const moved = try set.d.path(try std.fmt.allocPrint(set.d.arena.allocator(), "{s}-repl/segment-{d:0>20}", .{ names[0], 1000 + found }));
+            const size: i64 = @intCast(bytes.len);
+            try testing.expectEqual(size, try sizeOf(path, .{}));
+            // Renamed, and another file in its place.
+            try os.rename(path, moved);
+            try testing.expectEqual(size, try sizeOf(moved, .{}));
+            try testing.expectError(error.NotFound, sizeOf(path, .{}));
+            try testing.expectEqual(0, try sizeOf(path, .{ .access = .read_write, .create = true }));
+            try testing.expectEqual(0, try sizeOf(path, .{}));
+            // Cut to nothing.
+            try testing.expectEqual(0, try sizeOf(moved, .{ .access = .read_write, .truncate = true }));
+            try testing.expectEqual(0, try sizeOf(moved, .{}));
+        }
+        try testing.expect(found > 4);
+    }
+    try before.expectNow(&set);
+}
+
 test "#938: salvage says where it cannot copy to, and changes nothing" {
     if (!cwal_set.available) return error.SkipZigTest;
     var set: Set = undefined;
@@ -462,6 +513,170 @@ test "#938: salvage says where it cannot copy to, and changes nothing" {
     const detail = zova.takeErrorDetail(error.CantOpen) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, detail, copies) != null);
     try before.expectNow(&set);
+}
+
+test "#938: salvage of a set in a folder that is named like one of Zova's own" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "201-repl", "201-prep" }) |folder| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("{s}, replicated {}\n", .{ folder, replicated });
+        var set: Set = undefined;
+        try set.initIn(try .in(folder), &commits, replicated);
+        defer set.deinit();
+        var child = try test_child.spawn(prepareDie, .{ set.main, "" }, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+        // And something else in the set's own folder.
+        try set.d.tmp.dir.createDirPath(testing.io, names[0] ++ "-prep/notes");
+        try set.d.tmp.dir.writeFile(testing.io, .{ .sub_path = names[0] ++ "-prep/notes/a.txt", .data = "a" });
+        try expectUnchanged(&set, &commits, all);
+    };
+}
+
+test "#938: other users cannot read the copies" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init(&commits, false);
+    defer set.deinit();
+    var salvage: Salvage = undefined;
+    try salvage.open(&set);
+    defer salvage.close();
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, salvage.unchanged.files.?.dir, .{});
+    try testing.expectEqual(0o700, stat.permissions.toMode() & 0o777);
+}
+
+/// No file can get longer than `most`, as on a full disk.
+fn copyWithoutSpace(main: [:0]const u8, copies: [:0]const u8, most: u32) !void {
+    if (builtin.os.tag == .windows) unreachable;
+    const c = std.c;
+    const action: c.Sigaction = .{ .handler = .{ .handler = c.SIG.IGN }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+    _ = c.sigaction(.XFSZ, &action, null);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = most, .max = most });
+    var unchanged: zova.UnchangedSource = .{};
+    unchanged.begin(main, copies) catch |err| test_child.exit(if (err == error.CantOpen) 9 else 2);
+    test_child.exit(3);
+}
+
+test "#938: salvage without space for the copies says so, changes nothing and leaves none of them" {
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init(&commits, false);
+    defer set.deinit();
+    var before = try Snapshot.take(&set);
+    defer before.deinit();
+    // Nothing of the first copy fits, or a part.
+    for ([_]u32{ 0, 5000 }) |most| {
+        errdefer std.debug.print("{d} bytes\n", .{most});
+        var child = try test_child.spawn(copyWithoutSpace, .{ set.main, try set.d.path("copies"), most }, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 9 }, try child.wait());
+        try testing.expectError(error.FileNotFound, set.d.tmp.dir.access(testing.io, "copies", .{}));
+        try before.expectNow(&set);
+    }
+}
+
+fn copiesOf(set: *Set, name: []const u8) ![:0]const u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try set.d.tmp.dir.realPathFile(testing.io, ".", &buffer)];
+    return std.fs.path.joinZ(set.d.arena.allocator(), &.{ dir, name });
+}
+
+/// `zova salvage` in another program, and what it does after `UnchangedSource`
+/// gave up. Ends with 0, or 3 if the set stayed busy.
+fn salvageElsewhere(main: [:0]const u8, copies: [:0]const u8, mutation: [:0]const u8, least_wait_ms: u32) !void {
+    if (least_wait_ms != 0) cwal.test_delay.least_wait_ms = least_wait_ms;
+    if (mutation.len != 0) membership.setMutation(mutation);
+    var unchanged: zova.UnchangedSource = .{};
+    unchanged.begin(main, copies) catch |err| test_child.exit(if (err == error.Busy) 3 else 2);
+    while (true) {
+        const opened = Database.openWithOptions(main, .{ .read_only = true });
+        if (unchanged.opened() catch |err| test_child.exit(if (err == error.Busy) 3 else 2)) {
+            var db = try opened;
+            try lost_commit.expectIn(&db, commits[0 .. commits.len - 1], all);
+            db.deinit();
+            break;
+        }
+        if (opened) |database| {
+            var db = database;
+            db.deinit();
+        } else |_| {}
+        unchanged.end();
+    }
+    unchanged.end();
+    test_child.exit(0);
+}
+
+/// Without the files that say who has the set open.
+fn removeLockFiles(set: *Set) !void {
+    for ([_][]const u8{ "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }) |suffix| {
+        var buf: [64]u8 = undefined;
+        set.d.tmp.dir.deleteFile(testing.io, try std.fmt.bufPrint(&buf, "{s}{s}", .{ names[0], suffix })) catch |err| if (err != error.FileNotFound) return err;
+    }
+}
+
+test "#938: a second salvage waits for the first, and changes nothing either" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][:0]const u8{ "", "salvage-gives-up" }) |mutation| for ([_]bool{ false, true }) |bare| {
+        errdefer std.debug.print("mutation \"{s}\", without lock files {}\n", .{ mutation, bare });
+        var set: Set = undefined;
+        try set.init(&commits, false);
+        defer set.deinit();
+        // The usual open takes the last commit back.
+        testing.allocator.free(try set.damage(2, .cut));
+        if (bare) try removeLockFiles(&set);
+        var before = try Snapshot.take(&set);
+        defer before.deinit();
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        var closed = false;
+        defer if (!closed) salvage.close();
+        var second = try test_child.spawn(salvageElsewhere, .{ set.main, try copiesOf(&set, "copies"), mutation, 0 }, .{});
+        try testing.expect(!try second.endsWithin(700));
+        closed = true;
+        salvage.close();
+        try testing.expectEqual(test_child.Result{ .exited = 0 }, try second.wait());
+        if (mutation.len == 0) try before.expectNow(&set) else try testing.expect(std.meta.isError(expectDataFiles(&before, &set)));
+    };
+}
+
+test "#938: salvages that start together change nothing" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |bare| {
+        errdefer std.debug.print("without lock files {}\n", .{bare});
+        var set: Set = undefined;
+        try set.init(&commits, false);
+        defer set.deinit();
+        testing.allocator.free(try set.damage(2, .cut));
+        if (bare) try removeLockFiles(&set);
+        var before = try Snapshot.take(&set);
+        defer before.deinit();
+        for (0..8) |round| {
+            errdefer std.debug.print("round {d}\n", .{round});
+            var children: [3]test_child.Child = undefined;
+            for (&children, [_][]const u8{ "copies1", "copies2", "copies3" }) |*child, copies| child.* = try test_child.spawn(salvageElsewhere, .{ set.main, try copiesOf(&set, copies), "", 0 }, .{});
+            var ends: [3]test_child.Result = undefined;
+            for (&children, &ends) |*child, *end| end.* = try child.wait();
+            for (ends) |end| try testing.expectEqual(test_child.Result{ .exited = 0 }, end);
+            try before.expectNow(&set);
+        }
+    }
+}
+
+test "#938: salvage ends as busy if another one does not end" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |bare| {
+        errdefer std.debug.print("without lock files {}\n", .{bare});
+        var set: Set = undefined;
+        try set.init(&commits, false);
+        defer set.deinit();
+        testing.allocator.free(try set.damage(2, .cut));
+        if (bare) try removeLockFiles(&set);
+        var before = try Snapshot.take(&set);
+        defer before.deinit();
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        defer salvage.close();
+        var second = try test_child.spawn(salvageElsewhere, .{ set.main, try copiesOf(&set, "copies"), "", 300 }, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 3 }, try second.wait());
+        try before.expectNow(&set);
+    }
 }
 
 test "#938 mutation salvage-in-place: salvage takes the interrupted commit out of the files" {

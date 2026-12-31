@@ -1326,9 +1326,11 @@ Salvage never overwrites the destination. It changes none of the source's files,
 its `-wal` files included, unless another program has the source open, you may
 not write to it, or it is a replication standby. For that it locks the source: a
 program that opens it meanwhile waits, and after its busy timeout, 10 seconds at
-least, gets `Busy`. Salvage also copies what is beside the source's database
-files, mostly the `-wal` files, into a directory `zova-salvage-<random>` and
-deletes it at the end. The directory is beside the destination, and with
+least, gets `Busy`. A second salvage of the same source waits in the same way.
+Salvage also copies what is beside the source's database files, mostly the
+`-wal` files, into a directory `zova-salvage-<random>` and deletes it at the
+end. Other users cannot read that directory; on Windows it has the permissions
+of the directory that it is in. It is beside the destination, and with
 `--dry-run` in `TMPDIR` (`TEMP` on Windows) or `/var/tmp`. If it cannot be
 written, salvage stops with `CantOpen`. If salvage is killed, delete the
 directory. A good backup is still preferred when one exists. `check`, `doctor`,

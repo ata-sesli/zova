@@ -324,3 +324,8 @@ fn argumentOrEmpty(value: ?*c.sqlite3_value) []const u8 {
 fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!void {
     cwd.setTimestamps(io(), to, .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
 }
+
+// zig/panics-on-full-disk (#938)
+fn copyBeside(cwd: std.Io.Dir, from: [:0]const u8, to: [:0]const u8) Error!void {
+    cwd.copyFile(from, cwd, to, io(), .{}) catch return error.Io;
+}

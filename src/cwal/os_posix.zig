@@ -187,6 +187,8 @@ pub fn exists(path: [*:0]const u8) bool {
 }
 
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    try private_files.own(from);
+    try private_files.own(to);
     var from_buf: PathBuf = undefined;
     var to_buf: PathBuf = undefined;
     return check(sys.rename(try private_files.changing(from, &from_buf), try private_files.changing(to, &to_buf)));
@@ -199,6 +201,7 @@ pub fn unlink(path: [*:0]const u8) Error!void {
 
 /// Give the file at `from` the second name `to`.
 pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    try private_files.own(from);
     var from_buf: PathBuf = undefined;
     var to_buf: PathBuf = undefined;
     return check(sys.link(try private_files.changing(from, &from_buf), try private_files.changing(to, &to_buf)));
@@ -207,6 +210,11 @@ pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
 pub fn mkdir(path: [*:0]const u8) Error!void {
     var buf: PathBuf = undefined;
     return check(std.c.mkdir(try private_files.changing(path, &buf), 0o755));
+}
+
+/// A new directory whose files no other user can read.
+pub fn mkdirPrivate(path: [*:0]const u8) Error!void {
+    return check(std.c.mkdir(path, 0o700));
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {

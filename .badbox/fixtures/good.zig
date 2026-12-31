@@ -373,3 +373,14 @@ fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!voi
     defer copy.close(io());
     copy.setTimestamps(io(), .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
 }
+
+// zig/panics-on-full-disk (#938)
+fn copyBeside(source: std.Io.File, copy: std.Io.File, buf: []u8) Error!void {
+    var done: u64 = 0;
+    while (true) {
+        const len = source.readPositionalAll(io(), buf, done) catch return error.Io;
+        if (len == 0) return;
+        copy.writePositionalAll(io(), buf[0..len], done) catch return error.Io;
+        done += len;
+    }
+}
