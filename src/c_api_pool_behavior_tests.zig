@@ -168,6 +168,48 @@ test "c abi pool checkout times out, release checks child handles, and close nee
     try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
 }
 
+test "c abi pool leaves no WAL file when it closes or cannot open every handle" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createWalDatabase(&buffer, tmp.sub_path[0..]);
+    const wal = "c-abi-pool.zova-wal";
+    const io = std.testing.io;
+
+    const pool = try openPoolWriters(path, 2, 2, 0);
+    const writer = try acquire(pool, true, 0);
+    try std.testing.expectEqual(zova_status.OK, exec(writer, "insert into records(body) values('a')"));
+    try std.testing.expectEqual(zova_status.OK, release(pool, writer));
+    try tmp.dir.access(io, wal, .{});
+    try std.testing.expectEqual(zova_status.OK, internal.zova_pool_close(pool));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, wal, .{}));
+
+    // A database has at most 64 writers: the last one of this pool cannot open.
+    {
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        try db.exec("insert into records(body) values('b')");
+        var refused: ?*zova_pool = null;
+        try std.testing.expectEqual(zova_status.BUSY, internal.zova_pool_open(&.{
+            .path = path,
+            .flags = 0,
+            .reader_count = 1,
+            .busy_timeout_ms = 1,
+            .extension_bundle_paths = null,
+            .extension_bundle_count = 0,
+            .trust_store_path = null,
+            .plugins = null,
+            .plugin_count = 0,
+            .out_pool = &refused,
+            .out_error_message = null,
+            .writer_count = 64,
+        }));
+        try std.testing.expect(refused == null);
+        try db.exec("insert into records(body) values('c')");
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, wal, .{}));
+}
+
 test "c abi pool refuses in-memory databases and too many readers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

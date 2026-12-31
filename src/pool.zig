@@ -292,8 +292,10 @@ pub const Pool = struct {
     /// checked out. Subscriptions made with `listen` must be closed first.
     pub fn deinit(self: *Pool) Error!void {
         try self.checkout.lockIdle();
-        for (self.writers) |*writer| writer.deinit();
+        // Readers first: only a read-write handle that closes last copies the
+        // `-wal` files into the database files and deletes them.
         for (self.readers) |*reader| reader.deinit();
+        for (self.writers) |*writer| writer.deinit();
         self.subscriptions.deinit();
         const allocator = self.allocator;
         allocator.free(self.writers);

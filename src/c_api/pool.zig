@@ -141,9 +141,13 @@ pub fn zova_pool_open(request: ?*const zova_pool_open_request) callconv(.c) zova
     return .OK;
 }
 
-/// Close the first `opened` members (writers first), then free the pool.
+/// Close the first `opened` members, then free the pool. The readers, which
+/// are opened last, close first: only a read-write handle that closes last
+/// copies the `-wal` files into the database files and deletes them.
 fn destroyPool(pool: *PoolHandle, opened: usize) void {
-    for (0..opened) |index| {
+    var index = opened;
+    while (index > 0) {
+        index -= 1;
         const handle = pool.member(index);
         handle.mutex.lock();
         clearLastError(handle);
