@@ -1206,3 +1206,97 @@ int zova_exec(sqlite3 *db, const char *zSql){
   sqlite3_mutex_leave(sqlite3_db_mutex(db));
   return rc;
 }
+
+#ifdef SQLITE_ENABLE_FTS5
+/* FTS5 keeps the terms of new rows in memory and writes them to its tables
+** when a savepoint opens, and some of them when one is released. If that
+** failed, the terms of earlier rows were gone, although the transaction went
+** on and could commit those rows (#869). So the terms are written in a
+** savepoint of their own. If that fails, the tables go back to what they were,
+** and the terms stay in memory, for the next savepoint or the commit. The
+** caller gets the error, as before. S4 item 37. */
+static int zovaFts5Flush(sqlite3_vtab *pVtab, int n, int release){
+  Fts5FullTable *pTab = (Fts5FullTable*)pVtab;
+  Fts5Storage *pStorage = pTab->pStorage;
+  Fts5Index *pIndex = pStorage->pIndex;
+  Fts5Config *pConfig = pTab->p.pConfig;
+  sqlite3 *db = pConfig->db;
+  int (*xMethod)(sqlite3_vtab*, int) = release ? fts5ReleaseMethod : fts5SavepointMethod;
+  int iDb = sqlite3FindDbName(db, pConfig->zDb);
+  Btree *pBt = iDb>=0 ? db->aDb[iDb].pBt : 0;
+  int totals = pStorage->bTotalsValid;
+  int nStatement = db->nStatement;
+  int own;
+  int rc;
+  int rc2;
+  /* Nothing to write, or a release that writes nothing. */
+  if( pBt==0 || pConfig->pzErrmsg || pIndex->bInSync || sqlite3BtreeTxnState(pBt)!=SQLITE_TXN_WRITE
+   || (pIndex->nPendingData==0 && pIndex->nContentlessDelete==0 && totals==0)
+   || (release && n+1>=pTab->iSavepoint) ){
+    return xMethod(pVtab, n);
+  }
+  /* Above every savepoint that is open, and below those that the statements
+  ** of the flush open. */
+  own = db->nSavepoint + db->nStatement;
+  if( !release && own>n ) own = n;
+  rc = sqlite3BtreeBeginStmt(pBt, own+1);
+  if( rc==SQLITE_OK ){
+    if( db->nSavepoint+db->nStatement<own+1 ) db->nStatement = own+1-db->nSavepoint;
+    rc = xMethod(pVtab, n);
+    /* A statement of the flush failed, and everything is rolled back. */
+    if( db->aVTrans==0 ) return rc;
+    db->nStatement = nStatement;
+    if( rc==SQLITE_OK ) return sqlite3BtreeSavepoint(pBt, SAVEPOINT_RELEASE, own);
+    fts5IndexCloseReader(pIndex);
+    rc2 = sqlite3BtreeSavepoint(pBt, SAVEPOINT_ROLLBACK, own);
+    if( rc2==SQLITE_OK ) rc2 = sqlite3BtreeSavepoint(pBt, SAVEPOINT_RELEASE, own);
+    if( rc2!=SQLITE_OK ){
+      /* The tables cannot go back: the transaction is lost. */
+      sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
+      sqlite3CloseSavepoints(db);
+      db->autoCommit = 1;
+      return rc;
+    }
+    fts5StructureInvalidate(pIndex);
+    pIndex->rc = SQLITE_OK;
+    pIndex->flushRc = SQLITE_OK;
+    pStorage->bTotalsValid = totals;
+    /* The terms of the last row are complete, so the next row can have any
+    ** rowid only after they are written. */
+    pIndex->iWriteRowid = LARGEST_INT64;
+    pIndex->bDelete = 0;
+  }
+  /* The terms are older than savepoint `n`, whose rollback keeps them. */
+  if( pTab->iSavepoint>n ) pTab->iSavepoint = n;
+  return rc;
+}
+static int zovaFts5Savepoint(sqlite3_vtab *pVtab, int n){ return zovaFts5Flush(pVtab, n, 0); }
+static int zovaFts5Release(sqlite3_vtab *pVtab, int n){ return zovaFts5Flush(pVtab, n, 1); }
+#endif
+
+/* Every connection that runs the application's writes calls this once, before
+** its first statement: FTS5's module, with the two functions above. It needs
+** no memory. */
+void zova_keep_index_terms(sqlite3 *db){
+#ifdef SQLITE_ENABLE_FTS5
+  static sqlite3_module module;
+  sqlite3_mutex *pMain = sqlite3MutexAlloc(SQLITE_MUTEX_STATIC_MAIN);
+  Module *pMod;
+  sqlite3_mutex_enter(db->mutex);
+  /* S2: sqlite3.aModule; struct Module. */
+  pMod = (Module*)sqlite3HashFind(&db->aModule, "fts5");
+  if( pMod ){
+    sqlite3_mutex_enter(pMain);
+    if( module.xCreate==0 ){
+      module = *pMod->pModule;
+      module.xSavepoint = zovaFts5Savepoint;
+      module.xRelease = zovaFts5Release;
+    }
+    sqlite3_mutex_leave(pMain);
+    pMod->pModule = &module;
+  }
+  sqlite3_mutex_leave(db->mutex);
+#else
+  (void)db;
+#endif
+}

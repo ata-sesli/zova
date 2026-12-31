@@ -354,7 +354,8 @@ pub const fault = struct {
     /// file damaged), "copy-undone" and "remint-undone" (a copy and a new
     /// history take it).
     /// Memory that runs out: "memory-release-stays-open" (in memory, a release
-    /// that lost the transaction leaves it open, #880).
+    /// that lost the transaction leaves it open, #880), "index-terms-unprotected"
+    /// (FTS5 loses terms with a write that failed, #869).
     /// A member file's stamp while the set is open (`LiveStamp`, #631):
     /// "live-unseen" (a change that a stamp shows after a death is ignored),
     /// "live-with-main" (it counts although main changed too), "live-kept" (a
@@ -5667,6 +5668,7 @@ pub const Conn = struct {
             return error.Sqlite;
         }
         conn.db = db;
+        if (!fault.mutated("index-terms-unprotected")) zova_keep_index_terms(db);
         conn.traces_statements = c.sqlite3_compileoption_used("USE_FCNTL_TRACE") != 0 and !fault.mutated("no-statement-trace");
         _ = c.sqlite3_busy_timeout(db, options.busy_timeout_ms);
         // A store that main no longer lists, or whose name another one has in
@@ -16027,6 +16029,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
+extern fn zova_keep_index_terms(db: ?*c.sqlite3) void;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
 extern fn zova_trip_reads(db: *c.sqlite3, schema: [*:0]const u8) void;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run

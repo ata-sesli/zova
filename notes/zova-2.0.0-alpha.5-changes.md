@@ -135,3 +135,16 @@ the transaction stayed open: a later `commit()` reported success although
 nothing was saved. The transaction is over then, as in database files and as
 `docs/concurrency.md` says, and that `commit()` fails because no transaction is
 open.
+
+## Full-text rows after another call failed (#869)
+
+A write, a savepoint or a release that ran out of memory, was interrupted or
+failed on a disk error could damage a full-text index: the terms of an earlier
+insert in the same transaction, which had succeeded, were gone, and the commit
+saved the rows without them. The earlier insert now stays whole. If that is not
+possible, the whole transaction is lost, and everything after it fails with
+`Conflict` until `rollback()`.
+
+Known limit, new with SQLite 3.55.0: after a full-text write that ran out of
+memory in the tokenizer, further writes to that table on the same handle can fail
+with "fts5 tokenizer error" until a `rollback()`. They save nothing.

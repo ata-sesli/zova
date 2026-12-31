@@ -25,7 +25,8 @@ savepoint for a write that calls a trigram function (#844, #857:
 `zova_savepoint_writes`), and ending a read that no statement needs (#871:
 `zova_end_reads`), and a parsed schema that SQLite keeps after a schema change
 failed beside a running statement (#924: `zova_reset_schemas`,
-`zova_prepare`).
+`zova_prepare`), and full-text terms that survive a failed write (#869:
+`zova_keep_index_terms`).
 
 The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
 O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_savepoint_depth`,
@@ -123,6 +124,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 25217 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28). Reading a column cuts `rc` to its low byte on a connection without extended codes, so `zova_step` compares that byte (#935). `zova_failed_keeping` (#860) reads `rc` and `errorAction`: whether a failed statement kept its rows. `zova_has_failed` (#883) reads `rc` inside a rollback: whether the statement caused it (S4 item 36) |
 | `struct Vdbe` fields `db`, `btreeMask`, `expired`; `DbMaskTest` | 25217 | `zova_uses_schema` (#877): the files that a statement uses (S4 item 24) |
 | `IsVirtual`; `struct VTable` fields `pMod`, `pVtab`; `struct Module` fields `pModule`; `fts5RollbackMethod` | 19727, 269384 | `zova_drop_index_terms` (#883): the terms that FTS5 holds in memory (S4 item 36) |
+| `struct sqlite3` fields `aModule`, `aVTrans`, `nStatement`, `nSavepoint`, `autoCommit`; `struct Module` field `pModule`; `struct Fts5FullTable` fields `p`, `pStorage`, `iSavepoint`; `struct Fts5Storage` fields `pIndex`, `bTotalsValid`; `struct Fts5Index` fields `rc`, `flushRc`, `bInSync`, `nPendingData`, `nContentlessDelete`, `iWriteRowid`, `bDelete`; `struct Fts5Config` fields `db`, `zDb`, `pzErrmsg` | 18976, 19534, 267334, 271197, 257634, 248698 | `zova_keep_index_terms` (#869): the terms survive a failed flush (S4 item 37) |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
@@ -426,6 +428,23 @@ S1 functions.
     (`sqlite3Fts5IndexRollback` drops it) and would be saved by the next
     insert. `fts5RollbackMethod` may be called again: it only drops memory,
     ends the cursors' reads of the index and forgets the page size.
+37. FTS5 keeps the terms of new rows in memory. `fts5SavepointMethod` and
+    `fts5ReleaseMethod` write them to the file, and `fts5RollbackToMethod` drops
+    them if `Fts5FullTable.iSavepoint` is above the savepoint. A flush that
+    failed leaves part of the terms in the file (#869). `zova_keep_index_terms`
+    replaces the two methods in FTS5's `Module`, which holds a pointer to a
+    static table of functions, so a statement of any table made later uses the
+    copy. `zovaFts5Flush` runs the original method in a b-tree savepoint whose
+    number is above every open one (`sqlite3BtreeBeginStmt`); `db->nStatement`
+    counts it meanwhile, so that the statements of the flush take numbers above
+    it. After a failure it goes back to that savepoint and forgets what FTS5
+    remembers of the failed write: its open reader, its structure, `rc`,
+    `flushRc`, and `bTotalsValid` gets its old value. `iWriteRowid` at its
+    largest makes FTS5 write the old terms before it takes a new row
+    (`sqlite3Fts5IndexBeginWrite`). An upgrade that adds a remembered value to
+    `Fts5Index` or `Fts5Storage`, or writes terms at another time, has to be
+    looked at here. `src/sqlite_memory_fulltext_tests.zig` tries every
+    allocation.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

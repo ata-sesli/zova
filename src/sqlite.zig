@@ -606,6 +606,13 @@ const Others = enum {
 
 /// Rolls back like `ROLLBACK`, without a statement (`zova_sqlite.c`).
 extern fn zova_rollback(db: *c.sqlite3) c_int;
+extern fn zova_keep_index_terms(db: *c.sqlite3) void;
+
+/// Every connection that runs an application's writes, once it is open: a
+/// failed write leaves alone what is in a full-text table's memory (#869).
+pub fn keepIndexTerms(handle: *c.sqlite3) void {
+    if (!mutated("index-terms-unprotected")) zova_keep_index_terms(handle);
+}
 extern fn zova_savepoint_depth(db: *c.sqlite3, name: ?[*:0]const u8) c_int;
 
 /// `sqlite3_step` and `sqlite3_reset`, except that a write that fails after it
@@ -1412,6 +1419,7 @@ pub const Database = struct {
             return mapResultCode(rc);
         }
 
+        keepIndexTerms(raw_db.?);
         return .{ .handle = raw_db.? };
     }
 
@@ -1434,6 +1442,7 @@ pub const Database = struct {
             return mapResultCode(rc);
         }
 
+        keepIndexTerms(raw_db.?);
         return .{ .handle = raw_db.? };
     }
 

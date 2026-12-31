@@ -151,7 +151,7 @@ ITEMS = [
     ("function", "sqlite3VdbeAddFunctionCall", "S4.30"),
     ("function", "sqlite3VtabSavepoint", "S1, S4.30"),
     ("function", "sqlite3VtabBegin", "S4.30"),
-    ("function", "sqlite3BtreeBeginStmt", "S1, S4.30"),
+    ("function", "sqlite3BtreeBeginStmt", "S1, S4.30, S4.37"),
     ("function", "sqlite3PagerOpenSavepoint", "S4.30"),
     ("function", "pagerOpenSavepoint", "S4.30"),
     # Reads that nothing needs (#871): what keeps one, and what ends it.
@@ -177,6 +177,21 @@ ITEMS = [
     # A write that goes on after a rollback under it (#883).
     ("function", "fts5RollbackMethod", "S1, S4.36"),
     ("function", "sqlite3Fts5IndexRollback", "S4.36"),
+    # Full-text terms that a failed flush keeps (#869).
+    ("function", "fts5SavepointMethod", "S1, S4.37"),
+    ("function", "fts5ReleaseMethod", "S1, S4.37"),
+    ("function", "fts5RollbackToMethod", "S4.37"),
+    ("function", "sqlite3Fts5FlushToDisk", "S4.37"),
+    ("function", "sqlite3Fts5IndexBeginWrite", "S4.37"),
+    ("function", "sqlite3Fts5StorageSync", "S4.37"),
+    ("function", "fts5IndexCloseReader", "S1, S4.37"),
+    ("function", "fts5StructureInvalidate", "S1, S4.37"),
+    ("function", "sqlite3BtreeSavepoint", "S1, S4.37"),
+    ("struct", "Fts5FullTable", "S2: p, pStorage, iSavepoint"),
+    ("struct", "Fts5Storage", "S2: pIndex, bTotalsValid"),
+    ("struct", "Fts5Index", "S2: rc, flushRc, bInSync, nPendingData, nContentlessDelete, iWriteRowid, bDelete"),
+    ("struct", "Fts5Config", "S2: db, zDb, pzErrmsg"),
+    ("struct", "Module", "S2: pModule"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
