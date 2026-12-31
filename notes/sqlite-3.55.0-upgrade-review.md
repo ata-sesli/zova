@@ -318,4 +318,21 @@ All on Linux. No Windows or macOS machine has run this yet.
   is between 0.93 and 1.03; `ALTER TABLE` needs 0.70. Before the change to the
   graph statements, graph writes stood at 1.14 and commits over four files at
   1.20.
-- **Time:** not compared yet. It needs a quiet computer.
+- **Time:** compared on 2026-12-31 on a quiet computer, 15 pairs of runs, both
+  versions in turn, 46 operations with the same results. No change that a user
+  would notice. Most operations are within 5%.
+
+  | Operation | 3.53.4, ms | 3.55.0, ms | Time | Instructions | Reason |
+  | --- | --- | --- | --- | --- | --- |
+  | Full scan with `LIKE`, 20 x 100,000 rows | 228.9 | 248.7 | +7.6% | +1.2% | About half is the position of the code in the program: +3.8% cycles in another build of the same code |
+  | Prepare a statement, 20,000 x | 160.9 | 172.5 | +7.2% | +2.0% | The parser and planner do a little more, with 20% more wrong branch predictions: 0.6 us for each statement |
+  | Vector search, 50 x | 812.2 | 852.7 | +4.9% | -0.2% | The position of the code: the loop over the values is the same machine code in both, at another address |
+  | Checkpoint | 168.8 | 224.9 | +44.7% | +0.3% | The disk: single runs take 47 to 296 ms and 59 to 712 ms. In memory both take 3.7 ms |
+  | Full-text search, 2,000 x | 29.5 | 33.9 | +13.4% | -1.0% | Scatter: the fastest runs take 28.7 and 29.0 ms |
+  | Neighbours of a graph node, 20,000 x | 1238.3 | 588.8 | -52.6% | -60.8% | No second preparation, see above |
+  | Key-value writes, 20,000 x | 256.2 | 222.4 | -14.4% | +1.8% | |
+  | `INSERT ... SELECT`, 100,000 rows | 152.2 | 135.8 | -14.1% | -7.3% | |
+
+  Joins, `GROUP BY`, range selects, selects by index and `quick_check` are 4 to
+  5% slower with -2.6% to +3.7% instructions. These were not looked at one by
+  one.
