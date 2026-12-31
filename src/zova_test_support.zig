@@ -103,6 +103,8 @@ pub const PlainState = enum {
 /// Turn the closed CWAL set at `main` into the plain-WAL set that Zova 1.6
 /// and 2.0.0-alpha.1 made, which this release only migrates (#687).
 pub fn testingMakePlain(main: [:0]const u8, state: PlainState) !void {
+    // The set was closed just now.
+    try testingNextFileTime();
     var set: PlainSet = undefined;
     try set.open(main);
     defer set.db.deinit();
