@@ -4064,9 +4064,11 @@ test "mw C4 two torn commits" {
 }
 
 test "mw C5 recovery rule" {
+    // Without `dropped-same-pass`, the pass ends before it uses the wrong rule
+    // on the older commit, and the next one finds that commit in both members.
     try directed("C5 != recovery rule", 2, c5, both, &.{
-        .{ .mode = .occ, .mutate = "ne-rule" },
-        .{ .mode = .declared, .mutate = "ne-rule" },
+        .{ .mode = .occ, .mutate = "ne-rule,dropped-same-pass" },
+        .{ .mode = .declared, .mutate = "ne-rule,dropped-same-pass" },
     });
 }
 
