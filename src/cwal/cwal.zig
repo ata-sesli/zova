@@ -2766,6 +2766,8 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             f.path = open_name;
         }
     }
+    // By the set's own name: `os.exists` looks for the private file itself.
+    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     if (open_name != null and !f.private and private_files.active != null) {
         var buf: os.PathBuf = undefined;
         const used = private_files.at(open_name, &buf) catch return c.SQLITE_CANTOPEN;
@@ -2780,7 +2782,6 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             open_name = copy;
         }
     }
-    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     const rc = unix_vfs.*.xOpen.?(unix_vfs, open_name, f.real, flags, out_flags);
     if (rc != c.SQLITE_OK) {
         if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);
@@ -9048,6 +9049,10 @@ pub const Conn = struct {
                 if (lacks_at == null and !cuts.has(conn.paths[i], n)) lacks_at = i;
             }
             if (lacking != 0) torn = true;
+            // This pass drops a later commit from one of its members, and has
+            // not read what that one has below it: a finished commit there can
+            // show that this one was finished too. The next pass decides.
+            if (torn and needed & dropped != 0 and !fault.mutated("dropped-same-pass")) break;
             // A dead or failed commit keeps its members until it is cut, and
             // each commit is synced in all of them before the next can begin
             // there. So a later one that stays, in any member, shows that this

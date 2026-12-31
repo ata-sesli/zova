@@ -142,6 +142,8 @@ const Snapshot = struct {
             if (entry.kind != .file) continue;
             const name = try testing.allocator.dupe(u8, entry.path);
             errdefer testing.allocator.free(name);
+            // As Zova writes the names in its own directories.
+            std.mem.replaceScalar(u8, name, std.fs.path.sep, '/');
             const bytes = try dir.readFileAlloc(testing.io, name, testing.allocator, .limited(16 << 20));
             errdefer testing.allocator.free(bytes);
             try snapshot.files.put(testing.allocator, name, bytes);
@@ -511,6 +513,20 @@ fn walCount(dir: []const u8) !usize {
     var entries = copies.iterate();
     while (try entries.next(testing.io)) |entry| count += @intFromBool(std.mem.endsWith(u8, entry.name, "wal"));
     return count;
+}
+
+test "#938: salvage copies each file once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("replicated {}\n", .{replicated});
+        var set: Set = undefined;
+        try set.init(&commits, replicated);
+        defer set.deinit();
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        defer salvage.close();
+        try testing.expectEqual(names.len, try walCount(salvage.unchanged.files.?.dir));
+    }
 }
 
 // On Windows the delete of a file that is open waits for more than a second.

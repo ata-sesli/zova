@@ -765,7 +765,8 @@ test "a commit, a removal and the call after it, each killed: whole or absent" {
 
 test "mutation recovered-under-main-only: recoveries that die between two of their cuts are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][]const u8{ "", "recovered-under-main-only" }) |mutation| {
+    // A pass that drops only the removal leaves the commit to the next open.
+    for ([_][]const u8{ "", "recovered-under-main-only,dropped-same-pass" }) |mutation| {
         var set = try Set.init();
         defer set.deinit();
         try (Three{}).makeFirst(&set);
@@ -773,9 +774,10 @@ test "mutation recovered-under-main-only: recoveries that die between two of the
         try moveImages(&set, false);
         // Each cuts main and dies before it cuts `objects`: the first takes
         // the removal from main, the second the commit under it. `objects`
-        // then has both, and main neither.
+        // then has both, and main neither. Without `dropped-same-pass`, they
+        // cut the removal from both files first.
         for (0..2) |_| {
-            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" } } });
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" }, .{ "CWAL_MUTATE", "dropped-same-pass" } } });
             try testing.expectEqual(test_child.Result.killed, try child.wait());
         }
         const caught = caught: {
@@ -803,7 +805,8 @@ fn markerOf(path: [:0]const u8) !i64 {
 test "#937: a dead removal that main lost does not prove that the commit under it was finished" {
     if (!cwal_set.available) return error.SkipZigTest;
     // The mutations take the removal, which recovery drops too, as the proof.
-    for ([_][]const u8{ "", "dropped-proves", "removal-proves" }) |mutation| {
+    // The first one only does so in the pass that drops the removal.
+    for ([_][]const u8{ "", "dropped-proves,dropped-same-pass", "removal-proves" }) |mutation| {
         errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
         var set = try Set.init();
         defer set.deinit();
