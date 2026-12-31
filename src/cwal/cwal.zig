@@ -3094,6 +3094,12 @@ fn ioFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv
         };
         return c.SQLITE_NOTFOUND;
     }
+    // Every handle of a private file believes that it is the last one when it
+    // closes (`ioLock`), and would delete the WAL that another one has open.
+    if (op == c.SQLITE_FCNTL_PERSIST_WAL and f.private) {
+        @as(*c_int, @ptrCast(@alignCast(arg.?))).* = 1;
+        return c.SQLITE_OK;
+    }
     const rc = realMethods(f).xFileControl.?(f.real, op, arg);
     if (op == c.SQLITE_FCNTL_COMMIT_PHASETWO and f.kind == .main_db) {
         if (connFor(f)) |conn| conn.phaseTwo();
