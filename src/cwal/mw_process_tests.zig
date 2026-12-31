@@ -4021,8 +4021,10 @@ test "mw C3 failed sync" {
 }
 
 test "mw C3 fenced commit, then the last close" {
+    // A close undoes a failed commit of its own handle first (#892): without
+    // the mutation of that rule, the other one would change nothing.
     try directed("C3 fenced close", 2, c3FencedClose, both, &.{
-        .{ .mode = .declared, .mutate = "close-ignores-fence" },
+        .{ .mode = .declared, .mutate = "failed-commit-closed,close-ignores-fence" },
     });
 }
 

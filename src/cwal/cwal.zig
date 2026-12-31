@@ -9686,19 +9686,26 @@ pub const Conn = struct {
     fn restartedCopied(saved: *const [48]u8, live: *const [48]u8, copied: bool) bool {
         if (hdrMx(live) != 0) return false;
         // Before it: a header without frames says that the file has them all.
-        if (hdrMx(saved) == 0) return hdrSaltsEqual(saved, live);
+        // One without a page size has seen no WAL that could be restarted: what
+        // is in the file, the commit itself wrote.
+        if (hdrMx(saved) == 0) return hdrSaltsEqual(saved, live) and walPageSize(live) != 0;
         // One restart adds 1 to the first salt.
         const next = std.mem.readInt(u32, saved[32..36], .big) +% 1;
         return (copied or fault.mutated("restart-uncopied")) and
             (next == std.mem.readInt(u32, live[32..36], .big) or fault.mutated("restart-any-salt"));
     }
 
+    /// The page size in a wal-index header, 0 before its first commit.
+    fn walPageSize(hdr: *const [48]u8) u32 {
+        const sz: u32 = std.mem.readInt(u16, hdr[14..16], native_endian);
+        return (sz & 0xfe00) + ((sz & 1) << 16);
+    }
+
     /// The header that SQLite writes into a WAL file that it restarts, for
     /// wal-index header `live`; null if that names no page size. `number` is the
     /// WAL's checkpoint number, which nothing depends on.
     fn restartedWal(live: *const [48]u8, number: u32) ?[wal_header_size]u8 {
-        const sz: u32 = std.mem.readInt(u16, live[14..16], native_endian);
-        const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
+        const page_size = walPageSize(live);
         if (page_size == 0) return null;
         const big = live[13] != 0;
         var out: [wal_header_size]u8 = undefined;
