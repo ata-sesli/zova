@@ -104,3 +104,16 @@ earlier changes were gone while the write reported success or an ordinary
 constraint error. Now none of its rows are saved, and it fails: usually with
 `Conflict`, or with its own error. In a transaction, everything after it fails
 with `Conflict` until `rollback()`.
+
+## After a commit that failed on a disk error (#874, #906, #892)
+
+- The next write on the handle works at once if the disk failed while SQLite
+  started a WAL file anew. Before, it could fail with `Busy` or `Conflict` until
+  every open query was closed (#874).
+- If a checkpoint could not empty a WAL file and another process then died in a
+  commit, the database could not be written until every handle had been closed.
+  Now it goes on (#874).
+- An SQL function that a `SELECT` calls can write again after a commit has failed
+  or its process died. Before, it got `Busy` each time (#906).
+- Closing a handle whose commit failed undoes that commit in the files, as
+  `rollback()` does. Before, it could be there after the next open (#892).

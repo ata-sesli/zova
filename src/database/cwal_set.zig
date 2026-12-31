@@ -1742,6 +1742,7 @@ fn beginStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sq
     }
     coordination.coordinator.lost = false;
     coordination.preparable = false;
+    conn.recoverIdle();
     conn.beginRead(0) catch |err| return stepError(conn, err);
     conn.statement_read = statement;
     coordination.query_wrote = false;

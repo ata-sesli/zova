@@ -108,7 +108,7 @@ pub const fault = struct {
     var tagged: u64 = 0;
     var trace: bool = false;
     const rng_start: u64 = 0x9e3779b97f4a7c15;
-    var rng: u64 = rng_start;
+    pub var rng: u64 = rng_start;
     pub var powerloss: bool = false;
     /// The power-loss model is on (never outside test builds).
     pub inline fn powerLoss() bool {
@@ -329,6 +329,18 @@ pub const fault = struct {
     /// (`truncateDurably`, #370): "recover-truncate-unsynced",
     /// "fence-truncate-unsynced", "discard-truncate-unsynced" and
     /// "rollback-truncate-unsynced".
+    /// A commit that fails, and what clears its fence (#874, #906, #892):
+    /// "restart-unfinished" (the restart of a WAL that failed between the
+    /// wal-index and the file stays half done), "restart-uncopied" (it is
+    /// finished without knowing that the database file has the old frames),
+    /// "restart-any-salt" (and whatever the wal-index's salts are),
+    /// "discard-unopened-ok" (a WAL that cannot be opened counts as one without
+    /// frames), "old-wal-outside" (a WAL from before a restart counts as
+    /// someone else's work), "query-fence-kept" (a query leaves a fence),
+    /// "query-fence-beside" (it recovers one beside another query),
+    /// "query-fence-waits" (it waits for locks and readers), "query-fence-again"
+    /// (every query tries again), "failed-commit-closed" (a close leaves the
+    /// failed commit in the files).
     /// A write that lost its transaction (#883, sqlite.zig): "own-rollback-noted"
     /// (also one that asked for the rollback), "lost-write-is-done" (it reports
     /// success), "lost-write-commits" (what it writes afterwards is saved),
@@ -4977,6 +4989,11 @@ pub const Conn = struct {
     /// A member of this handle's own commit that failed and is still fenced
     /// (`failedCommit`).
     own_fence: ?u8 = null,
+    /// The members of the commit under way whose database file held their
+    /// whole WAL before it (`saveHeader`).
+    wal_copied: u32 = 0,
+    /// The fenced commit that a query tried to recover last (`recoverIdle`).
+    idle_tried: Entry = .{},
     /// Test check: the members from which a transaction that counts what it
     /// uses has read a page. The commit hook compares them with `txn_read`.
     paged: if (hooks) u32 else void = if (hooks) 0 else {},
@@ -5749,6 +5766,7 @@ pub const Conn = struct {
     };
 
     fn outsideWork(conn: *Conn, m: usize, saved: *const [48]u8, num: u64, mask: u32) Error!Outside {
+        if (try conn.walNotRestarted(m, saved)) return .none;
         const tail = try conn.memberTail(m, saved, num, mask);
         // A commit without a number (a single-member one) is not told apart
         // from another: alone, it is taken as the dead one.
@@ -5764,6 +5782,22 @@ pub const Conn = struct {
             .none;
         if (kind != .none) conn.log("member {d}: outside work after commit {d}: {s}, {d} commits", .{ m, num, @tagName(kind), tail.commits });
         return kind;
+    }
+
+    /// Whether m's WAL had been restarted in the wal-index before the commit
+    /// that saved `saved`, and the file is still the WAL from before that
+    /// restart (#874), as after a checkpoint that could not empty it. Nobody has
+    /// written the WAL since then, and its commits are in the database file.
+    fn walNotRestarted(conn: *Conn, m: usize, saved: *const [48]u8) Error!bool {
+        if (hdrMx(saved) != 0 or fault.mutated("old-wal-outside")) return false;
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
+        const fd = os.open(wal, .{}) catch |err| return if (err == error.NotFound) false else error.Io;
+        defer os.close(fd);
+        var header: [wal_header_size]u8 = undefined;
+        const got = os.pread(fd, &header, header.len, 0);
+        if (got < 0) return error.Io;
+        return got == header.len and std.mem.readInt(u32, header[16..20], .big) +% 1 == std.mem.readInt(u32, saved[32..36], .big);
     }
 
     /// The marker number in m's database file while its wal-index counts no
@@ -5910,6 +5944,7 @@ pub const Conn = struct {
 
     pub fn close(conn: *Conn) void {
         if (conn.lost_pending) test_delay.hit("lost-closing");
+        conn.undoBeforeClose();
         // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
         // gate while the open runs. A close retakes the gate: its checkpoint
         // is allowed only through `alone_held` below, which refuses it while
@@ -9589,7 +9624,7 @@ pub const Conn = struct {
                     // Not published: discard its frames durably, so a crash
                     // cannot bring it back after commits that read around it.
                     if (!fault.mutated("no-solo-discard")) {
-                        conn.discardUnpublished(m, &conn.view().hdr[m], "discard") catch {
+                        conn.discardUnpublished(m, &conn.view().hdr[m], false, "discard") catch {
                             const d = conn.pageBegin();
                             recordFence(d, e, e.wmask | e.rmask);
                             d.commit[w] = .{};
@@ -9629,25 +9664,100 @@ pub const Conn = struct {
         return f;
     }
 
+    /// Member m's wal-index header from before the commit under way, for its
+    /// window. Also notes in `wal_copied` whether a checkpoint has copied the
+    /// whole WAL into the database file and synced that: a commit that restarts
+    /// the WAL resets nBackfill, so it is too late to ask after a failure
+    /// (#874).
+    fn saveHeader(conn: *Conn, m: usize, out: *[48]u8) Error!void {
+        conn.wal_copied &= ~slotBit(m);
+        try conn.liveHeader(m, out, true);
+        const shm: [*]u8 = @ptrCast(conn.member_db[m].?.shm0 orelse return);
+        const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
+        var again: [48]u8 = undefined;
+        conn.liveHeader(m, &again, true) catch return;
+        if (hdrMx(out) != 0 and backfill == hdrMx(out) and std.mem.eql(u8, out, &again)) conn.wal_copied |= slotBit(m);
+    }
+
+    /// Whether the WAL of member m was restarted in the wal-index, by the
+    /// commit that saved `saved` or before it, and the database file holds
+    /// everything that was in it. `copied` is that commit's bit in
+    /// `wal_copied`.
+    fn restartedCopied(saved: *const [48]u8, live: *const [48]u8, copied: bool) bool {
+        if (hdrMx(live) != 0) return false;
+        // Before it: a header without frames says that the file has them all.
+        if (hdrMx(saved) == 0) return hdrSaltsEqual(saved, live);
+        // One restart adds 1 to the first salt.
+        const next = std.mem.readInt(u32, saved[32..36], .big) +% 1;
+        return (copied or fault.mutated("restart-uncopied")) and
+            (next == std.mem.readInt(u32, live[32..36], .big) or fault.mutated("restart-any-salt"));
+    }
+
+    /// The header that SQLite writes into a WAL file that it restarts, for
+    /// wal-index header `live`; null if that names no page size. `number` is the
+    /// WAL's checkpoint number, which nothing depends on.
+    fn restartedWal(live: *const [48]u8, number: u32) ?[wal_header_size]u8 {
+        const sz: u32 = std.mem.readInt(u16, live[14..16], native_endian);
+        const page_size = (sz & 0xfe00) + ((sz & 1) << 16);
+        if (page_size == 0) return null;
+        const big = live[13] != 0;
+        var out: [wal_header_size]u8 = undefined;
+        std.mem.writeInt(u32, out[0..4], 0x377f_0682 | @as(u32, @intFromBool(big)), .big);
+        std.mem.writeInt(u32, out[4..8], 3007000, .big);
+        std.mem.writeInt(u32, out[8..12], page_size, .big);
+        std.mem.writeInt(u32, out[12..16], number, .big);
+        @memcpy(out[16..24], live[32..40]);
+        var sums: [2]u32 = .{ 0, 0 };
+        walChecksum(big, out[0..24], &sums);
+        std.mem.writeInt(u32, out[24..28], sums[0], .big);
+        std.mem.writeInt(u32, out[28..32], sums[1], .big);
+        return out;
+    }
+
     /// Durably truncate member m's WAL to its published end, under the
     /// member's write exclusion (`walWriteLock`; the caller holds R[m]).
-    /// `saved` is the header from before the commit. On an error the caller
-    /// fences the commit, and `rollBackMember` does the rest.
-    fn discardUnpublished(conn: *Conn, m: usize, saved: *const [48]u8, comptime tag: []const u8) Error!void {
+    /// `saved` is the header from before the commit, and `copied` says that
+    /// the database file held the whole WAL then (`wal_copied`). On an error
+    /// the caller fences the commit, and `rollBackMember` does the rest.
+    ///
+    /// SQLite restarts a WAL in the wal-index first and then in the file. If the
+    /// commit failed in between, the restart is finished here: the file gets the
+    /// new header and no frame (#874).
+    fn discardUnpublished(conn: *Conn, m: usize, saved: *const [48]u8, copied: bool, comptime tag: []const u8) Error!void {
         _ = try conn.walWriteLock(m, 2000);
         var hdr: [48]u8 = undefined;
         try conn.liveHeader(m, &hdr, true);
         var buf: [1100]u8 = undefined;
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
-        const fd = os.open(wal, .{ .access = .read_write }) catch return;
-        defer os.close(fd);
         const mx = hdrMx(&hdr);
+        // Only a file that is not there is an empty WAL, and only if the
+        // wal-index counts no frame of it.
+        const fd = (if (fault.shouldFail(tag ++ "-open-wal")) error.Io else os.open(wal, .{ .access = .read_write })) catch |err| {
+            if (fault.mutated("discard-unopened-ok") or (err == error.NotFound and mx == 0)) return;
+            return if (err == error.NotFound) error.ProtocolViolation else error.Io;
+        };
+        defer os.close(fd);
+        const size = fileSize(fd) orelse return error.Io;
         var keep: i64 = emptied_wal_size;
         var file_hdr: [wal_header_size]u8 = undefined;
         const got = os.pread(fd, &file_hdr, file_hdr.len, 0);
         if (mx != 0) {
             if (got != file_hdr.len or !std.mem.eql(u8, file_hdr[16..24], hdr[32..40])) return error.ProtocolViolation;
             keep = frameEnd(&hdr);
+        } else if (size > keep and got == file_hdr.len and restartedCopied(saved, &hdr, copied) and !fault.mutated("restart-unfinished")) {
+            const number = std.mem.readInt(u32, file_hdr[12..16], .big);
+            const anew = restartedWal(&hdr, number +% 1) orelse return error.ProtocolViolation;
+            const current = restartedWal(&hdr, number).?;
+            if (!std.mem.eql(u8, &file_hdr, &current)) {
+                conn.log(tag ++ " member {d}: the restart of its WAL is finished", .{m});
+                if (fault.shouldFail(tag ++ "-restart")) return error.Io;
+                if (fault.powerLoss()) {
+                    overlay.add(wal, 0, &anew);
+                    fault.event(tag ++ "-restart");
+                    overlay.flush(wal);
+                } else if (os.pwrite(fd, &anew, anew.len, 0) != anew.len) return error.Io;
+                test_delay.hitm(tag ++ "-restarted-m", m);
+            }
         } else if (hdrMx(saved) != 0 and got == file_hdr.len and std.mem.eql(u8, file_hdr[16..24], saved[32..40]) and !fault.mutated("discard-old-wal")) {
             // The commit restarted the WAL in the wal-index, and failed
             // before its WAL header: the file is still the WAL from before
@@ -9658,7 +9768,6 @@ pub const Conn = struct {
             conn.log(tag ++ " member {d}: the WAL is from before the commit", .{m});
             return error.ProtocolViolation;
         }
-        const size = fileSize(fd) orelse return error.Io;
         conn.log(tag ++ " member {d} mx={d} size={d} keep={d}", .{ m, mx, size, keep });
         if (size <= keep) return;
         try truncateDurably(fd, wal, keep, tag);
@@ -12911,7 +13020,7 @@ pub const Conn = struct {
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0 or solo_quiet) continue;
             d.win |= slotBit(m);
-            conn.liveHeader(m, &d.hdr[m], true) catch {};
+            conn.saveHeader(m, &d.hdr[m]) catch {};
         }
         const read_intent = conn.txn != .none and !fault.mutated("no-read-intent");
         const marks = (if (schema) schema_flag else 0) | (if (partial) partial_flag else 0);
@@ -13098,6 +13207,21 @@ pub const Conn = struct {
         conn.own_fence = null;
     }
 
+    /// Before the close: a commit of this handle that failed is rolled back in
+    /// the files as after the caller's rollback, or the next open can find it
+    /// whole and keep it (#892).
+    // badbox-ignore zig/read-kept-for-any-statement: it ends them all, also the ones that SQLite keeps for itself
+    fn undoBeforeClose(conn: *Conn) void {
+        if (conn.db == null or (conn.own_fence == null and !conn.in_commit) or fault.mutated("failed-commit-closed")) return;
+        if (c.sqlite3_get_autocommit(conn.db) == 0) conn.rollBack();
+        // A write that is open outside a transaction would be saved by a reset.
+        if (conn.openWriter() != null) return;
+        // Their reads of the failed commit would make the recovery wait.
+        while (conn.openStatement()) |statement| _ = c.sqlite3_reset(statement);
+        conn.endStatement();
+        conn.undoFailedCommit();
+    }
+
     /// `recoverPeer` for a statement that is a transaction of its own and
     /// was rolled back whole: whether it may run again.
     pub fn recoverPeerNow(conn: *Conn) bool {
@@ -13152,7 +13276,7 @@ pub const Conn = struct {
         if (optimistic and members.generation != conn.generation) return false;
         const masks = conn.pageMasks();
         if (masks.fence != 0 or masks.win != 0) return false;
-        conn.liveHeader(lowestSlot(w), &conn.solo_hdr, true) catch return false;
+        conn.saveHeader(lowestSlot(w), &conn.solo_hdr) catch return false;
         return true;
     }
 
@@ -13304,7 +13428,7 @@ pub const Conn = struct {
         if (!fault.mutated("no-truncate-on-failure")) {
             for (0..max_members) |m| {
                 if (w & slotBit(m) == 0) continue;
-                conn.discardUnpublished(m, &conn.view().hdr[m], "rollback") catch {
+                conn.discardUnpublished(m, &conn.view().hdr[m], conn.wal_copied & slotBit(m) != 0, "rollback") catch {
                     failed = true;
                 };
             }
@@ -13344,7 +13468,7 @@ pub const Conn = struct {
         }
         if (known) {
             if (fault.mutated("no-truncate-on-failure")) return;
-            if (conn.discardUnpublished(m, &conn.solo_hdr, "rollback")) |_| {
+            if (conn.discardUnpublished(m, &conn.solo_hdr, conn.wal_copied & slotBit(m) != 0, "rollback")) |_| {
                 conn.stats.truncated_failed += 1;
                 return;
             } else |_| if (fault.mutated("no-rollback-broken")) return;
@@ -13417,7 +13541,7 @@ pub const Conn = struct {
         for (0..max_members) |m| {
             if (!conn.has(m)) continue;
             d.win |= slotBit(m);
-            conn.liveHeader(m, &d.hdr[m], true) catch {};
+            conn.saveHeader(m, &d.hdr[m]) catch {};
         }
         d.commit[conn.slot.?] = .{ .active = 1, .wmask = conn.present };
         conn.pageCommit(false);
@@ -15425,6 +15549,37 @@ pub const Conn = struct {
     /// (`ProtocolViolation`) if the commit's frames were checkpointed.
     /// Crash-safe: the record stays until the last page update.
     pub fn recoverFence(conn: *Conn, m: usize) Error!void {
+        return conn.recoverFenceIn(m, conn.wait_ms);
+    }
+
+    /// Before a query of a writer that reads nothing else: recover the
+    /// fence of a failed or dead commit, if nothing is in the way. A function
+    /// that the query calls may write, and inside the query it is too late
+    /// (#906). Each commit is tried once and never waited for. If it stays, the
+    /// query reads as it does beside any fence.
+    pub fn recoverIdle(conn: *Conn) void {
+        if (conn.role != .writer or conn.mode != .cwal or fault.mutated("query-fence-kept")) return;
+        const fence = conn.pageMasks().fence & conn.present;
+        if (fence == 0) return;
+        // Something on this handle still reads: another query, or a statement
+        // that full text or an R-Tree keeps for itself.
+        if (c.sqlite3_txn_state(conn.db, null) != c.SQLITE_TXN_NONE and !fault.mutated("query-fence-beside")) return;
+        var d: Data = undefined;
+        _ = conn.readPage(&d);
+        const rec = for (d.fenced) |e| {
+            if (e.active != 0 and (e.wmask | e.rmask) & fence != 0) break e;
+        } else return;
+        // Attaching a store can wait.
+        if (rec.wmask & ~conn.present != 0) return;
+        if (std.meta.eql(rec, conn.idle_tried) and !fault.mutated("query-fence-again")) return;
+        conn.idle_tried = rec;
+        const refused = conn.refused;
+        defer conn.refused = refused;
+        conn.recoverFenceIn(lowestSlot(rec.wmask), if (fault.mutated("query-fence-waits")) conn.wait_ms else 0) catch {};
+    }
+
+    /// `recoverFence`, waiting for at most `ms`.
+    fn recoverFenceIn(conn: *Conn, m: usize, ms: u64) Error!void {
         if (conn.mode != .cwal) return error.ProtocolViolation;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.writeRunning()) return error.Fenced;
         var d0: Data = undefined;
@@ -15460,7 +15615,7 @@ pub const Conn = struct {
         defer for (0..max_members) |s| {
             if (held & slotBit(s) != 0) ofd.unlock(conn.lock_fd, rByte(s));
         };
-        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+        const deadline = monotonicNs() + ms * std.time.ns_per_ms;
         for (0..max_members) |s| {
             if (foot & slotBit(s) == 0) continue;
             while (!conn.tryR(s, true)) {

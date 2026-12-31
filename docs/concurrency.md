@@ -850,6 +850,9 @@ begins and keeps it until the transaction ends:
     After a commit over several files that failed on a disk error, `rollback()`
     can wait up to the busy timeout while another handle writes to one of the
     files.
+    Closing the handle without a rollback undoes such a commit too, and can wait
+    as long. If the disk still fails then, or the process ends before it, look
+    after the next open whether the commit is there.
     A commit that changed nothing can be tried again: with a deferred foreign
     key that is not satisfied, or while a write still has rows to return.
   - Only a transaction that you started waits for your rollback. After a Zova
