@@ -319,3 +319,8 @@ fn argumentOrEmpty(value: ?*c.sqlite3_value) []const u8 {
     const text = c.sqlite3_value_text(value) orelse return "";
     return text[0..@intCast(c.sqlite3_value_bytes(value))];
 }
+
+// zig/panics-on-windows (#938)
+fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!void {
+    cwd.setTimestamps(io(), to, .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
+}

@@ -311,7 +311,10 @@ pub const PrivateFiles = struct {
         defer source.close(io());
         const stat = source.stat(io()) catch return error.Io;
         cwd.copyFile(from, cwd, to, io(), .{ .permissions = .default_file }) catch return error.Io;
-        cwd.setTimestamps(io(), to, .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
+        // `Dir.setTimestamps` panics on Windows: the standard library has none.
+        const copy = cwd.openFile(io(), to, .{ .mode = .read_write }) catch return error.Io;
+        defer copy.close(io());
+        copy.setTimestamps(io(), .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
     }
 
     fn same(one: ?cwal.FileId, other: ?cwal.FileId) bool {

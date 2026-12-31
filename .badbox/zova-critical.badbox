@@ -987,6 +987,21 @@ rule zig/argument-text-unasked for zig {
   }
 }
 
+# #938: on Windows the standard library has no code for these calls, only a
+# panic, and cross-compiling does not show it.
+rule zig/panics-on-windows for zig {
+  summary "A file's times, permissions or owner are set through its path"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwd(\\(\\))?|dir)\\.(setTimestamps|setFilePermissions|setPermissions|setFileOwner)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It panics on Windows; open the file and set it there"
+    evidence "calls without code for Windows"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1437,6 +1452,14 @@ test zig/argument-text-unasked "reports an argument whose missing text is empty"
   expect findings 1
 }
 test zig/argument-text-unasked "accepts one that looks whether it is NULL" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/panics-on-windows "reports a time that is set through the path" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/panics-on-windows "accepts one that is set through the open file" {
   input "fixtures/good.zig"
   expect findings 0
 }

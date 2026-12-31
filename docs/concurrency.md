@@ -1687,8 +1687,9 @@ database is written only through its own worker connection.
   has opened and closed the database. This also holds for `zova check`, `info`,
   `stats` and `doctor`. `zova salvage` changes no file of a database that no
   other program has open, unless it is a replication standby: it works on
-  copies of the files beside the database files. Never delete a `-wal` file that stayed, and
-  never copy `app.zova` without it: its commits would be missing.
+  copies of the files beside the database files. Never delete a `-wal` file
+  that stayed, and never copy `app.zova` without it: its commits would be
+  missing.
 - **Read-only handles need the directory to be writable,** or the `-wal` and
   `-shm` files to exist already, because every handle uses the shared `-shm`
   file. On a CWAL set a reader also writes its coordination files, so in a
