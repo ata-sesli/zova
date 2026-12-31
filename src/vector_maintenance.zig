@@ -189,7 +189,7 @@ pub fn read(db: *sqlite.Database, prefix: []const u8, r: *const api.VectorChange
     }
     var page: api.VectorChangesPage = .{ .view = state.view, .next_revision = after };
     {
-        var stmt = try prepare(db, &buffer, "select j.revision,j.vector_id,v.vector_id is not null,v.\"values\" from {s}_zova_vector_changes j left join {s}_zova_vectors v on v.collection_key=j.collection_key and v.vector_id=j.vector_id where j.collection_key=?1 and j.revision>?2 order by j.revision limit ?3", .{ prefix, prefix });
+        var stmt = try prepare(db, &buffer, "select j.revision,j.vector_id,v.vector_id is not null,v.\"values\" from {s}_zova_vector_changes j left join {s}_zova_vectors v on v.collection_key=j.collection_key and v.vector_id=j.vector_id where j.collection_key=+?1 and j.revision>?2 order by j.revision limit +?3", .{ prefix, prefix });
         defer stmt.deinit();
         try stmt.bindInt64(1, state.key);
         try stmt.bindInt64(2, after);

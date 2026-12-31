@@ -10,6 +10,10 @@ test "replicated_prepare_reenable_tests suite" {
     _ = @import("replicated_prepare_reenable_tests.zig");
 }
 
+test "replicated_prepare_new_store_tests suite" {
+    _ = @import("replicated_prepare_new_store_tests.zig");
+}
+
 test "replicated_prepare_process_tests suite" {
     _ = @import("replicated_prepare_process_tests.zig");
 }

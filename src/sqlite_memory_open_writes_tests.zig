@@ -60,13 +60,13 @@ const Fixture = struct {
         self.* = .{ .main = files.main, .place = files.place, .db = if (memory_only) try Database.createMemory() else try Database.open(files.main) };
         errdefer self.db.deinit();
         if (memory_only) return self.createTables();
-        try self.run("delete from a; delete from @b; delete from @h; delete from @log");
+        try self.run("delete from a; delete from @b; delete from @h; delete from @log; delete from @s");
     }
 
     fn createTables(self: *Fixture) !void {
         try self.db.exec("create table a(id integer primary key)");
         try self.db.exec("create trigger ta after insert on a begin select zova_notify('rows', new.id); end");
-        try self.run("create table @b(id integer primary key); create trigger @tb after insert on b begin select zova_notify('rows', 100 + new.id); end; create table @h(id integer primary key, r); create table @log(x); create trigger @th after insert on h begin insert into log values (new.id); end");
+        try self.run("create table @b(id integer primary key); create trigger @tb after insert on b begin select zova_notify('rows', 100 + new.id); end; create table @h(id integer primary key, r); create table @log(x); create table @s(id integer primary key) strict, without rowid; create trigger @th after insert on h begin insert into log values (new.id); end");
         try self.db.exec("create table big(x); with recursive n(i) as (values(1) union all select i + 1 from n where i < 50) insert into big select zeroblob(3000) from n");
     }
 
@@ -83,7 +83,7 @@ const Fixture = struct {
     }
 
     /// `@` is the schema of the store's tables.
-    fn sql(self: *Fixture, text: []const u8, buffer: *[400]u8) [:0]const u8 {
+    fn sql(self: *Fixture, text: []const u8, buffer: *[600]u8) [:0]const u8 {
         var out = std.Io.Writer.fixed(buffer);
         for (text) |byte| if (byte == '@') out.writeAll(if (self.place == .store) "vector_store." else "") catch unreachable else out.writeByte(byte) catch unreachable;
         out.writeByte(0) catch unreachable;
@@ -91,7 +91,7 @@ const Fixture = struct {
     }
 
     fn run(self: *Fixture, text: []const u8) !void {
-        var buffer: [400]u8 = undefined;
+        var buffer: [600]u8 = undefined;
         try self.db.sqlite_db.exec(self.sql(text, &buffer));
     }
 
@@ -99,7 +99,7 @@ const Fixture = struct {
     fn has(self: *Fixture, table: []const u8, id: i64) !bool {
         const db = try self.saved();
         var text: [100]u8 = undefined;
-        var buffer: [400]u8 = undefined;
+        var buffer: [600]u8 = undefined;
         var statement = try db.prepare(self.sql(try std.fmt.bufPrint(&text, "select count(*) from {s} where id = {d}", .{ table, id }), &buffer));
         defer statement.finalize() catch {};
         try testing.expectEqual(.row, try statement.step());
@@ -115,7 +115,7 @@ fn messagesMatch(f: *Fixture, sub: *zova.NotificationSubscription) !bool {
         sent[try std.fmt.parseInt(usize, note.payload, 10)] += 1;
     }
     const db = try f.saved();
-    var buffer: [400]u8 = undefined;
+    var buffer: [600]u8 = undefined;
     var saved = try db.prepare(f.sql("select id from a union all select 100 + id from @b", &buffer));
     defer saved.finalize() catch {};
     while (try saved.step() == .row) sent[@intCast(saved.columnInt64(0))] ^= 1;
@@ -206,7 +206,7 @@ fn besideTwoWrites(files: *const Files, how: Transaction, event: Event, second_f
         try db.exec("insert into a values (5)");
         try db.savepoint("i");
     }
-    var buffer: [400]u8 = undefined;
+    var buffer: [600]u8 = undefined;
     var writes = [2]sqlite.Statement{
         try db.prepare("insert into a values (10), (11) returning id"),
         try db.prepare(f.sql("insert into @b values (20), (21) returning id", &buffer)),
@@ -302,6 +302,71 @@ test "a failed allocation beside two open writes in a file and a store, after a 
     try besideTwoWritesIn(.store, &.{.savepoint});
 }
 
+/// Allocation `at` of a query fails, which takes the open write with it. Then a
+/// column of the write's row is read, whose allocation `column_at` fails.
+fn thenReadsColumn(files: *const Files, how: Transaction, reset: bool, at: usize, column_at: usize) !struct { reached: bool, column_reached: bool, right: bool } {
+    var f: Fixture = undefined;
+    try f.init(files);
+    defer f.deinit();
+    const db = &f.db;
+    if (how == .begin) try db.begin();
+    var write = try db.prepare("insert into a values (10), (11), (12) returning id");
+    try testing.expectEqual(.row, try write.step());
+
+    memory.fail(at, .one);
+    const query: anyerror!void = db.exec("select sum(length(x)) from big");
+    const reached = memory.count >= at;
+    memory.fail(column_at, .one);
+    // A number that is read as text needs memory.
+    const text = write.columnText(0);
+    const column_reached = column_at != 0 and memory.count >= column_at;
+    const read = std.mem.eql(u8, text, "10");
+    memory.fail(0, .one);
+    const ended: anyerror!void = if (reset) write.finalize() else end(&write);
+    const committed: anyerror!void = if (how == .begin) db.commit() else {};
+    if (!good(committed)) db.rollback() catch {};
+    try db.exec("insert into a values (41)");
+
+    var right = read != column_reached;
+    if (try f.has("a", 10) != (good(ended) and good(committed)) or try f.has("a", 10) != try f.has("a", 12)) right = false;
+    if (good(query) and !column_reached and !good(ended)) right = false;
+    if (how == .begin and !good(ended) and good(committed)) right = false;
+    if (!try f.has("a", 41)) right = false;
+    if (!right) std.debug.print("{t}, {t}, reset {}, allocation {d}, the column's {d}: the query {any}, the column '{s}', the write {any}, commit {any}\n", .{ f.place, how, reset, at, column_at, query, if (read) "10" else "", ended, committed });
+    return .{ .reached = reached, .column_reached = column_reached, .right = right };
+}
+
+test "#935: a write that lost its rows says so after a column of its row was read" {
+    try memory.install();
+    var wrong: usize = 0;
+    var all: usize = 0;
+    var without_memory: usize = 0;
+    for (std.enums.values(Place)) |place| {
+        if (place != .memory and !cwal_set.available) continue;
+        var files: Files = undefined;
+        try files.init(place);
+        defer files.deinit();
+        for ([_]Transaction{ .none, .begin }) |how| for ([_]bool{ false, true }) |reset| {
+            var at: usize = 1;
+            while (true) : (at += 1) {
+                var column_at: usize = 0;
+                const reached = while (true) : (column_at += 1) {
+                    const found = try thenReadsColumn(&files, how, reset, at, column_at);
+                    all += 1;
+                    if (!found.right) wrong += 1;
+                    if (found.column_reached) without_memory += 1;
+                    if (column_at > 0 and !found.column_reached) break found.reached;
+                };
+                if (!reached) break;
+            }
+            try testing.expect(at > 1);
+        };
+    }
+    std.debug.print("{d} of {d} are wrong; the column had no memory in {d}\n", .{ wrong, all, without_memory });
+    try testing.expect(without_memory > 0);
+    try testing.expectEqual(0, wrong);
+}
+
 const reading = struct {
     var db: *Database = undefined;
     var calls: usize = 0;
@@ -321,14 +386,33 @@ const reading = struct {
     }
 };
 
-/// The function of a write hides that its own query ran out of memory.
-fn inFunction(files: *const Files, transaction: bool, trigger: bool, at: usize) !Found {
+/// The table that a write changes.
+const Target = enum {
+    plain,
+    trigger,
+    strict,
+
+    fn name(self: Target) []const u8 {
+        return switch (self) {
+            .plain => "@b",
+            .trigger => "@h",
+            .strict => "@s",
+        };
+    }
+};
+
+fn ignoreRow(_: ?*anyopaque, _: c_int, _: [*c]const u8, _: [*c]const u8, _: c.sqlite3_int64) callconv(.c) void {}
+
+/// The function of a write hides that its own query ran out of memory. With an
+/// update hook, as change tracking has, SQLite looks at more of a statement.
+fn inFunction(files: *const Files, transaction: bool, target: Target, hook: bool, at: usize) !Found {
     var f: Fixture = undefined;
     try f.init(files);
     defer f.deinit();
     const db = &f.db;
     const place = f.place;
     if (c.sqlite3_create_function_v2(db.sqlite_db.handle, "f", 0, c.SQLITE_UTF8, null, reading.call, null, null, null) != c.SQLITE_OK) return error.SqliteError;
+    if (hook) _ = c.sqlite3_update_hook(db.sqlite_db.handle, ignoreRow, null);
     reading.db = db;
     reading.calls = 0;
     reading.at = at;
@@ -336,22 +420,27 @@ fn inFunction(files: *const Files, transaction: bool, trigger: bool, at: usize) 
         try db.begin();
         try db.exec("insert into a values (5)");
     }
-    const result = f.run(if (trigger) "insert into @h values (10, 1), (11, f()), (12, 1)" else "insert into @b values (10), (11 * f()), (12)");
+    const result = f.run(switch (target) {
+        .plain => "insert into @b values (10), (11 * f()), (12)",
+        .trigger => "insert into @h values (10, 1), (11, f()), (12, 1)",
+        .strict => "insert into @s values (10 * f()), (11), (12)",
+    });
     const alone = place == .memory and transaction and c.sqlite3_get_autocommit(db.sqlite_db.handle) != 0;
     const next: anyerror!void = db.exec("insert into a values (40)");
     const committed: anyerror!void = if (transaction) db.commit() else {};
     if (!good(committed)) db.rollback() catch {};
     try db.exec("insert into a values (41)");
     const all = good(committed);
-    var right = true;
-    for ([_]i64{ 10, 11, 12 }) |id| if (try f.has(if (trigger) "@h" else "@b", id) != (all and good(result))) {
+    // A write that is stopped does not start over.
+    var right = reading.calls == 1;
+    for ([_]i64{ 10, 11, 12 }) |id| if (try f.has(target.name(), id) != (all and good(result))) {
         right = false;
     };
     // In memory it runs by itself after a lost transaction.
     if (try f.has("a", 40) != ((all or alone) and good(next))) right = false;
     if (transaction and try f.has("a", 5) != all) right = false;
     if (!try f.has("a", 41)) right = false;
-    if (!right) std.debug.print("{t}, in a transaction {}, trigger {}, allocation {d}: the query {any}, the write {any}, the next {any}, commit {any}\n", .{ place, transaction, trigger, at, reading.result, result, next, committed });
+    if (!right) std.debug.print("{t}, in a transaction {}, {t}, with a hook {}, allocation {d}: {d} calls, the query {any}, the write {any}, the next {any}, commit {any}\n", .{ place, transaction, target, hook, at, reading.calls, reading.result, result, next, committed });
     return .{ .reached = reading.reached, .right = right };
 }
 
@@ -364,10 +453,10 @@ test "#859: a write whose function hides a query without memory is saved, or say
         var files: Files = undefined;
         try files.init(place);
         defer files.deinit();
-        for ([_]bool{ false, true }) |transaction| for ([_]bool{ false, true }) |trigger| {
+        for ([_]bool{ false, true }) |transaction| for (std.enums.values(Target)) |target| for ([_]bool{ false, true }) |hook| {
             var at: usize = 1;
             while (true) : (at += 1) {
-                const found = try inFunction(&files, transaction, trigger, at);
+                const found = try inFunction(&files, transaction, target, hook, at);
                 if (!found.reached) break;
                 all += 1;
                 if (!found.right) wrong += 1;

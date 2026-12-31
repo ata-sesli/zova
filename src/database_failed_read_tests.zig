@@ -2,8 +2,8 @@
 //! about what a file holds: recovery must not take the file for one that lacks
 //! a commit (#900), nor a prepared transaction it for another store (#890).
 //! And a call on a prepared transaction that failed can be repeated on the
-//! same handle (#889). Built with CWAL's test hooks (build.zig:
-//! test-cwal-membership).
+//! same handle (#889). A full-text table reads its counters again (#863).
+//! Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,7 +15,8 @@ const test_child = @import("test_child.zig");
 const node_state = @import("cwal/node_state.zig");
 const replication = @import("replication.zig");
 const standby_tests = @import("replication_standby_tests.zig");
-const c = @import("sqlite.zig").c;
+const sqlite = @import("sqlite.zig");
+const c = sqlite.c;
 
 const testing = std.testing;
 const Database = zova.Database;
@@ -52,6 +53,19 @@ pub fn install() !void {
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_MALLOC, &wrapped));
     try testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_LOOKASIDE, @as(c_int, 0), @as(c_int, 0)));
     installed = true;
+}
+
+/// SQLite's allocation number `at` from now on fails, and no other.
+pub fn failAllocation(at: usize) void {
+    mem_seen = 0;
+    mem_at = at;
+    mem_on = true;
+}
+
+/// Ends that. Returns how many allocations there were.
+pub fn endFailure() usize {
+    mem_on = false;
+    return mem_seen;
 }
 
 /// Child: commits a row in main and in the store, and dies with the set open.
@@ -338,7 +352,8 @@ test "#915 a store that is no database, and may only be read, loses no commit" {
     for ([_]?usize{ null, 19, 20 }) |cut| {
         errdefer std.debug.print("#915 cut to {?d} bytes\n", .{cut});
         try openDamaged(&set, cut);
-        cwal.fault.mutate = "not-a-database-no-marker";
+        // Without the other rule, that a refused open drops no commit (#930).
+        cwal.fault.mutate = "not-a-database-no-marker,cut-each-pass";
         defer cwal.fault.mutate = "";
         try testing.expectError(error.CommitLost, openDamaged(&set, cut));
     }
@@ -587,4 +602,190 @@ test "#914 mutation unread-newest-none: the marker that could not be read is los
     cwal.fault.mutate = "unread-newest-none";
     defer cwal.fault.mutate = "";
     try testing.expectError(error.MarkerLost, promoteUnreadAll(.memory));
+}
+
+// ---- a full-text table whose first read fails
+
+/// Whether an insert into a full-text table that fails at read `at` lets the
+/// next insert on the handle save a right index. Null after the last read.
+fn countersAfter(tag: []const u8, documents: bool, at: usize) !?bool {
+    var dir = membership.Dir.init();
+    defer dir.deinit();
+    const main = try dir.path("main.zova");
+    var other = try Database.create(main);
+    defer other.deinit();
+    try other.exec("create virtual table ft using fts5(x)");
+    if (documents) try other.exec("with recursive n(i) as (values(100) union all select i + 1 from n where i < 299) insert into ft(rowid, x) select i, 'a b' || i from n");
+    if (std.mem.eql(u8, tag, "read-db")) {
+        // The last handle that closes moves everything into the file.
+        other.deinit();
+        other = try Database.open(main);
+    }
+    var db = try Database.open(main);
+    defer db.deinit();
+    cwal.fault.fail_seen = 0;
+    cwal.fault.fail_at = at;
+    cwal.fault.fail_tag = tag;
+    const failed = db.exec("insert into ft(rowid, x) values (9, 'a')");
+    cwal.fault.fail_tag = null;
+    cwal.fault.fail_at = 0;
+    if (cwal.fault.fail_seen < at) return null;
+    if (failed) |_| {} else |err| {
+        try testing.expectEqual(error.SqliteError, err);
+        try db.exec("insert into ft(rowid, x) values (20, 'b')");
+    }
+    var check = try other.prepare("pragma integrity_check");
+    defer check.deinit();
+    try testing.expect(try check.step() == .row);
+    return std.mem.eql(u8, check.columnText(0), "ok");
+}
+
+test "#863 a full-text table counts right after a failed read" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "read-db", "read-wal" }) |tag| for ([_]bool{ false, true }) |documents| {
+        var at: usize = 1;
+        while (try countersAfter(tag, documents, at)) |right| : (at += 1) {
+            errdefer std.debug.print("^ {s} {d}, documents {}\n", .{ tag, at, documents });
+            try testing.expect(right);
+        }
+        // Something was made to fail.
+        try testing.expect(at > 1);
+    };
+}
+
+// ---- a schema change that failed while a statement is open (#924)
+
+/// What is open when the schema change fails.
+const Beside = enum {
+    query,
+    query_in_transaction,
+    returning,
+    returning_in_transaction,
+
+    fn inTransaction(self: Beside) bool {
+        return self == .query_in_transaction or self == .returning_in_transaction;
+    }
+
+    fn sql(self: Beside) [:0]const u8 {
+        return switch (self) {
+            .query, .query_in_transaction => "select x from p order by x",
+            .returning, .returning_in_transaction => "insert into p values (8), (9) returning x",
+        };
+    }
+};
+
+const Where = enum { memory, file, stores };
+
+fn newBeside(dir: *membership.Dir, where: Where) !Database {
+    var db = switch (where) {
+        .memory => try Database.create(":memory:"),
+        .file => try Database.create(try dir.path("main.zova")),
+        .stores => try Database.open(try newSet(dir)),
+    };
+    errdefer db.deinit();
+    try db.exec("create table a(id integer primary key, r); insert into a values (1, 1), (2, 1)");
+    try db.exec("create table p(x); insert into p values (1), (2)");
+    return db;
+}
+
+/// Reads, writes and changes the schema on `db`, beside the open statement.
+fn everythingWorks(db: *Database, way: Beside) !void {
+    try testing.expectEqual(2, try count(db, "a"));
+    try testing.expectError(error.SqliteError, db.exec("select undone from a"));
+    // Two columns: the undone change is not in the way.
+    try db.exec("insert into a values (3, 1)");
+    try db.exec("create table later(y); insert into later values (1)");
+    try testing.expectEqual(1, try count(db, "later"));
+    // A transaction cannot commit beside an open write.
+    if (way == .query) try db.begin();
+    try db.exec("insert into a values (4, 1)");
+    if (way == .query) try db.commit();
+    try testing.expectEqual(4, try count(db, "a"));
+}
+
+/// The open statement goes on, and everything that was written is saved.
+fn endBeside(db: *Database, open: *sqlite.Statement, way: Beside, more: usize) !void {
+    var left: usize = 0;
+    while (try open.step() == .row) left += 1;
+    try testing.expectEqual(more, left);
+    if (way.inTransaction()) try db.commit();
+    try testing.expectEqual(4, try count(db, "a"));
+    try testing.expectEqual(1, try count(db, "later"));
+    try db.exec("drop table later; drop table a");
+}
+
+test "#924 a refused schema change beside an open statement leaves the handle usable" {
+    const refused = [_][:0]const u8{
+        "alter table a add column undone check (undone > 5) default 1",
+        "create virtual table undone using fts5(x, y = z)",
+        "create virtual table undone using rtree(x)",
+        "create unique index undone on a(r)",
+        "create table undone as select abs(-9223372036854775807 - r) as x from a",
+        "create table t9(x); create table a(x)",
+    };
+    for (std.enums.values(Where)) |where| for (std.enums.values(Beside)) |way| for (refused, 0..) |sql, i| {
+        if (where == .stores and !cwal_set.available) continue;
+        errdefer std.debug.print("^ {t} {t} {s}\n", .{ where, way, sql });
+        var dir = membership.Dir.init();
+        defer dir.deinit();
+        var db = try newBeside(&dir, where);
+        defer db.deinit();
+        if (way.inTransaction()) try db.begin();
+        var open = try db.prepare(way.sql());
+        defer open.deinit();
+        try testing.expect(try open.step() == .row);
+        // More than once: each leaves tables behind that a statement may use.
+        for (0..if (i == refused.len - 1) 1 else 3) |_| try testing.expect(std.meta.isError(db.exec(sql)));
+        try everythingWorks(&db, way);
+        try endBeside(&db, &open, way, 1);
+    };
+}
+
+test "#924 a schema change that is rolled back, then a failed read of the schema, beside an open statement" {
+    try install();
+    const undone = [_][:0]const u8{
+        "savepoint s; create table undone(x); rollback to s; release s",
+        "savepoint s; create index undone on a(r); rollback to s; release s",
+        "savepoint s; alter table a add column undone; rollback to s; release s",
+    };
+    var failures: usize = 0;
+    for ([_]Where{ .memory, .file }) |where| for (std.enums.values(Beside)) |way| for (undone) |sql| {
+        if (where == .file and !cwal_set.available) continue;
+        var dir = membership.Dir.init();
+        defer dir.deinit();
+        var db = try newBeside(&dir, where);
+        defer db.deinit();
+        var at: usize = 1;
+        while (true) : (at += 1) {
+            var part: []const u8 = "start";
+            errdefer std.debug.print("^ {t} {t} {s} {d}: {s}: {s}\n", .{ where, way, sql, at, part, db.errorMessage() });
+            if (way.inTransaction()) try db.begin();
+            var open = try db.prepare(way.sql());
+            defer open.deinit();
+            try testing.expect(try open.step() == .row);
+            db.exec(sql) catch {};
+            mem_seen = 0;
+            mem_at = at;
+            mem_on = true;
+            part = "count";
+            const failed = count(&db, "a");
+            mem_on = false;
+            const reached = mem_seen >= at;
+            if (failed) |_| {} else |_| {
+                failures += 1;
+                // Low memory may roll the transaction back. Never damage.
+                if (count(&db, "a")) |n| {
+                    try testing.expectEqual(2, n);
+                } else |err| try testing.expectEqual(error.Conflict, err);
+            }
+            open.reset() catch {};
+            part = "rollback";
+            // In memory nothing remembers that low memory ended it.
+            if (way.inTransaction()) db.rollback() catch |err| if (where != .memory) return err;
+            part = "count after it";
+            try testing.expectEqual(2, try count(&db, "a"));
+            if (!reached) break;
+        }
+    };
+    try testing.expect(failures > 0);
 }

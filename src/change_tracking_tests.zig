@@ -131,6 +131,25 @@ test "a tracked table logs each changed key once per revision and consumers page
     try testing.expectEqual(@as(i64, 3), try m.int("select rev from _zova_ct_state", .{}));
 }
 
+test "reading and acknowledging changes prepares no statement twice (#924)" {
+    var m = try Conn.memory("create table t(id integer primary key, v text);");
+    defer m.deinit();
+    const id = try m.tracker.track("t", .{ .keys = 100, .bytes = 100_000 });
+    try testing.expectEqual(1, id);
+    var again: test_support.PreparedAgain = .{};
+    again.install(m.db);
+    defer again.remove(m.db);
+    _ = try m.tracker.register(id, "c1", .{}, 0);
+    try m.db.exec("insert into t values (1, 'a'), (2, 'b'), (3, 'c')");
+    var keys: std.ArrayList(i64) = .empty;
+    defer keys.deinit(testing.allocator);
+    const head = try m.drain(id, "c1", &keys);
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 3 }, keys.items);
+    try m.tracker.ack(id, "c1", head, 1);
+    try testing.expectEqual(0, try m.int("select count(*) from _zova_ct_log_{d}", .{id}));
+    try again.expectNone();
+}
+
 fn ackBeyondHead(mutation: tracking.Mutation) !bool {
     var m = try Conn.memory("create table t(id integer primary key, v text);");
     defer m.deinit();

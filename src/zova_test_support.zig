@@ -7,6 +7,34 @@ const object = @import("object.zig");
 const sqlite = @import("sqlite.zig");
 const vector = @import("vector.zig");
 
+/// Counts the statements on Zova's tables that SQLite had to prepare a second
+/// time, for example because it estimates the rows again for a bound value.
+pub const PreparedAgain = struct {
+    count: usize = 0,
+
+    pub fn install(self: *PreparedAgain, db: *sqlite.Database) void {
+        _ = sqlite.c.sqlite3_trace_v2(db.handle, sqlite.c.SQLITE_TRACE_PROFILE, callback, self);
+    }
+
+    pub fn remove(_: *PreparedAgain, db: *sqlite.Database) void {
+        _ = sqlite.c.sqlite3_trace_v2(db.handle, 0, null, null);
+    }
+
+    pub fn expectNone(self: *const PreparedAgain) !void {
+        try std.testing.expectEqual(0, self.count);
+    }
+
+    fn callback(_: c_uint, context: ?*anyopaque, statement: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+        const self: *PreparedAgain = @ptrCast(@alignCast(context.?));
+        const handle: *sqlite.c.sqlite3_stmt = @ptrCast(@alignCast(statement.?));
+        if (sqlite.c.sqlite3_stmt_status(handle, sqlite.c.SQLITE_STMTSTATUS_REPREPARE, 1) == 0) return 0;
+        const sql = std.mem.span(sqlite.c.sqlite3_sql(handle) orelse return 0);
+        if (std.mem.indexOf(u8, sql, "_zova_") == null) return 0;
+        self.count += 1;
+        return 0;
+    }
+};
+
 const plain_members_max = 1 + @import("database/types.zig").max_bound_store_slot;
 
 /// The members of a closed set, attached to one plain SQLite connection.
@@ -75,6 +103,8 @@ pub const PlainState = enum {
 /// Turn the closed CWAL set at `main` into the plain-WAL set that Zova 1.6
 /// and 2.0.0-alpha.1 made, which this release only migrates (#687).
 pub fn testingMakePlain(main: [:0]const u8, state: PlainState) !void {
+    // The set was closed just now.
+    try testingNextFileTime();
     var set: PlainSet = undefined;
     try set.open(main);
     defer set.db.deinit();

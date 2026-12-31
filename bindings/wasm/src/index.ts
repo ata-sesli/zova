@@ -790,7 +790,7 @@ export const packageVersion = "2.0.0-alpha.4";
 /** The storage format this package creates. */
 export const formatVersion = "16";
 /** The bundled SQLite version. */
-export const sqliteVersion = "3.53.4";
+export const sqliteVersion = "3.55.0";
 
 let abi: Promise<{ major: number; minor: number; patch: number; version: string }> | undefined;
 function abiInfo() {

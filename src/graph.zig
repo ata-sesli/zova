@@ -706,6 +706,11 @@ pub const Database = struct {
         );
     }
 
+    /// `+?` below, and in other statements that are prepared once and bound
+    /// often: with a plain `?` SQLite prepares the statement a second time to
+    /// estimate the rows again, at every new `limit`, and when a compared key
+    /// changes to or from 0 or 1. The first graph of a database has the key 1
+    /// (#924). The query plan is the same.
     fn prepareSchema(self: *Database, comptime sql_template: []const u8) Error!sqlite.Statement {
         var sql_buffer: [4096]u8 = undefined;
         return try self.sqlite_db.prepare(try statement_cache.formatSchema(sql_template, self.storage_schema.prefix(), &sql_buffer));
@@ -1384,7 +1389,7 @@ pub const Database = struct {
         var stmt = try self.prepareSchema(
             \\insert into {s}_zova_graph_nodes
             \\  (graph_key, node_id, kind, target_type, target_namespace, target_ref, created_order)
-            \\values (?, ?, ?, ?, ?, ?, coalesce((select max(created_order) + 1 from {s}_zova_graph_nodes where graph_key = ?), 1))
+            \\values (?, ?, ?, ?, ?, ?, coalesce((select max(created_order) + 1 from {s}_zova_graph_nodes where graph_key = +?), 1))
             \\on conflict(graph_key, node_id) do update set
             \\  kind = excluded.kind,
             \\  target_type = excluded.target_type,
@@ -1448,7 +1453,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_nodes
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1518,7 +1523,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_nodes
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1710,7 +1715,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_edges
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -1824,7 +1829,7 @@ pub const Database = struct {
         var next_order_stmt = try self.prepareSchema(
             \\select coalesce(max(created_order), 0) + 1
             \\from {s}_zova_graph_edges
-            \\where graph_key = ?
+            \\where graph_key = +?
         );
         defer next_order_stmt.deinit();
         var next_orders: std.AutoHashMap(i64, i64) = .init(std.heap.c_allocator);
@@ -2177,36 +2182,36 @@ pub const Database = struct {
                     \\select /* zova_trace:graph_adjacency */ n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key=e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
                     \\order by e.created_order, e.to_node_key
-                    \\limit ?3
+                    \\limit +?3
                 )
             else
                 try self.acquire(.graph_neighbors_out_typed,
                     \\select /* zova_trace:graph_adjacency */ n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key=e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
                     \\order by e.created_order, e.to_node_key
-                    \\limit ?4
+                    \\limit +?4
                 ),
             .incoming => if (options.edge_type == null)
                 try self.acquire(.graph_neighbors_in,
                     \\select /* zova_trace:graph_adjacency */ n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key=e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
                     \\order by e.created_order, e.from_node_key
-                    \\limit ?3
+                    \\limit +?3
                 )
             else
                 try self.acquire(.graph_neighbors_in_typed,
                     \\select /* zova_trace:graph_adjacency */ n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key=e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
                     \\order by e.created_order, e.from_node_key
-                    \\limit ?4
+                    \\limit +?4
                 ),
         };
         defer lease.release();
@@ -2256,29 +2261,29 @@ pub const Database = struct {
                 try self.prepareSchema(
                     \\select e.edge_key,n.node_key,n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.node_key=e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
-                    \\order by e.created_order,n.node_id collate binary,n.node_key limit ?3
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\order by e.created_order,n.node_id collate binary,n.node_key limit +?3
                 )
             else
                 try self.prepareSchema(
                     \\select e.edge_key,n.node_key,n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.node_key=e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
-                    \\order by e.created_order,n.node_id collate binary,n.node_key limit ?4
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
+                    \\order by e.created_order,n.node_id collate binary,n.node_key limit +?4
                 ),
             .incoming => if (options.edge_type == null)
                 try self.prepareSchema(
                     \\select e.edge_key,n.node_key,n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.node_key=e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
-                    \\order by e.created_order,n.node_id collate binary,n.node_key limit ?3
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\order by e.created_order,n.node_id collate binary,n.node_key limit +?3
                 )
             else
                 try self.prepareSchema(
                     \\select e.edge_key,n.node_key,n.node_id,n.kind,e.edge_type_key
                     \\from {s}_zova_graph_edges e join {s}_zova_graph_nodes n on n.node_key=e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
-                    \\order by e.created_order,n.node_id collate binary,n.node_key limit ?4
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
+                    \\order by e.created_order,n.node_id collate binary,n.node_key limit +?4
                 ),
         };
         defer stmt.deinit();
@@ -2325,7 +2330,7 @@ pub const Database = struct {
         var stmt = try self.prepareSchema(
             \\select batch.rowid-1,n.node_key,n.node_id,n.kind,n.created_order
             \\from carray(?2) batch
-            \\left join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=batch.value
+            \\left join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=batch.value
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, graph_key);
@@ -2368,7 +2373,7 @@ pub const Database = struct {
         var stmt = try self.prepareSchema(
             \\select batch.rowid-1,e.edge_key,e.from_node_key,e.edge_type_key,e.to_node_key,e.created_order
             \\from carray(?2) batch
-            \\left join {s}_zova_graph_edges e on e.graph_key=?1 and e.edge_key=batch.value
+            \\left join {s}_zova_graph_edges e on e.graph_key=+?1 and e.edge_key=batch.value
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, graph_key);
@@ -2407,7 +2412,7 @@ pub const Database = struct {
         var stmt = try self.prepareSchema(
             \\select batch.rowid-1,e.edge_key,e.payload
             \\from carray(?2) batch
-            \\left join {s}_zova_graph_edges e on e.graph_key=?1 and e.edge_key=batch.value
+            \\left join {s}_zova_graph_edges e on e.graph_key=+?1 and e.edge_key=batch.value
         );
         defer stmt.deinit();
         try stmt.bindInt64(1, graph_key);
@@ -2441,7 +2446,7 @@ pub const Database = struct {
         var validate = try self.prepareSchema(
             \\select count(*)
             \\from temp._zova_graph_edge_payload_replace_keys batch
-            \\join {s}_zova_graph_edges e on e.graph_key=?1 and e.edge_key=batch.row_key
+            \\join {s}_zova_graph_edges e on e.graph_key=+?1 and e.edge_key=batch.row_key
         );
         defer validate.deinit();
         try validate.bindInt64(1, graph_key);
@@ -2487,22 +2492,22 @@ pub const Database = struct {
             .outgoing => if (options.edge_type != null)
                 try self.acquire(.graph_degree_out_typed,
                     \\select /* zova_trace:graph_adjacency */ count(*) from {s}_zova_graph_edges e
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
                 )
             else
                 try self.acquire(.graph_degree_out,
                     \\select /* zova_trace:graph_adjacency */ count(*) from {s}_zova_graph_edges e
-                    \\where e.graph_key=?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\where e.graph_key=+?1 and e.from_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
                 ),
             .incoming => if (options.edge_type != null)
                 try self.acquire(.graph_degree_in_typed,
                     \\select /* zova_trace:graph_adjacency */ count(*) from {s}_zova_graph_edges e
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2) and e.edge_type_key=+?3
                 )
             else
                 try self.acquire(.graph_degree_in,
                     \\select /* zova_trace:graph_adjacency */ count(*) from {s}_zova_graph_edges e
-                    \\where e.graph_key=?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
+                    \\where e.graph_key=+?1 and e.to_node_key=(select /* zova_trace:graph_node_resolve */ node_key from {s}_zova_graph_nodes where graph_key=?1 and node_id=?2)
                 ),
         };
         defer lease.release();
@@ -2543,28 +2548,28 @@ pub const Database = struct {
                     \\select batch.rowid-1,(select count(e.edge_key) from {s}_zova_graph_edges e
                     \\where e.graph_key=n.graph_key and e.from_node_key=n.node_key)
                     \\from carray(?3) batch
-                    \\cross join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=batch.value
+                    \\cross join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=batch.value
                 )
             else
                 try self.prepareSchema(
                     \\select batch.rowid-1,(select count(e.edge_key) from {s}_zova_graph_edges e
-                    \\where e.graph_key=n.graph_key and e.from_node_key=n.node_key and e.edge_type_key=?2)
+                    \\where e.graph_key=n.graph_key and e.from_node_key=n.node_key and e.edge_type_key=+?2)
                     \\from carray(?3) batch
-                    \\cross join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=batch.value
+                    \\cross join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=batch.value
                 ),
             .incoming => if (edge_type == null)
                 try self.prepareSchema(
                     \\select batch.rowid-1,(select count(e.edge_key) from {s}_zova_graph_edges e
                     \\where e.graph_key=n.graph_key and e.to_node_key=n.node_key)
                     \\from carray(?3) batch
-                    \\cross join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=batch.value
+                    \\cross join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=batch.value
                 )
             else
                 try self.prepareSchema(
                     \\select batch.rowid-1,(select count(e.edge_key) from {s}_zova_graph_edges e
-                    \\where e.graph_key=n.graph_key and e.to_node_key=n.node_key and e.edge_type_key=?2)
+                    \\where e.graph_key=n.graph_key and e.to_node_key=n.node_key and e.edge_type_key=+?2)
                     \\from carray(?3) batch
-                    \\cross join {s}_zova_graph_nodes n on n.graph_key=?1 and n.node_key=batch.value
+                    \\cross join {s}_zova_graph_nodes n on n.graph_key=+?1 and n.node_key=batch.value
                 ),
         };
         defer query.deinit();
@@ -2606,8 +2611,8 @@ pub const Database = struct {
             const query_limit = std.math.add(usize, options.node_limit, 1) catch return error.InvalidArgument;
             var stmt = try self.prepareSchema(
                 \\select node_key,node_id,kind,created_order from {s}_zova_graph_nodes
-                \\where graph_key=?1 and (created_order>?2 or (created_order=?2 and node_key>?3))
-                \\order by created_order,node_key limit ?4
+                \\where graph_key=+?1 and (created_order>?2 or (created_order=+?2 and node_key>?3))
+                \\order by created_order,node_key limit +?4
             );
             defer stmt.deinit();
             try stmt.bindInt64(1, graph_key);
@@ -2626,8 +2631,8 @@ pub const Database = struct {
             const query_limit = std.math.add(usize, options.edge_limit, 1) catch return error.InvalidArgument;
             var stmt = try self.prepareSchema(
                 \\select e.edge_key,e.from_node_key,e.edge_type_key,e.to_node_key,e.created_order from {s}_zova_graph_edges e
-                \\where e.graph_key=?1 and (e.created_order>?2 or (e.created_order=?2 and e.edge_key>?3))
-                \\order by e.created_order,e.edge_key limit ?4
+                \\where e.graph_key=+?1 and (e.created_order>?2 or (e.created_order=+?2 and e.edge_key>?3))
+                \\order by e.created_order,e.edge_key limit +?4
             );
             defer stmt.deinit();
             try stmt.bindInt64(1, graph_key);
@@ -2860,36 +2865,36 @@ pub const Database = struct {
                     \\select n.node_id,n.kind,e.edge_type_key,n.node_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key = e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=?2
+                    \\where e.graph_key=+?1 and e.from_node_key=+?2
                     \\order by e.created_order, e.to_node_key
-                    \\limit ? /* zova_trace:walk_adjacency */
+                    \\limit +? /* zova_trace:walk_adjacency */
                 )
             else
                 try self.prepareSchema(
                     \\select n.node_id,n.kind,e.edge_type_key,n.node_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key = e.to_node_key
-                    \\where e.graph_key=?1 and e.from_node_key=?2 and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.from_node_key=+?2 and e.edge_type_key=+?3
                     \\order by e.created_order, e.to_node_key
-                    \\limit ? /* zova_trace:walk_adjacency */
+                    \\limit +? /* zova_trace:walk_adjacency */
                 ),
             .incoming => if (!filtered)
                 try self.prepareSchema(
                     \\select n.node_id,n.kind,e.edge_type_key,n.node_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key = e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=?2
+                    \\where e.graph_key=+?1 and e.to_node_key=+?2
                     \\order by e.created_order, e.from_node_key
-                    \\limit ? /* zova_trace:walk_adjacency */
+                    \\limit +? /* zova_trace:walk_adjacency */
                 )
             else
                 try self.prepareSchema(
                     \\select n.node_id,n.kind,e.edge_type_key,n.node_key
                     \\from {s}_zova_graph_edges e
                     \\join {s}_zova_graph_nodes n on n.node_key = e.from_node_key
-                    \\where e.graph_key=?1 and e.to_node_key=?2 and e.edge_type_key=?3
+                    \\where e.graph_key=+?1 and e.to_node_key=+?2 and e.edge_type_key=+?3
                     \\order by e.created_order, e.from_node_key
-                    \\limit ? /* zova_trace:walk_adjacency */
+                    \\limit +? /* zova_trace:walk_adjacency */
                 ),
         };
     }

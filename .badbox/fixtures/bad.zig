@@ -259,6 +259,11 @@ fn compactSource(self: *Db) Error!void {
     try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
 }
 
+fn mainChanged(self: *Db, version: u32, has_stores: bool) Error!bool {
+    if (has_stores and try self.dataVersion("main") != version) return true;
+    return false;
+}
+
 fn stepOnce(self: *Statement) c_int {
     return c.sqlite3_step(self.handle);
 }
@@ -296,4 +301,31 @@ fn undoUnsure(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
 
 fn openMember(path: [:0]const u8) Error!c_int {
     return os.open(path, .{}) catch return error.ReplicationNeedsBootstrap;
+}
+
+// zig/raw-prepare (#924)
+fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
+    var statement: ?*c.sqlite3_stmt = null;
+    return c.sqlite3_prepare_v2(db, sql, -1, &statement, null) == c.SQLITE_OK;
+}
+
+fn stepEndStateOnly(self: *Statement, handle: *c.sqlite3, before: Before, frame: *Running) Error!Step {
+    const result = self.stepChecked(frame);
+    if (before.gone(handle)) before.lost(handle);
+    return result;
+}
+
+fn argumentOrEmpty(value: ?*c.sqlite3_value) []const u8 {
+    const text = c.sqlite3_value_text(value) orelse return "";
+    return text[0..@intCast(c.sqlite3_value_bytes(value))];
+}
+
+// zig/panics-on-windows (#938)
+fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!void {
+    cwd.setTimestamps(io(), to, .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
+}
+
+// zig/panics-on-full-disk (#938)
+fn copyBeside(cwd: std.Io.Dir, from: [:0]const u8, to: [:0]const u8) Error!void {
+    cwd.copyFile(from, cwd, to, io(), .{}) catch return error.Io;
 }

@@ -6,6 +6,7 @@ const zova = @import("zova");
 const sqlite = zova.sqlite;
 
 const CommandContext = @import("types.zig").CommandContext;
+const integrity = @import("integrity.zig");
 
 pub const ExitCode = struct {
     pub const ok: u8 = 0;
@@ -40,8 +41,17 @@ pub fn betweenReads(db: *zova.Database) void {
 
 /// Whether nothing is at `path`, or its directory is not there either: a
 /// store that a salvage leaves out for that reason (#630).
+/// Whether salvage leaves out the store at `path`: it has no file, or the
+/// system does not say whether it has one (`isUnknownFile`).
 pub fn isMissingFile(path: []const u8) bool {
-    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch return true;
+    return false;
+}
+
+/// Every call on `path` fails, as on a disk that failed and is still mounted
+/// (#922).
+pub fn isUnknownFile(path: []const u8) bool {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err != error.FileNotFound;
     return false;
 }
 
@@ -307,14 +317,34 @@ fn hasAttachedSchema(db: *zova.Database, comptime schema: []const u8) bool {
     return true;
 }
 
-/// `table`: only that table and its indexes.
+/// `table`: only that table and its indexes. The order of a table that only
+/// the application knows is no failure: `check --deep` reports it.
 fn quickCheckSchema(db: *zova.Database, schema: []const u8, table: ?[]const u8) !void {
-    var stmt = try db.prepare("select quick_check from pragma_quick_check(?1, ?2)");
+    // The pragma takes a table, and stops after 100 findings, or their number.
+    var buffer: [256]u8 = undefined;
+    var stmt = try db.prepare(if (table != null)
+        "select quick_check from pragma_quick_check(?1, ?2)"
+    else
+        try std.fmt.bufPrintSentinel(&buffer, "pragma \"{s}\".quick_check({d})", .{ schema, std.math.maxInt(c_int) }, 0));
     defer stmt.deinit();
-    if (table) |name| try stmt.bindText(1, name);
-    try stmt.bindText(2, schema);
+    if (table) |name| {
+        try stmt.bindText(1, name);
+        try stmt.bindText(2, schema);
+    }
+    var findings: usize = 0;
+    // SQLite repeats the finding for each row of the table.
+    var last: [512]u8 = undefined;
+    var last_len: usize = 0;
     while ((try stmt.step()) == .row) {
-        if (!std.mem.eql(u8, stmt.columnText(0), "ok")) return error.CheckFailed;
+        const finding = stmt.columnText(0);
+        if (std.mem.eql(u8, finding, "ok")) continue;
+        findings += 1;
+        if (table != null and findings == 100) return error.CheckFailed;
+        if (std.mem.eql(u8, finding, last[0..last_len])) continue;
+        const unordered = integrity.keyOrderTable(finding) orelse return error.CheckFailed;
+        if (!try integrity.keyOrderReplaceable(&db.sqlite_db, schema, unordered)) return error.CheckFailed;
+        last_len = if (finding.len <= last.len) finding.len else 0;
+        @memcpy(last[0..last_len], finding[0..last_len]);
     }
 }
 

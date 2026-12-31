@@ -138,9 +138,22 @@ pub fn ensurePathExists(path: []const u8) Error!void {
 /// Whether nothing is at `path`, or its directory is not there either. Not a
 /// file that this process may not read.
 pub fn isMissingPath(path: []const u8) bool {
-    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err| return err == error.FileNotFound;
-    return false;
+    return presence(path) == .absent;
 }
+
+/// `unknown`: the system does not say it. A disk can answer every call with an
+/// error, or this process may not look there. That is no answer for either of
+/// the other two (#922).
+pub const Presence = enum { present, absent, unknown };
+
+pub fn presence(path: []const u8) Presence {
+    std.Io.Dir.cwd().access(defaultIo(), path, .{}) catch |err|
+        return if (err == error.FileNotFound or @import("cwal_set.zig").mutated("unknown-as-absent")) .absent else .unknown;
+    return .present;
+}
+
+/// For the detail of a call that `unknown` ends.
+pub const unknown_advice = "If the disk of that path has failed, unmount it; if this process may not look there, let it; then try again";
 
 /// Whether `path` names nothing at all. A link whose target is missing, which
 /// `isMissingPath` calls missing, is something.

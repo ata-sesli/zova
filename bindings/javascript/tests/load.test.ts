@@ -12,6 +12,6 @@ describe("native binding metadata", () => {
     expect(packageVersion).toBe("2.0.0-alpha.4");
     expect(abiVersion).toBe("2.0.0-alpha.4");
     expect(formatVersion).toBe("16");
-    expect(sqliteVersion).toBe("3.53.4");
+    expect(sqliteVersion).toBe("3.55.0");
   });
 });

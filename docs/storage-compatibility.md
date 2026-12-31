@@ -18,7 +18,7 @@ in another.
 | --- | --- | --- | --- |
 | Package version | Zova release identity across every distribution channel | `src/version.zig` `package_version` | `2.0.0-alpha.4` |
 | C ABI version | Compatibility of the exported C ABI and generated C | `src/version.zig` `abi_version_*` | `2.0.0-alpha.4` (`2.0.0` numeric components) |
-| SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.53.4` |
+| SQLite version | The vendored SQLite amalgamation, and separately SQLite's own file format | `src/version.zig` `sqlite_version` | `3.55.0` |
 | Zova storage format | The layout of a `.zova` database, recorded in `_zova_meta.format_version` | `src/version.zig` `format_version` | `16` |
 
 A SQLite upgrade does not change the Zova storage format and never requires a
@@ -939,6 +939,13 @@ records that state in two places:
   as part of the prepared images, so a commit records it atomically; an
   abort inserts its aborted row on the same member. Ids are never reused,
   even after a row is deleted ("forgotten").
+- An unbind copies the store's rows into main's table, in the commit that takes
+  the store out of the list; a row that main has stays. A bind deletes the rows
+  that the store brings, before the store joins the set. So an id can have more
+  than one row, in a set that alpha.4 or earlier bound a store to as well. While
+  the id is held, the row in the lowest member that the transaction writes
+  decides, or main's; without a hold, the row in the lowest member. A forget
+  deletes them all in one commit.
 - The outcome table follows the marker table's rules: it requires main's
   `commit_protocol` key, must have exactly the definition above, and is
   dropped with the marker tables when CWAL is disabled. A member without it

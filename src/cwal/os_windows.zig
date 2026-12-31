@@ -10,6 +10,7 @@ const std = @import("std");
 const max_path_bytes = @import("path_limit.zig").max_path_bytes;
 const w = std.os.windows;
 const cwal = @import("cwal.zig");
+const private_files = @import("private_files.zig");
 const FileId = cwal.FileId;
 const FileStamp = cwal.FileStamp;
 
@@ -160,7 +161,8 @@ const WidePath = struct {
     buf: [max:0]u16,
 
     fn set(p: *WidePath, path: [*:0]const u8) Error![*:0]const u16 {
-        const bytes = std.mem.span(path);
+        var buf: PathBuf = undefined;
+        const bytes = std.mem.span(try private_files.at(path, &buf));
         // No path has more UTF-16 units than bytes.
         if (bytes.len > max) return error.Io;
         const n = std.unicode.wtf8ToWtf16Le(&p.buf, bytes) catch return error.Io;
@@ -217,6 +219,9 @@ pub const OpenFlags = struct {
 /// Open a file; a child process does not inherit it. Others may read, write
 /// and delete it meanwhile.
 pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
+    if (flags.access != .read and private_files.isDatabase(path)) return error.Io;
+    const private = try private_files.Opening.begin(path, flags.access != .read);
+    defer private.end();
     const write: u32 = if (flags.append) file_append_data | synchronize else generic_write;
     const wanted = switch (flags.access) {
         .read => generic_read,
@@ -388,6 +393,9 @@ fn whileBusy(comptime change: anytype, args: anytype) Error!void {
 /// too, when the file is flushed, and documents nothing about a flushed
 /// directory (5.3 of notes/cwal-windows.md).
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    if (private_files.isDatabase(from) or private_files.isDatabase(to)) return error.Io;
+    try private_files.own(from);
+    try private_files.own(to);
     return whileBusy(renameOnce, .{ from, to });
 }
 
@@ -426,6 +434,7 @@ fn renameOnce(from: [*:0]const u8, to: [*:0]const u8) Error!void {
 /// without FILE_SHARE_DELETE, or while a view of the file is mapped, and
 /// stays so for a second.
 pub fn unlink(path: [*:0]const u8) Error!void {
+    if (private_files.isDatabase(path)) return error.Io;
     return whileBusy(unlinkOnce, .{path});
 }
 
@@ -438,6 +447,8 @@ fn unlinkOnce(path: [*:0]const u8) Error!void {
 
 /// Give the file at `from` the second name `to`.
 pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
+    if (private_files.isDatabase(from) or private_files.isDatabase(to)) return error.Io;
+    try private_files.own(from);
     var wide_from: WidePath = undefined;
     var wide_to: WidePath = undefined;
     return check(k32.CreateHardLinkW(try wide_to.set(to), try wide_from.set(from), null));
@@ -446,6 +457,11 @@ pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
 pub fn mkdir(path: [*:0]const u8) Error!void {
     var wide: WidePath = undefined;
     return check(k32.CreateDirectoryW(try wide.set(path), null));
+}
+
+/// Who can read the files in the new directory follows from the one it is in.
+pub fn mkdirPrivate(path: [*:0]const u8) Error!void {
+    return mkdir(path);
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {

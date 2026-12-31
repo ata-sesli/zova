@@ -20,6 +20,7 @@ pub const migration_required_message = zova.migration_required_message;
 pub const takeErrorDetail = zova.takeErrorDetail;
 pub const replication_wal_suffix = zova.replication_wal_suffix;
 pub const isReplicationProtected = zova.isReplicationProtected;
+pub const UnchangedSource = zova.UnchangedSource;
 pub const PreparedXid = zova.PreparedXid;
 pub const PreparedTransaction = zova.PreparedTransaction;
 pub const PreparedOutcome = zova.PreparedOutcome;

@@ -225,7 +225,7 @@ fn failedWorkload(path: [:0]const u8, memory: bool, out: *Out) !void {
     const io_end = tmpIo();
     if (failed) |_| return error.UpdateDidNotFail else |_| {}
     // Only the CHECK on the last row should stop the statement. Above a
-    // 128 KiB spill threshold under WAL, SQLite 3.53.4 stops it with
+    // 128 KiB spill threshold under WAL, SQLite 3.53.4 stopped it with
     // SQLITE_FULL instead (see notes/zova-2.0-stmt-journal-spill.md); record
     // which error it was and still check the rollback.
     const message = std.mem.span(c.sqlite3_errmsg(raw.handle));

@@ -38,6 +38,11 @@ pub const Relocation = struct {
     slots: [max_moves]u8 = @splat(0),
     /// Why `verify` refused the open.
     refusal: ?Error = null,
+    /// The first move whose store main does not list, and what recovery lacks
+    /// to say whether a crash interrupted the store's removal (`missing`).
+    unlisted: usize = 0,
+    missing_buffer: [700]u8 = undefined,
+    missing: []const u8 = "",
 
     pub fn init(moves: []const StoreMove) Relocation {
         return .{ .engine = .{ .verify = verify }, .moves = moves };
@@ -52,13 +57,30 @@ pub const Relocation = struct {
     /// `with_lost`: the open also goes on without lost stores.
     pub fn refusedError(self: *const Relocation, main_path: []const u8, with_lost: bool) ?Error {
         if (!self.engine.refused) return null;
-        if (!self.engine.torn) if (self.refusal) |err| return err;
+        if (!self.engine.torn) if (self.refusal) |err| {
+            if (err == error.BoundStoreNotFound and self.engine.unlisted and !mutated("relocate-unlisted-certain")) self.undecidedDetail(main_path);
+            return err;
+        };
         if (with_lost) {
             filesystem.setDetail(error.CommitSetNeedsRepair, "a crash interrupted a commit of {s}, or a moved or changed store file is an older copy; no store was removed; nothing was changed. If the files are the newest, put them, or symbolic links to them, back at their recorded paths, and remove the lost stores without naming new paths, which rolls the interrupted commit back; then relocate the stores. If a file is an older copy, find the newest one, or restore a backup of the set", .{main_path});
             return error.CommitSetNeedsRepair;
         }
         filesystem.setDetail(error.CommitSetNeedsRepair, "a crash interrupted a commit of {s}, or a store file is an older copy of the one that was moved; nothing was changed. If the files are the newest, put them, or symbolic links to them, back at their recorded paths, open the set read-write once, then relocate the stores", .{main_path});
         return error.CommitSetNeedsRepair;
+    }
+
+    /// Main does not list the store, and recovery stopped before it knew
+    /// whether that is final. The store may still be bound, so its file must
+    /// not be given up.
+    fn undecidedDetail(self: *const Relocation, main_path: []const u8) void {
+        const move = self.moves[self.unlisted];
+        const unsure = "{s} lists no {s} \"{s}\", but Zova cannot tell whether a crash interrupted its removal: ";
+        const keep = "; keep the file of \"{s}\" until then";
+        const role = move.kind.role();
+        if (self.missing.len != 0)
+            filesystem.setDetail(error.BoundStoreNotFound, unsure ++ "{s}; put that file back first" ++ keep, .{ main_path, role, move.name, self.missing, move.name })
+        else
+            filesystem.setDetail(error.BoundStoreNotFound, unsure ++ "it could not finish the recovery; open the database read-write once, which finishes it or says what is in the way" ++ keep, .{ main_path, role, move.name, move.name });
     }
 
     /// The detail of an open that the engine refused before `verify`, because
@@ -78,7 +100,7 @@ pub const Relocation = struct {
         return false;
     }
 
-    const name_it = "Name it with its present path in the same call. If its file is lost, first move this one, with its -wal and -zwal files, to a name that no store had";
+    const name_it = "Name it with its present path in the same call. If its file is lost, first move this one, with its -wal, -zwal and -cwal-own files, to a name that no store had";
 
     /// Names the other store, if main's file, without its WAL, lists it.
     fn takenDetail(self: *const Relocation, main_path: [:0]const u8, move: StoreMove) !void {
@@ -157,7 +179,7 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
         }
         // Reads the file, so it refuses a directory, which has several links on
         // most file systems, before the link count does.
-        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseMemberOutOfWal(move.path, "rollback");
+        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseFileOutOfWal(move.path);
         const file = cwal.fileId(move.path) orelse return error.CantOpen;
         if (file.links > 1) {
             filesystem.setDetail(error.MemberOwned, "{s} has more than one hard link", .{move.path});
@@ -205,11 +227,13 @@ fn notTheStoreNow(move: StoreMove, row: *const bound_stores.BoundStoreRow) Error
     return error.BoundStoreInvalid;
 }
 
-/// The store id in the database file at `path`, without its WAL.
+/// The store id in the database file at `path`, without its WAL. `CantOpen`
+/// if the file cannot be read.
 fn fileStoreId(path: [:0]const u8) Error![]u8 {
     var db = try cwal_set.openImmutable(path);
     defer db.deinit();
-    return metadata.objectStoreIdAlloc(allocator, &db);
+    return metadata.objectStoreIdAlloc(allocator, &db) catch |err|
+        return if (sqlite.c.sqlite3_errcode(db.handle) & 0xff == sqlite.c.SQLITE_IOERR) error.CantOpen else err;
 }
 
 /// `cwal.Relocation.verify`: recovery owns every member through `owners`
@@ -218,6 +242,9 @@ pub fn verify(engine: *cwal.Relocation, conn: *cwal.Conn, owners: []const ?*sqli
     const self = Relocation.of(engine);
     // Recovery can run it again, after it rolled a commit back.
     engine.unbound = false;
+    engine.unlisted = false;
+    if (self.refusal != null) filesystem.clearDetail();
+    self.refusal = null;
     engine.moved = 0;
     verifyAll(self, conn, owners) catch |err| {
         self.refusal = err;
@@ -238,7 +265,14 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
     for (self.moves, 0..) |move, i| {
         const row = findRow(rows.items, move) orelse {
             filesystem.setDetail(error.BoundStoreNotFound, "the set has no {s} \"{s}\"", .{ move.kind.role(), move.name });
-            return error.BoundStoreNotFound;
+            if (mutated("relocate-unlisted-refused")) return error.BoundStoreNotFound;
+            // The error of the call, unless recovery takes back the unbind
+            // that removed the row. It then runs this check again, which
+            // makes the checks left out here.
+            if (!self.engine.unlisted) self.unlisted = i;
+            self.engine.unlisted = true;
+            self.refusal = error.BoundStoreNotFound;
+            continue;
         };
         const bit = @as(u32, 1) << @intCast(row.slot);
         self.slots[i] = row.slot;
@@ -246,6 +280,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
         // changed, is no other than an open without the move would take. A
         // removal that died leaves main so: its commit has the new paths.
         if (conn.changed & bit != 0 or !try atRecordedPath(move, row.path) or mutated("moved-always")) self.engine.moved |= bit;
+        if (self.engine.unlisted) continue;
         verifyMove(self, conn, owners, move, row, rows.items) catch |err| {
             // The error of the open, unless recovery rolls the bind or the
             // unbind back that left the store so.
@@ -254,6 +289,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
         };
         if (self.engine.unchanged & bit == 0) conn.unsaved |= bit;
     }
+    if (self.engine.unlisted) return noteMissing(self, rows.items);
     // A store that is missing and not moved would fail the open later,
     // after recovery changed the set.
     for (rows.items) |*row| {
@@ -273,10 +309,21 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
     }
 }
 
+/// Names a listed store whose file is not there: recovery may need it.
+fn noteMissing(self: *Relocation, rows: []const bound_stores.BoundStoreRow) void {
+    self.missing = "";
+    for (rows) |*row| {
+        const path = presentPath(self, row);
+        if (!paths.isMissingPath(path)) continue;
+        self.missing = std.fmt.bufPrint(&self.missing_buffer, "the {s} \"{s}\" is missing at {s}", .{ row.kind.role(), row.name, path }) catch "";
+        return;
+    }
+}
+
 /// Whether the file of `move` is also the one at the recorded path `old`. No
 /// if the system does not say: it may never do again, as for a disk that died,
 /// and a store must still be moved off it. Nothing is lost by a wrong no:
-/// `checkOldPath` refuses commits that were left at a recorded path (#920).
+/// `checkOldPath` refuses what may be left at a recorded path (#920, #922).
 fn atRecordedPath(move: StoreMove, old: []const u8) Error!bool {
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
@@ -308,7 +355,7 @@ fn checkTakenName(self: *const Relocation, conn: *cwal.Conn, move: StoreMove, ro
         const wal = try walWithCommits(&wal_buffer, row.path, suffix) orelse continue;
         if (conn.hadWal(taker.slot, wal)) continue;
         const open = if (conn.lost != null) "remove the lost stores without naming new paths" else "open the set, resolve every prepared transaction that is still undecided, and close it";
-        filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" has taken the name of the {s} \"{s}\", and nothing shows whose commits {s} holds; nothing was changed. Put each file back at its recorded path together with its own -wal and -zwal files, {s}, then move the files and relocate the stores again", .{ taker.kind.role(), taker.name, move.kind.role(), move.name, wal, open });
+        filesystem.setDetail(error.CommitSetNeedsRepair, "the {s} \"{s}\" has taken the name of the {s} \"{s}\", and nothing shows whose commits {s} holds; nothing was changed. Put each file back at its recorded path together with its own -wal, -zwal and -cwal-own files, {s}, then move the files and relocate the stores again", .{ taker.kind.role(), taker.name, move.kind.role(), move.name, wal, open });
         return error.CommitSetNeedsRepair;
     }
 }
@@ -334,6 +381,14 @@ fn holdsCommits(wal: [:0]const u8) bool {
 fn walWithCommits(buffer: *WalBuffer, path: []const u8, suffix: []const u8) Error!?[:0]const u8 {
     const wal = try walNamed(buffer, path, suffix);
     return if (holdsCommits(wal)) wal else null;
+}
+
+/// `walWithCommits`, but `CantOpen` if the system does not say whether there is
+/// a WAL, or does not let it be read.
+fn walSeen(buffer: *WalBuffer, path: []const u8, suffix: []const u8) Error!?[:0]const u8 {
+    const wal = try walNamed(buffer, path, suffix);
+    const there = cwal.certain.opens(wal, "old-path") catch if (paths.isMissingPath(wal)) false else return error.CantOpen;
+    return if (there and holdsCommits(wal)) wal else null;
 }
 
 /// Where the file of `row` is now: as the call names it, else as recorded.
@@ -370,7 +425,8 @@ fn checkWalOwners(self: *const Relocation, conn: *cwal.Conn, rows: []const bound
         if (recorded == 1 and presentAt(self, rows, path)) continue;
         for (wal_suffixes) |suffix| {
             var wal_buffer: WalBuffer = undefined;
-            const wal = try walWithCommits(&wal_buffer, path, suffix) orelse continue;
+            // One that nobody can read has no known owner: `checkOldPath`.
+            const wal = (walSeen(&wal_buffer, path, suffix) catch |err| if (err == error.CantOpen) null else return err) orelse continue;
             const owner = ownerOf(conn, rows, wal) orelse continue;
             // Left behind at its old name: `checkOldPath`, which knows a file
             // copy of the database.
@@ -475,7 +531,11 @@ fn verifyMove(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sq
     defer if (set_id) |id| allocator.free(id);
     if (set_id == null) self.engine.unbound = true;
     if ((set_id == null or !std.mem.eql(u8, set_id.?, row.bound_set_id)) and !mutated("relocate-any-bind")) {
-        filesystem.setDetail(error.BoundStoreInvalid, "{s} is a copy of the {s} \"{s}\" from before it was last bound", .{ move.path, move.kind.role(), move.name });
+        if (set_id != null and try cwal_set.namesOther(conn, move.path) and !mutated("relocate-other-unnamed")) {
+            cwal_set.ownedElsewhereDetail(move.path);
+            return error.MemberOwned;
+        }
+        bound_stores.otherBindingDetail(move.kind, move.name, move.path);
         return error.BoundStoreInvalid;
     }
     // Not a path that another moved store has now: `checkTakenName`.
@@ -504,6 +564,16 @@ fn refuseShared(path: []const u8, row: *const bound_stores.BoundStoreRow) Error 
     return error.MemberOwned;
 }
 
+/// The system does not say what is at the recorded path of `row`: a newer copy
+/// of the store may be there, or a WAL with commits. The file of `move` is
+/// taken only if the last clean close left it as it is, with every commit
+/// (#922).
+fn checkUnseen(conn: *cwal.Conn, move: StoreMove, row: *const bound_stores.BoundStoreRow) Error!void {
+    if (conn.leftComplete(row.slot)) return;
+    filesystem.setDetail(error.CantOpen, "the system does not say what is at {s}, the recorded path of the {s} \"{s}\", or beside it, and nothing shows that {s} is not an older copy of the store; nothing was changed. " ++ paths.unknown_advice, .{ row.path, move.kind.role(), move.name, move.path });
+    return error.CantOpen;
+}
+
 /// The recorded path `old` must not hold what the new file may lack: another
 /// copy of the store, or a WAL that was left behind. Neither counts if the
 /// file is a store of the database that this one is a file copy of (#632).
@@ -512,11 +582,13 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, row: *const bound_stores.Boun
     var unnamed: ?*const bound_stores.BoundStoreRow = null;
     var old_buffer: [max_path_bytes + 1]u8 = undefined;
     const old_z = std.fmt.bufPrintSentinel(&old_buffer, "{s}", .{old}, 0) catch return error.CantOpen;
-    if (cwal.certain.fileId(old_z, "old-path") catch null) |file| {
+    const there = cwal.certain.fileId(old_z, "old-path") catch if (paths.isMissingPath(old)) null else return checkUnseen(conn, move, row);
+    if (there) |file| {
         // A symbolic link at the old path is the same file.
         if (file.same(cwal.fileId(move.path) orelse return error.CantOpen)) return;
         const old_id: ?[]u8 = fileStoreId(old_z) catch |err| switch (err) {
             error.NoMemory => return err,
+            error.CantOpen => return checkUnseen(conn, move, row),
             else => null,
         };
         defer if (old_id) |id| allocator.free(id);
@@ -532,7 +604,7 @@ fn checkOldPath(conn: *cwal.Conn, move: StoreMove, row: *const bound_stores.Boun
     if (mutated("relocate-ignores-old-wal")) return;
     for (wal_suffixes) |suffix| {
         var wal_buffer: WalBuffer = undefined;
-        const wal = try walWithCommits(&wal_buffer, old, suffix) orelse continue;
+        const wal = (walSeen(&wal_buffer, old, suffix) catch |err| return if (err == error.CantOpen) checkUnseen(conn, move, row) else err) orelse continue;
         const role = move.kind.role();
         var new_buffer: WalBuffer = undefined;
         const new = try liveWal(&new_buffer, move.path, suffix);
@@ -567,6 +639,7 @@ pub fn save(conn: *cwal_set.Conn, db: *sqlite.Database, relocation: *const Reloc
         return err;
     };
     conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+    conn.acceptedStamped();
     cwal_set.hit("relocate-committed");
     _ = conn.checkpointMember(0) catch false;
     cwal_set.hit("relocate-checkpointed");

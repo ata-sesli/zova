@@ -200,7 +200,7 @@ Minimum tool versions used by the project:
 | Python | `3.13` or newer; 3.13 and 3.14 are tested |
 | Node.js | `22.13` or newer in the Node 22 line, or Node 24 |
 | Bun | current blocking CI release |
-| SQLite | vendored `3.53.4` |
+| SQLite | vendored `3.55.0` |
 
 Source builds and CI use Zig 0.17.0. Rebuild legacy Zig-native extension bundles
 with the matching compiler; their binary contract is compiler-dependent. The
@@ -557,8 +557,8 @@ database no longer opens until it has their new paths:
   name of the store:
 
   - **Another store had it before:** the command refuses the file, even a correct
-    one. Put every file back at its old name, together with its own `-wal` and
-    `-zwal` files, open and close the database once, and move the files again. A
+    one. Put every file back at its old name, together with its own `-wal`,
+    `-zwal` and `-cwal-own` files, open and close the database once, and move the files again. A
     prepared transaction that is still undecided keeps its WAL: resolve it before
     you close the database.
   - **No store had it before:** the command may accept a WAL of another store, and
@@ -1322,19 +1322,33 @@ into a new file:
 zova salvage damaged.zova recovered.zova
 ```
 
-Salvage never mutates the source file and never overwrites the destination. A
-good backup is still preferred when one exists. `check`, `doctor`, `info`,
-`stats`, and `salvage` cover every bound store, and an issue in a store names it
-(`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a set whose
-stores are all named `default` into one file, and any other set as a set: each
-store goes into its own new file, `<stem>.<kind>s.<name>.zova`, bound to the
-salvaged main. None of those files may already exist. Salvage also copies the
-tables, rows, indexes, views and triggers an application created in a store
-file, into the salvaged store of the same kind and name; a set whose store
-files hold any is written as a set even when every store is named `default`.
-The report counts them per store (`store_user_sql`), with the rows it could not
-copy as skipped. A listed store that is bound to another database now is not
-copied, and the report names it (`store_of_another_database`).
+Salvage never overwrites the destination. It changes none of the source's files,
+its `-wal` files included, unless another program has the source open, you may
+not write to it, or it is a replication standby. For that it locks the source: a
+program that opens it meanwhile waits, and after its busy timeout, 10 seconds at
+least, gets `Busy`. A second salvage of the same source waits in the same way.
+Salvage also copies what is beside the source's database files, mostly the
+`-wal` files, into a directory `zova-salvage-<random>` and deletes it at the
+end. Other users cannot read that directory; on Windows it has the permissions
+of the directory that it is in. It is beside the destination, and with
+`--dry-run` in `TMPDIR` (`TEMP` on Windows) or `/var/tmp`. If it cannot be
+written, salvage stops with `CantOpen`. If salvage is killed, delete the
+directory. If one of the files beside the databases cannot be opened, because of
+a disk error or too many open files, salvage goes on, but opens the source as
+any other program does: that repairs it after a crash, which changes its files.
+A good backup is still preferred when one exists. `check`, `doctor`,
+`info`, `stats`, and `salvage` cover every bound store, and an issue in a store
+names it (`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a
+set whose stores are all named `default` into one file, and any other set as a
+set: each store goes into its own new file, `<stem>.<kind>s.<name>.zova`, bound
+to the salvaged main. None of those files may already exist. Salvage also copies
+the tables, rows, indexes, views and triggers an application created in a store
+file, into the salvaged store of the same kind and name; a set whose store files
+hold any is written as a set even when every store is named `default`. The
+report counts them per store (`store_user_sql`), with the rows it could not copy
+as skipped. A listed store that is bound to another database now, or is a copy
+from before it was last bound, is not copied, and the report names it
+(`store_of_another_database`).
 
 A store whose file is missing is left out too. The report lists its kind, name
 and path under `missing_stores` and calls the salvage incomplete
@@ -1368,11 +1382,12 @@ graph-aware and extension-aware: it copies valid graph topology, skips invalid
 graph nodes or edges, and lets trusted extension hooks recover their own private
 storage.
 
-Salvage reads the source at one moment, also in a dry run, so other programs may
-keep writing to it. (Before 2.0.0-alpha.4 the copy could hold a part of a commit
-that another program made meanwhile.) If it cannot hold such a read, it goes on
-without one and says so with a line `one_moment: false`; the copy may then mix
-the states before and after a commit made during the salvage. That happens to a
+Salvage reads the source at one moment, also in a dry run, so programs that
+have it open already may keep writing to it. (Before 2.0.0-alpha.4 the copy
+could hold a part of a commit that another program made meanwhile.) If it
+cannot hold such a read, it goes on without one and says so with a line
+`one_moment: false`; the copy may then mix the states before and after a commit
+made during the salvage. That happens to a
 set that Zova refuses to open, to a set of several files without CWAL, and after
 an error while reading a file. The JSON output always has the field
 `one_moment`. While salvage runs, the source's WAL
@@ -1712,8 +1727,9 @@ out of its protocol, such as a change of `application_id`, which marks the set.
 Zova enables `PRAGMA foreign_keys = ON` on its owned connections so format-11
 private graph and vector cascades remain enforced. Files Zova creates use
 `PRAGMA auto_vacuum = INCREMENTAL` (since format 13), so `zova reclaim` can release
-free pages in place; Zova never vacuums automatically and leaves `synchronous` at
-SQLite's default.
+free pages in place; Zova never vacuums automatically. Every commit of a native
+database is written to the disk before it returns (`synchronous=FULL`), and Zova
+refuses to change that.
 
 ## Current Boundaries
 
@@ -1890,4 +1906,4 @@ module it tags carries every platform's prebuilt library.
 
 Zova is MIT licensed. See `LICENSE`.
 
-SQLite is vendored in `vendor/sqlite3.53.4` and is public domain.
+SQLite is vendored in `vendor/sqlite3.55.0` and is public domain.

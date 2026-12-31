@@ -225,6 +225,34 @@ test "pool refuses in-memory databases, bad reader counts, and closing while che
     try pool.deinit();
 }
 
+test "a pool that closes leaves no WAL file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try createDatabase(&buffer, tmp.sub_path[0..]);
+    var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const store = try testingDbPath(&store_buffer, tmp.sub_path[0..], "store.zova");
+    try zova.createVectorStore(store);
+    {
+        var db = try Database.open(path);
+        defer db.deinit();
+        try db.bindVectorStore(store);
+        try db.exec("create table vector_store.x(a)");
+    }
+    {
+        const pool = try Pool.open(std.testing.allocator, path, .{ .reader_count = 2, .writer_count = 2 });
+        defer pool.deinit() catch unreachable;
+        const writer = try pool.acquireWriter(0);
+        try writer.exec("begin; insert into records(body) values('a'); insert into vector_store.x values(1); commit");
+        pool.release(writer);
+        const reader = try pool.acquireReader(0);
+        try std.testing.expectEqual(@as(i64, 2), try testingCount(reader, "select count(*) from records"));
+        pool.release(reader);
+        try tmp.dir.access(io(), "pool.zova-wal", .{});
+    }
+    for ([_][]const u8{ "pool.zova-wal", "store.zova-wal" }) |name| try std.testing.expectError(error.FileNotFound, tmp.dir.access(io(), name, .{}));
+}
+
 test "pool handles share notifications, delivered after commit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

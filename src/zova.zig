@@ -144,6 +144,56 @@ pub fn isReplicationProtected(path: []const u8) Error!bool {
     return cwal_set.isProtected(path);
 }
 
+/// Experimental: opens a set for salvage without changing one of its files
+/// (#938). An open repairs the set first, and between `begin` and `end` this
+/// thread's opens do that in copies of the files beside the database files.
+/// Until `end` every other program gets `Busy` from an open of the set.
+pub const UnchangedSource = struct {
+    files: ?cwal_set.PrivateFiles = null,
+
+    /// Before the first open of the set of `path`. `copies` names a directory
+    /// that does not exist yet: `end` deletes it. Nothing happens for a set
+    /// of which another program has a file open: that program repaired it.
+    /// If that one salvages the set too, or still repairs it, this waits for
+    /// it as an open does, and returns `Busy` if it takes too long.
+    /// Nor for a replication standby: its open can apply what it received,
+    /// which changes the database files. `CantOpen`, with a detail, if the
+    /// files cannot be copied.
+    pub fn begin(self: *UnchangedSource, path: [:0]const u8, copies: []const u8) Error!void {
+        if (!cwal_set.available or cwal_set.mutated("salvage-in-place")) return;
+        if (try cwal_set.hasStandbyDir(path)) return;
+        self.files = @as(cwal_set.PrivateFiles, undefined);
+        self.files.?.init(path, copies, (OpenOptions{}).busy_timeout_ms) catch |err| {
+            const held = err == error.Busy and self.files.?.held;
+            self.files = null;
+            if (err != error.Busy) return refuseCopies(copies);
+            if (held) return error.Busy;
+        };
+    }
+
+    /// After the first open, successful or not: whether its result counts.
+    /// If not, another program has a file of the set open; close what the
+    /// open returned, call `end`, and open the set again.
+    pub fn opened(self: *UnchangedSource) Error!bool {
+        const files = if (self.files) |*files| files else return true;
+        if (files.copy_failed) return refuseCopies(files.dir);
+        if (files.held) return error.Busy;
+        files.opening = false;
+        return !files.given_up;
+    }
+
+    /// Every handle of the set is closed.
+    pub fn end(self: *UnchangedSource) void {
+        if (self.files) |*files| files.deinit();
+        self.files = null;
+    }
+
+    fn refuseCopies(copies: []const u8) Error {
+        filesystem.setDetail(error.CantOpen, "the files beside the database files, such as its -wal, cannot be copied to {s}, where salvage reads them so that the source stays unchanged; free some space there, or give the permission to write there and to read them", .{copies});
+        return error.CantOpen;
+    }
+};
+
 /// A prepared transaction's 128-bit id, chosen by its coordinator (#410).
 /// An id is never reused, not even after `Database.forgetPrepared`.
 pub const PreparedXid = [16]u8;
@@ -846,6 +896,7 @@ pub const MigrationPlanExtension = @import("database/migration.zig").MigrationPl
 pub const MigrationPreflight = @import("database/migration.zig").MigrationPreflight;
 const planMigrationSet = @import("database/migration.zig").planMigrationSet;
 const migration_impl = @import("database/migration.zig");
+const damaged_store = @import("database/damaged_store.zig");
 pub const MigrationRefusal = migration_impl.MigrationRefusal;
 /// Why migrating `source_path` returned `NoMigrationPath`: already a Zova 2
 /// database, or a cwal-1 set with unrecovered transactions. Reads the source
@@ -1510,7 +1561,7 @@ pub const Database = struct {
     /// Open a database file of any name. `without_cwal` says what to do with
     /// one that is not a CWAL set.
     fn openPathAs(path: [:0]const u8, requested: OpenOptions, registry: ExtensionRegistry, extension_mode: ExtensionOpenMode, without_cwal: WithoutCwal) Error!Database {
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(requested.busy_timeout_ms);
         defer look.release();
         while (true) return openPathOnce(path, requested, registry, extension_mode, without_cwal, &look) catch |err| {
             // Another handle has the set alone, to relocate a store for
@@ -1518,7 +1569,9 @@ pub const Database = struct {
             // holds nothing of the set now, so that the other can finish
             // (#791).
             if (look.again(path, err)) continue;
-            return look.gaveUp(err);
+            const refused = look.gaveUp(err);
+            damaged_store.name(refused, path, &.{});
+            return refused;
         };
     }
 
@@ -1664,7 +1717,7 @@ pub const Database = struct {
     /// CWAL set, all in WAL mode, protects one.
     /// `moves` are the new files of moved stores.
     fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove, look: *cwal_set.Look) Error!void {
-        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path, "rollback");
+        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseFileOutOfWal(path);
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         if (moves.len > 0) try store_routing.attachMoves(&db, path, moves);
@@ -1676,7 +1729,7 @@ pub const Database = struct {
     /// Experimental: open a CWAL set whose open was refused with
     /// `CommitSetNeedsRepair`, with `MemberOwned` because a store that it
     /// lists is bound to another database, or because a store that it lists
-    /// has no file, for salvage only. Such a store is left out: `listStores`
+    /// has no file, or one that the system does not answer for, for salvage only. Such a store is left out: `listStores`
     /// and the store views do not have it (#716, #630). A set without CWAL
     /// is read too. Every other member is opened
     /// read-only through plain SQLite, outside the protocol: no recovery,
@@ -1692,8 +1745,12 @@ pub const Database = struct {
         try ensurePathExists(path);
         try refuseProtectedSalvage(path);
         // Nothing changes a set that no open accepts.
-        var look: cwal_set.Look = .{ .confirmed = true };
-        return @errorCast(openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look));
+        var look: cwal_set.Look = .init(0);
+        look.confirmed = true;
+        return openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look) catch |err| {
+            damaged_store.name(err, path, &.{});
+            return @errorCast(err);
+        };
     }
 
     /// Salvage does not read the main file of a replication-enabled set
@@ -1714,7 +1771,8 @@ pub const Database = struct {
         errdefer rows.deinit(allocator);
         var keep: [max_bound_store_slot]bool = @splat(true);
         for (rows.items, 0..) |*row, index| {
-            if (isMissingPath(row.path)) {
+            // Also one whose path does not answer (#922).
+            if (presence(row.path) != .present) {
                 keep[index] = false;
                 continue;
             }
@@ -1970,12 +2028,18 @@ pub const Database = struct {
     /// single-file commits followed cannot be told apart, so check
     /// `RelocateResult.unproven`.
     ///
+    /// If the system does not say what is at a recorded path, as for a disk
+    /// that failed but is still mounted, the file is accepted only if it is as
+    /// the last clean close of the set left it, with every commit. Otherwise
+    /// `CantOpen`: unmount the disk and call again.
+    ///
     /// A replication standby is refused (`ReplicationStandby`), and a set
     /// without the commit protocol (`MigrationRequired`), as `open` refuses
     /// it.
     pub fn relocateStores(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
         return relocateStoresNow(path, moves, options) catch |err| {
             relocate.longPathDetail(err, path, moves);
+            damaged_store.name(err, path, moves);
             return err;
         };
     }
@@ -1989,7 +2053,7 @@ pub const Database = struct {
         if (!filesystem.isWritable(path)) return error.ReadOnly;
         try requireCwalFlag(path, options.busy_timeout_ms);
         var relocation: relocate.Relocation = undefined;
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(options.busy_timeout_ms);
         defer look.release();
         // Starts again as an open does; a set that is open is `Busy`.
         var db = while (true) break openRelocated(path, moves, options, &relocation, &look) catch |err| {
@@ -2026,7 +2090,8 @@ pub const Database = struct {
     ///
     /// Every store without a file must be in `stores` (`NotZovaDatabase`, or
     /// `CantOpen` if its directory is gone too), and none of them may have a
-    /// file at its recorded path (`BoundStoreExists`). A store that was only
+    /// file at its recorded path (`BoundStoreExists`), nor a path that does not
+    /// answer (`CantOpen`: unmount a failed disk). A store that was only
     /// moved, renamed or changed outside Zova goes into `options.moves` with
     /// its present path, under the rules of `relocateStores`; its new path is
     /// saved in the same commit. Without
@@ -2067,6 +2132,7 @@ pub const Database = struct {
     pub fn dropLostStores(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
         return dropLostStoresNow(allocator, path, stores, options) catch |err| {
             relocate.longPathDetail(err, path, options.moves);
+            damaged_store.name(err, path, options.moves);
             return err;
         };
     }
@@ -2082,7 +2148,7 @@ pub const Database = struct {
         try requireCwalFlag(path, options.busy_timeout_ms);
         var drop: drop_lost.Drop = undefined;
         var moved: relocate.Relocation = undefined;
-        var look: cwal_set.Look = .{};
+        var look: cwal_set.Look = .init(options.busy_timeout_ms);
         defer look.release();
         // Starts again as an open does; a set that is open is `Busy`.
         var db = while (true) break openWithoutLost(path, stores, options, &drop, &moved, &look) catch |err| {
@@ -3650,7 +3716,8 @@ pub const Database = struct {
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
     /// transaction with uncommitted changes in any file of the set; one that
-    /// only read does not stop it.
+    /// only read does not stop it. And it fails with `Busy` while a query is
+    /// open that was open when a commit of this handle failed and was undone.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();
@@ -3811,9 +3878,11 @@ pub const Database = struct {
             defer self.endRead(read_scope);
             try self.syncStores();
             needs_files = self.copiesToFiles(options.store_files);
-            // A set without stores, then and now, is main as vacuumed.
-            const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
-            if (shares_read and has_stores and try self.dataVersion("main") != vacuumed_version) main_changed = true;
+            // Also without stores: `VACUUM INTO` takes what a transaction that
+            // is being prepared, or whose process died there, has in main's
+            // WAL (#939).
+            const checked = !cwal_set.mutated("compact-main-unchecked") or self.hasBoundStores() or self.stores_generation != vacuumed_stores;
+            if (shares_read and checked and try self.dataVersion("main") != vacuumed_version) main_changed = true;
             if (main_changed and !needs_files) {
                 files.restart();
                 try files.create();
@@ -4186,6 +4255,47 @@ pub const Database = struct {
             try stores.retain(allocator, keep[0..stores.items.len]);
         }
         return stores;
+    }
+
+    /// On a handle for salvage, the stores that main's file lists and its WAL
+    /// does not, if a file lacks the newest commit over several files. That
+    /// commit can be the unbind of these stores, and recovery would drop it:
+    /// a copy without them leaves out what the set still has. A bind that no
+    /// checkpoint brought into main's file is not found.
+    pub fn listUnfinishedUnbinds(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
+        if (!self.salvage or cwal_set.mutated("salvage-hides-unbind")) return .{};
+        const newest = try self.memberMarker("main") orelse return .{};
+        for (1..max_bound_store_slot + 1) |slot| {
+            if (newest.mask >> @intCast(slot) & 1 == 0) continue;
+            const store = self.stores[slot - 1] orelse break;
+            const marker = try self.memberMarker(store.schema.sqliteName()) orelse break;
+            if (marker.txn < newest.txn) break;
+        } else return .{};
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        var file = cwal_set.openImmutable(path) catch |err| return if (mayBeTorn(err)) .{} else err;
+        defer file.deinit();
+        var stores = loadBoundStoreRows(allocator, &file) catch |err| return if (mayBeTorn(err)) .{} else err;
+        errdefer stores.deinit(allocator);
+        var listed = try loadBoundStoreRows(allocator, &self.sqlite_db);
+        defer listed.deinit(allocator);
+        var keep: [max_bound_store_slot]bool = @splat(true);
+        for (stores.items, 0..) |*info, index| for (listed.items) |*row| {
+            if (row.kind == info.kind and std.mem.eql(u8, row.name, info.name)) keep[index] = false;
+        };
+        try stores.retain(allocator, keep[0..stores.items.len]);
+        return stores;
+    }
+
+    /// The marker of the newest commit over several files in one member.
+    fn memberMarker(self: *Database, schema: []const u8) Error!?struct { txn: i64, mask: u32 } {
+        var buffer: [128]u8 = undefined;
+        var exists = try self.sqlite_db.prepare(std.fmt.bufPrintSentinel(&buffer, "select 1 from {s}.sqlite_schema where name = '_zova_cwal_marker'", .{schema}, 0) catch return error.Misuse);
+        defer exists.deinit();
+        if (try exists.step() == .done) return null;
+        var stmt = try self.sqlite_db.prepare(std.fmt.bufPrintSentinel(&buffer, "select txn, mask from {s}._zova_cwal_marker where k = 0", .{schema}, 0) catch return error.Misuse);
+        defer stmt.deinit();
+        return if (try stmt.step() == .row) .{ .txn = stmt.columnInt64(0), .mask = @intCast(stmt.columnInt64(1)) } else null;
     }
 
     /// Set `info.epoch`, read from main's binding row, to the store's own
@@ -4718,11 +4828,12 @@ pub const Database = struct {
     }
 
     /// Refuse a copy that would take the rows of a transaction this handle
-    /// prepared (#868). A transaction that is lost already fails with its
+    /// prepared (#868), or those of a commit that was undone (#877). A
+    /// transaction that is lost already fails with its
     /// `Conflict` first.
     fn refuseUndecidedCopy(self: *Database) Error!void {
         if (self.sqlite_db.conflicted()) return;
-        if (self.cwal_conn) |conn| try cwal_set.refuseCopyOfOwnPrepare(conn);
+        if (self.cwal_conn) |conn| try cwal_set.refuseCopyBesideOldQuery(conn);
     }
 
     /// Refuse a copy inside a transaction that wrote a file of the set.
@@ -4920,14 +5031,25 @@ pub const Database = struct {
         // is written, its owner file included (#359).
         if (self.cwal_conn == null) return self.refuseStoreFiles();
         try cwal_set.refuseProtectedBind(self.cwal_conn, path);
-        _ = try self.bindStoreCwal(kind, name, path, .bind);
+        _ = self.bindStoreCwal(kind, name, path, .bind) catch |err| return self.bindFailed(err);
     }
 
     /// Move the single-file storage of `kind` into a new bound store `name`.
     fn splitStore(self: *Database, comptime kind: StoreKind, name: []const u8, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         if (self.cwal_conn == null) return self.refuseStoreFiles();
-        return self.bindStoreCwal(kind, name, store_path, .split);
+        return self.bindStoreCwal(kind, name, store_path, .split) catch |err| self.bindFailed(err);
+    }
+
+    /// The error of a bind or split. SQLite attaches no UTF-8 file, as every
+    /// store is, to a UTF-16 database, and does not say so here (#912).
+    fn bindFailed(self: *Database, err: Error) Error {
+        if (err != error.SqliteError or sqlite.c.sqlite3_errcode(self.sqlite_db.handle) != sqlite.c.SQLITE_OK) return err;
+        var stmt = self.sqlite_db.prepare("pragma encoding") catch return err;
+        defer stmt.deinit();
+        if ((stmt.step() catch return err) != .row or std.mem.eql(u8, stmt.columnText(0), "UTF-8")) return err;
+        filesystem.setDetail(err, "the database keeps its text in {s}, and a store file can only be bound to a database that keeps it in UTF-8; nothing was changed", .{stmt.columnText(0)});
+        return err;
     }
 
     /// Remove the binding of the store `name` of `kind`. Never deletes or
@@ -5153,6 +5275,7 @@ pub const Database = struct {
         cwal_set.hit("bind-committed");
 
         // Step 9.
+        cwal_set.checkpointBound(conn, slot);
         _ = cwal_set.checkpointMainFull(conn);
         cwal_set.hit("bind-checkpointed");
         // The store is bound: a failure to read the new list is not the
@@ -5221,6 +5344,7 @@ pub const Database = struct {
         defer row.deinit(std.heap.c_allocator);
         const slot = row.slot;
         cwal_set.setMarkerExtra(conn, try cwal_set.markersNaming(conn, &self.sqlite_db, slot));
+        try cwal_set.keepOutcomes(conn, slot);
         try deleteBoundStoreRow(&self.sqlite_db, kind, name);
         if (replicated) try cwal_set.writePendingUnbind(conn, &self.sqlite_db, slot);
         cwal_set.setMemberOp(conn, false, slot, "unbind-window");
@@ -6701,7 +6825,7 @@ const reserveDestinationZovaFile = @import("database/paths.zig").reserveDestinat
 const deleteDestinationFile = @import("database/paths.zig").deleteDestinationFile;
 
 const ensurePathExists = @import("database/paths.zig").ensurePathExists;
-const isMissingPath = @import("database/paths.zig").isMissingPath;
+const presence = @import("database/paths.zig").presence;
 const isUnusedName = @import("database/paths.zig").isUnusedName;
 
 const missingPathError = @import("database/paths.zig").missingPathError;

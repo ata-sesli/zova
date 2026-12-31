@@ -779,6 +779,22 @@ rule zig/source-mode-written for zig {
   }
 }
 
+# #939: without bound stores, `compactTo` did not look whether main had changed
+# since `VACUUM INTO` read it, and kept rows of an undecided prepare.
+rule zig/copy-recheck-only-with-stores for zig {
+  summary "A copy looks whether main changed only if the set has stores"
+  find code(guard, changed) `guard and changed`
+  where text(guard) matches "(?i)stores\\b"
+  where text(changed) matches "\\bdataVersion\\("
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "`VACUUM INTO` also takes rows of a transaction that is only being prepared; compare main's version always"
+    evidence "checks that a set without stores skips"
+  }
+}
+
 # #871: SQLite kept a read open after a failed statement rolled back a write to
 # an R-Tree table, and the next query read old rows.
 rule zig/statement-end-keeps-read for zig {
@@ -914,6 +930,90 @@ rule zig/unopened-as-invalid for zig {
     severity warning
     message "Only `NotFound` shows that; every other error is a read error"
     evidence "opens whose error is replaced"
+  }
+}
+
+# #924: after a schema change that failed beside an open statement, SQLite keeps
+# the old schema. A statement prepared without a look at it says the file is
+# damaged, or that the schema has changed.
+rule zig/raw-prepare for zig {
+  summary "A statement is prepared by SQLite itself"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_prepare(_v2|_v3)?$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It fails beside an open statement after a schema change that was undone; use Database.prepare or zova_prepare"
+    evidence "statements prepared by SQLite itself"
+  }
+}
+
+# #883: a statement inside a write failed and rolled everything back, SQLite went
+# on with the write, and the rest of its rows was saved as if it were whole.
+rule zig/lost-part-unasked for zig {
+  summary "A step looks only at whether the transaction is gone afterwards"
+  find code(before, handle) `before.gone(handle)`
+  where group has any {
+    code(statement, args...) `statement.stepChecked(args)`
+  }
+  where group lacks any {
+    code(frame) `frame.lostPart()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A write can go on after a rollback under it; ask its frame with `lostPart`, and undo the rest"
+    evidence "steps that ask only for the end state"
+  }
+}
+
+# #912: in a UTF-16 database, the text of a function's argument needs memory. When
+# it ran out, the function worked with an empty name.
+rule zig/argument-text-unasked for zig {
+  summary "A function's argument whose text is missing counts as empty"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_value_text$"
+  where group lacks any {
+    code(value) `c.sqlite3_value_type(value) == c.SQLITE_NULL`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "There is no text if memory runs out; use sqlite.valueText, which says so"
+    evidence "argument texts read without a look at the type"
+  }
+}
+
+# #938: on Windows the standard library has no code for these calls, only a
+# panic, and cross-compiling does not show it.
+rule zig/panics-on-windows for zig {
+  summary "A file's times, permissions or owner are set through its path"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwd(\\(\\))?|dir)\\.(setTimestamps|setFilePermissions|setPermissions|setFileOwner)$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It panics on Windows; open the file and set it there"
+    evidence "calls without code for Windows"
+  }
+}
+
+# #938: when the system's own copy call fails, as on a full disk, Zig 0.17's
+# `Dir.copyFile` reads an error that it never stored.
+rule zig/panics-on-full-disk for zig {
+  summary "A file is copied with the standard library's copyFile"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "\\b(cwd(\\(\\))?|dir)\\.copyFile(Absolute)?$"
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "It aborts the program on a full disk; copy with reads and writes"
+    evidence "copies that abort on a write error"
   }
 }
 
@@ -1274,6 +1374,14 @@ test zig/source-mode-written "accepts a pragma that is prepared, or runs on the 
   input "fixtures/good.zig"
   expect findings 0
 }
+test zig/copy-recheck-only-with-stores "reports a check that needs stores" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/copy-recheck-only-with-stores "accepts a check of every set" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
 test zig/statement-end-keeps-read "reports a raw step and a raw reset" {
   input "fixtures/bad.zig"
   expect findings 2
@@ -1335,6 +1443,46 @@ test zig/unopened-as-invalid "reports an open whose error is replaced" {
   expect findings 1
 }
 test zig/unopened-as-invalid "accepts one that looks for a missing file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/raw-prepare "reports a statement that SQLite itself prepares" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/raw-prepare "accepts zova_prepare" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/lost-part-unasked "reports a step that looks only at the end state" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/lost-part-unasked "accepts one that asks for a lost part" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/argument-text-unasked "reports an argument whose missing text is empty" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/argument-text-unasked "accepts one that looks whether it is NULL" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/panics-on-windows "reports a time that is set through the path" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/panics-on-windows "accepts one that is set through the open file" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/panics-on-full-disk "reports a copy with the standard library's copyFile" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/panics-on-full-disk "accepts one with reads and writes" {
   input "fixtures/good.zig"
   expect findings 0
 }

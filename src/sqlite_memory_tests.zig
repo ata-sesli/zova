@@ -96,6 +96,19 @@ const interrupt = struct {
 
 pub const Failures = enum { one, two, all, interrupt };
 
+/// For the other files of the suite: from now on, allocation or point of an
+/// interrupt `at` fails.
+pub fn startFailing(db: *Database, at: usize, failures: Failures) void {
+    Sweep.arm(db, .{ .call = nothing, .around = .none, .at = at, .failures = failures });
+}
+
+/// Ends that. How many allocations or points there were.
+pub fn stopFailing(failures: Failures) usize {
+    const points = if (failures == .interrupt) interrupt.count else memory.count;
+    Sweep.disarm();
+    return points;
+}
+
 /// How often something could fail.
 const Points = struct { allocations: usize, interrupts: usize };
 

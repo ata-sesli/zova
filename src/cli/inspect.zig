@@ -746,7 +746,7 @@ fn loadObjectList(allocator: std.mem.Allocator, db: *zova.Database, prefix: []co
         \\select object_id, size_bytes, chunk_count, chunker
         \\from {s}_zova_objects
         \\order by hex(object_id) asc
-        \\limit ?
+        \\limit +?
     , .{prefix}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -804,7 +804,7 @@ fn loadObjectDetail(allocator: std.mem.Allocator, db: *zova.Database, prefix: []
         \\from {s}_zova_object_chunks
         \\where object_id = ?
         \\order by chunk_index asc
-        \\limit ?
+        \\limit +?
     , .{prefix}, 0);
     defer allocator.free(manifest_sql);
     var manifest = try db.prepare(manifest_sql);
@@ -844,7 +844,7 @@ fn loadChunkList(allocator: std.mem.Allocator, db: *zova.Database, prefix: []con
         \\left join {s}_zova_object_chunks oc on oc.chunk_hash = c.chunk_hash
         \\group by c.chunk_hash, c.size_bytes
         \\order by hex(c.chunk_hash) asc
-        \\limit ?
+        \\limit +?
     , .{ prefix, prefix }, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -923,7 +923,7 @@ fn loadChunkReferences(allocator: std.mem.Allocator, db: *zova.Database, prefix:
         \\from {s}_zova_object_chunks
         \\where chunk_hash = ?
         \\order by hex(object_id), chunk_index
-        \\limit ?
+        \\limit +?
     , .{prefix}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -1000,7 +1000,7 @@ fn loadVectorCollectionList(allocator: std.mem.Allocator, db: *zova.Database, pr
         \\left join {s}_zova_vectors v on v.collection_key = vc.collection_key
         \\group by vc.name, vc.dimensions, vc.metric
         \\order by vc.name
-        \\limit ?
+        \\limit +?
     , .{ prefix, prefix }, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -1076,7 +1076,7 @@ fn loadVectorIds(allocator: std.mem.Allocator, db: *zova.Database, prefix: []con
         \\join {s}_zova_vector_collections c on c.collection_key = v.collection_key
         \\where c.name = ?
         \\order by v.vector_id asc
-        \\limit ?
+        \\limit +?
     , .{ prefix, prefix }, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -1119,7 +1119,7 @@ fn loadTableList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize)
         \\  and substr(name, 1, 6) != '_zova_'
         \\  and substr(name, 1, 7) != 'sqlite_'
         \\order by name asc
-        \\limit ?
+        \\limit +?
     , limit);
     errdefer {
         for (user_tables) |name| allocator.free(name);
@@ -1132,7 +1132,7 @@ fn loadTableList(allocator: std.mem.Allocator, db: *zova.Database, limit: usize)
         \\where type = 'table'
         \\  and substr(name, 1, 6) = '_zova_'
         \\order by name asc
-        \\limit ?
+        \\limit +?
     , limit);
     errdefer {
         for (private_tables) |name| allocator.free(name);
@@ -1174,7 +1174,7 @@ fn loadTopObjectStats(allocator: std.mem.Allocator, db: *zova.Database, places: 
         \\select object_id, size_bytes, chunk_count, chunker
         \\from ({s})
         \\order by size_bytes desc, hex(object_id) asc
-        \\limit ?
+        \\limit +?
     , .{rows}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);
@@ -1214,7 +1214,7 @@ fn loadTopChunkStats(allocator: std.mem.Allocator, db: *zova.Database, places: [
         \\select chunk_hash, size_bytes, reference_count
         \\from ({s})
         \\order by reference_count desc, hex(chunk_hash) asc
-        \\limit ?
+        \\limit +?
     , .{rows}, 0);
     defer allocator.free(sql);
     var stmt = try db.prepare(sql);

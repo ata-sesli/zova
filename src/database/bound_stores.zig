@@ -267,9 +267,10 @@ pub fn ensureStoreExists(role: []const u8, name: []const u8, path: []const u8) E
     };
 }
 
-/// How a message tells to move a store's file: its WAL can hold commits. A
+/// How a message tells to move a store's file: its WAL can hold commits, and
+/// without its record (`-cwal-own`) another database can bind it (#923). A
 /// set with replication enabled, and a standby, name it `-zwal` (#820).
-pub const with_its_wal = "together with every -wal and -zwal file beside it, without overwriting one that is already there";
+pub const with_its_wal = "together with every -wal, -zwal and -cwal-own file beside it, without overwriting one that is already there";
 
 /// The detail of `err`, an open refused because the store `name` of `role`
 /// has no file at `path`.
@@ -382,7 +383,7 @@ pub fn validateCwalBoundStore(db: *sqlite.Database, row: *const BoundStoreRow) E
     const resolved = os.realPath(path_z.ptr, &resolved_buffer) orelse return error.BoundStoreInvalid;
     if (!std.mem.eql(u8, resolved, attached_path)) return error.BoundStoreInvalid;
 
-    try validateAttachedIdentity(db, row, schema.sqliteName());
+    validateAttachedIdentity(db, row, schema.sqliteName()) catch |err| return notAsBound(err, db, schema.sqliteName(), row, row.path);
     // Epochs are not compared: under CWAL the store's counter is the epoch
     // and main's binding-row column is not kept (#310).
 }
@@ -404,6 +405,39 @@ fn validateAttachedIdentity(db: *sqlite.Database, row: *const BoundStoreRow, sch
     const actual_bound_set_id = (try attachedMetadataValueAlloc(std.heap.c_allocator, db, schema_name, "bound_set_id")) orelse return error.BoundStoreInvalid;
     defer std.heap.c_allocator.free(actual_bound_set_id);
     if (!std.mem.eql(u8, actual_bound_set_id, row.bound_set_id)) return error.BoundStoreInvalid;
+}
+
+/// `err` of a check of the store that `row` binds, with the reason in the detail
+/// if the file at `path`, attached as `schema_name`, is the store's but its
+/// binding is not the row's (#923).
+fn notAsBound(err: Error, db: *sqlite.Database, schema_name: []const u8, row: *const BoundStoreRow, path: []const u8) Error {
+    if (err != error.BoundStoreInvalid) return err;
+    const store_id = (attachedMetadataValueAlloc(std.heap.c_allocator, db, schema_name, "store_id") catch return err) orelse return err;
+    defer std.heap.c_allocator.free(store_id);
+    if (std.mem.eql(u8, store_id, row.store_id)) otherBindingDetail(row.kind, row.name, path);
+    return err;
+}
+
+/// The detail of `BoundStoreInvalid` for a file with the store's id and another
+/// binding than main's list has. Nothing shows which of the two reasons it is:
+/// a store that another database bound has that one's record beside it, and is
+/// refused with `MemberOwned`.
+pub fn otherBindingDetail(kind: StoreKind, name: []const u8, path: []const u8) void {
+    filesystem.setDetail(error.BoundStoreInvalid, "{s} is a file of the {s} \"{s}\", but not as this database bound it: it is a copy from before it was last bound, or another database bound it since; put this database's own copy of the store back, copy out what this database holds with zova salvage, or move the file away and give up the store and all its data with zova drop-lost-stores", .{ path, kind.role(), name });
+}
+
+/// `validateAttachedIdentity` for `store`, opened alone.
+pub fn validateStoreAlone(store: *sqlite.Database, row: *const BoundStoreRow, path: []const u8) Error!void {
+    storeAloneIsBound(store, row) catch |err| return notAsBound(err, store, "main", row, path);
+}
+
+fn storeAloneIsBound(store: *sqlite.Database, row: *const BoundStoreRow) Error!void {
+    const store_id = try row.kind.validateStandaloneAlloc(std.heap.c_allocator, store);
+    defer std.heap.c_allocator.free(store_id);
+    if (!std.mem.eql(u8, store_id, row.store_id)) return error.BoundStoreInvalid;
+    const set_id = (try @import("metadata.zig").metadataValueAlloc(std.heap.c_allocator, store, "bound_set_id")) orelse return error.BoundStoreInvalid;
+    defer std.heap.c_allocator.free(set_id);
+    if (!std.mem.eql(u8, set_id, row.bound_set_id)) return error.BoundStoreInvalid;
 }
 
 pub fn attachStore(db: *sqlite.Database, schema_name: []const u8, path: []const u8, read_only: bool) Error!void {

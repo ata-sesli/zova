@@ -6,10 +6,10 @@ The normal `zova-wasm` package remains memory-only. Only the test build sets
 
 ## Exact source and runtime
 
-- SQLite 3.53.4, source ID
-  `bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc`.
-- Upstream archive: https://github.com/sqlite/sqlite/archive/refs/tags/version-3.53.4.tar.gz
-- Archive SHA-256: `16bc1b2027ba2653e3d262e740376be23f67cad77865db814493267494326c3c`.
+- SQLite 3.55.0, source ID
+  `c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985`.
+- Upstream archive: https://sqlite.org/2026/sqlite-src-3550000.zip
+- Archive SHA3-256: `1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f`.
 - Emscripten 6.0.9, Zig 0.17.0, Playwright from the package lockfile.
 
 The upstream `sqlite3-wasm.c` includes **Zova's vendored sqlite3.c**. It replaces
@@ -32,11 +32,11 @@ for these differences rather than silently treating the two builds as equal.
 
 Use an external disk for source, outputs, caches and browser profiles locally.
 Install the existing WASM development dependencies first. Download/extract the
-archive above, verifying its SHA-256 before extraction. Then, from the repo:
+archive above, verifying its SHA3-256 before extraction. Then, from the repo:
 
 ```sh
 # Set these to directories on the external disk:
-export SQLITE_SOURCE=/absolute/sqlite-version-3.53.4
+export SQLITE_SOURCE=/absolute/sqlite-src-3550000
 export SPIKE_OUT=/absolute/zova-opfs-spike
 export CORE_CACHE=/absolute/existing-wasm-core-output
 export EM_CACHE=/absolute/existing-emscripten-cache

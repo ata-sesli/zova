@@ -765,7 +765,8 @@ test "a commit, a removal and the call after it, each killed: whole or absent" {
 
 test "mutation recovered-under-main-only: recoveries that die between two of their cuts are caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_][]const u8{ "", "recovered-under-main-only" }) |mutation| {
+    // A pass that drops only the removal leaves the commit to the next open.
+    for ([_][]const u8{ "", "recovered-under-main-only,dropped-same-pass" }) |mutation| {
         var set = try Set.init();
         defer set.deinit();
         try (Three{}).makeFirst(&set);
@@ -773,9 +774,10 @@ test "mutation recovered-under-main-only: recoveries that die between two of the
         try moveImages(&set, false);
         // Each cuts main and dies before it cuts `objects`: the first takes
         // the removal from main, the second the commit under it. `objects`
-        // then has both, and main neither.
+        // then has both, and main neither. Without `dropped-same-pass`, they
+        // cut the removal from both files first.
         for (0..2) |_| {
-            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" } } });
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", "recover-truncate" }, .{ "CWAL_CRASH_AT", "2" }, .{ "CWAL_MUTATE", "dropped-same-pass" } } });
             try testing.expectEqual(test_child.Result.killed, try child.wait());
         }
         const caught = caught: {
@@ -798,6 +800,151 @@ fn markerOf(path: [:0]const u8) !i64 {
     defer stmt.deinit();
     try testing.expect(try stmt.step() == .row);
     return stmt.columnInt64(0);
+}
+
+test "#937: a dead removal that main lost does not prove that the commit under it was finished" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The mutations take the removal, which recovery drops too, as the proof.
+    // The first one only does so in the pass that drops the removal.
+    for ([_][]const u8{ "", "dropped-proves,dropped-same-pass", "removal-proves" }) |mutation| {
+        errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
+        var set = try Set.init();
+        defer set.deinit();
+        try (Three{}).makeFirst(&set);
+        const commit = try markerOf(set.main);
+        try testing.expectEqual(commit, try markerOf(set.objects));
+        const wal = try set.path("main.zova-wal");
+        const before = (try std.Io.Dir.cwd().statFile(testing.io, wal, .{})).size;
+        try killedAt(&set, "sync-m1", "", dropImages);
+        // Power loss: `objects` keeps the removal, main loses it.
+        {
+            const file = try std.Io.Dir.cwd().openFile(testing.io, wal, .{ .mode = .read_write });
+            defer file.close(testing.io);
+            try file.setLength(testing.io, before);
+        }
+        std.Io.Dir.cwd().deleteFile(testing.io, try set.path("main.zova-shm")) catch {};
+        try testing.expectEqual(commit, try markerOf(set.main));
+        try testing.expect(try markerOf(set.objects) > commit);
+        try moveImages(&set, false);
+        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        const opened = std.meta.eql(try child.wait(), .{ .exited = 0 });
+        try testing.expectEqual(mutation.len == 0, opened);
+        if (!opened) continue;
+        try moveImages(&set, true);
+        try testing.expect(!try Three.check(&set));
+    }
+}
+
+/// A bind of `fresh`, or its unbind on a set with replication, that died
+/// while another process had the set open. That process then died in a commit
+/// of main and both stores, which `images` lacks.
+const DeadChange = enum {
+    bind,
+    unbind,
+
+    fn sibling(main: [:0]const u8, comptime name: []const u8) ![:0]const u8 {
+        // The child that asks ends soon.
+        return std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}." ++ name, .{main}, 0);
+    }
+
+    fn mark(path: [:0]const u8) !void {
+        const file = try std.Io.Dir.cwd().createFile(testing.io, path, .{});
+        file.close(testing.io);
+    }
+
+    fn waitFor(path: [:0]const u8) !void {
+        for (0..30_000) |_| {
+            if (cwal.os.exists(path)) return;
+            cwal.os.sleepUs(1000);
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    /// Child: opens the set before the bind or unbind, and commits after it.
+    fn commitAfter(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try mark(try sibling(main, "open"));
+        try waitFor(try sibling(main, "go"));
+        try db.begin();
+        try db.exec("insert into t values (3)");
+        _ = try db.putObject("late");
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+        try db.commit();
+    }
+
+    fn unbindFresh(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "fresh");
+    }
+
+    fn make(change: DeadChange, set: *Set) !void {
+        const path = try set.path("fresh.zova");
+        try zova.createVectorStore(path);
+        if (change == .unbind) {
+            try bindFresh(set.main, path);
+            try replicate(set);
+        }
+        var writer = try test_child.spawn(commitAfter, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", "sync-m1" }} });
+        try waitFor(try sibling(set.main, "open"));
+        var other = switch (change) {
+            .bind => try test_child.spawn(bindFresh, .{ set.main, path }, .{ .env = &.{.{ "CWAL_KILL", "bind-attached" }} }),
+            .unbind => try test_child.spawn(unbindFresh, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", "unbind-committed" }} }),
+        };
+        try testing.expectEqual(test_child.Result.killed, try other.wait());
+        try mark(try sibling(set.main, "go"));
+        try testing.expectEqual(test_child.Result.killed, try writer.wait());
+    }
+
+    /// The bind or unbind is finished: another database can bind `fresh`.
+    fn expectFree(set: *Set) !void {
+        var other = try Database.create(try set.path("other.zova"));
+        defer other.deinit();
+        try other.bindNamedStore(.vector, "fresh", try set.path("fresh.zova"));
+    }
+};
+
+test "#940: a killed removal over a dead bind or unbind and a dead commit: the set opens once the store is back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange{ .bind, .unbind }) |change| for ([_][]const u8{ "drop-interrupted", only_main }) |point| for ([_][]const u8{ "", "lost-reconciled" }) |mutation| {
+        // Finishing the unbind there would wait for its store in vain, and
+        // then write nothing.
+        if (change == .unbind and mutation.len != 0) continue;
+        errdefer std.debug.print("dead {t}, removal killed at {s}, mutation \"{s}\"\n", .{ change, point, mutation });
+        var set = try Set.init();
+        defer set.deinit();
+        try change.make(&set);
+        try moveImages(&set, true);
+        try killedAt(&set, point, mutation, dropImages);
+        try moveImages(&set, false);
+        if (mutation.len != 0) {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+            continue;
+        }
+        try drop_tests.expectLeft(&set, &.{ objects, images }, 1);
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expect(!try db.hasObject(zova.objectId("late")));
+        try DeadChange.expectFree(&set);
+    };
+}
+
+test "#940: a removal over a dead bind or unbind that ends leaves it to the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange{ .bind, .unbind }) |change| {
+        errdefer std.debug.print("dead {t}\n", .{change});
+        var set = try Set.init();
+        defer set.deinit();
+        try change.make(&set);
+        try moveImages(&set, true);
+        try dropImages(set.main);
+        try drop_tests.expectLeft(&set, &.{objects}, 2);
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expect(try db.hasObject(zova.objectId("late")));
+        try DeadChange.expectFree(&set);
+    }
 }
 
 test "a killed commit, then a removal that a power loss ends: whole or absent, also where a store keeps the removal and main loses it" {
@@ -990,8 +1137,9 @@ fn moveFiles(set: *Set, comptime name: []const u8, away: bool) !void {
     if (away) try deleteAny(set, name ++ ".zova-shm");
 }
 
-/// A call after the dead removal of an `Under`, which it rolls back before it
-/// is refused, unless it is a relocation, which rolls nothing back.
+/// A call after the dead removal of an `Under`. Recovery rolls that back, but
+/// not if it refuses the call itself (#930), and a relocation rolls nothing
+/// back.
 const Refused = enum {
     /// Another lost store: `fresh` is lost as well.
     unnamed,
@@ -1004,6 +1152,10 @@ const Refused = enum {
     /// `fresh` came back changed.
     relocation,
     open,
+
+    fn rollsBack(self: Refused) bool {
+        return self == .undecidable or self == .in_the_way;
+    }
 
     fn run(self: Refused, set: *Set) !void {
         const fresh: zova.LostStore = .{ .kind = .vector, .name = "fresh" };
@@ -1051,11 +1203,11 @@ const Refused = enum {
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             errdefer std.debug.print("detail: {s}\n", .{detail});
             const told = std.mem.indexOf(u8, detail, "a commit that a crash had interrupted was rolled back, and nothing else was changed") != null;
-            try testing.expectEqual(mutation.len == 0 and self != .relocation, told);
+            try testing.expectEqual(mutation.len == 0 and self.rollsBack(), told);
             try testing.expectEqual(!told, std.mem.indexOf(u8, detail, "nothing was changed") != null);
         }
         // The next refusal has nothing left to roll back.
-        if (self == .undecidable or self == .in_the_way) {
+        if (self.rollsBack()) {
             try testing.expectError(err, self.run(&set));
             const detail = filesystem.takeDetail(err) orelse return error.TestUnexpectedResult;
             errdefer std.debug.print("second detail: {s}\n", .{detail});
@@ -1076,7 +1228,7 @@ test "a call that is refused after it rolled a dead removal back says so" {
 
 test "mutation rollback-untold: a refusal that claims that nothing was changed is caught" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Refused{ .undecidable, .open }) |refused| try refused.expect("rollback-untold");
+    for ([_]Refused{ .undecidable, .in_the_way }) |refused| try refused.expect("rollback-untold");
 }
 
 test "a commit under a dead removal: whole or absent when the removal is killed again at any event that changes a file" {
@@ -1938,6 +2090,14 @@ test "a removal that resolves prepared transactions, killed at any event that ch
     if (!cwal_set.available) return error.SkipZigTest;
     var crash: Crash = .{ .files = true };
     try sweepListed(&crash);
+}
+
+test "mutation relisted-refused-early: a dead removal that keeps a store that was put back out of its set is caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal.fault.mutate = "relisted-refused-early";
+    defer cwal.fault.mutate = "";
+    var crash: Crash = .{ .files = true };
+    try testing.expectError(error.CommitSetNeedsRepair, sweepListed(&crash));
 }
 
 test "a removal that resolves prepared transactions and that a power loss ends: all of it or nothing" {

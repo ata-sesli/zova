@@ -287,14 +287,13 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select value from \"{s}\"._zova_meta where key = 'store_id'", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return if (cwal.lacksTable(db) or damaged(db)) null else error.Sqlite;
     switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {},
         c.SQLITE_DONE => return null,
         else => return if (damaged(db)) null else error.Sqlite,
     }
-    const text = columnText(statement, 0);
-    if (text.len == 0 and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOMEM) return error.Sqlite;
+    const text = columnText(statement, 0) catch return error.Sqlite;
     var id: [32]u8 = undefined;
     if (text.len != 2 * id.len) return null;
     _ = std.fmt.hexToBytes(&id, text) catch return null;
@@ -368,6 +367,8 @@ pub const Applier = struct {
         fail_at: ?FailAt = null,
         /// The most stored envelopes redo applies; 0 means all of them.
         redo_max: usize = 0,
+        /// The caller's patience. Null: the open has its own.
+        patience: ?*cwal.Patience = null,
     };
 
     /// Open the standby whose main file is `main_path` and recover it.
@@ -396,7 +397,7 @@ pub const Applier = struct {
         errdefer applier.map.close();
         removeUnmapped(main_path, &applier.map);
         errdefer if (applier.conn) |conn| conn.close();
-        try applier.openConn();
+        try applier.openConn(options.patience);
         // Under the gate `openConn` kept: the envelope after the record,
         // which an interrupted apply may have committed (recovery keeps it),
         // so that no reader opens at the record with that commit in place.
@@ -685,7 +686,7 @@ pub const Applier = struct {
         const db = self.conn.?.db;
         var statement: ?*c.sqlite3_stmt = null;
         defer _ = c.sqlite3_finalize(statement);
-        if (c.sqlite3_prepare_v2(db, "select slot, role, name, store_id, bound_set_id from main._zova_bound_stores order by slot", -1, &statement, null) != c.SQLITE_OK) {
+        if (cwal.zova_prepare(db, "select slot, role, name, store_id, bound_set_id from main._zova_bound_stores order by slot", -1, 0, &statement, null) != c.SQLITE_OK) {
             // A set that never bound a store has no `_zova_bound_stores`.
             if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(db)), "no such table")) return;
             return error.Sqlite;
@@ -699,14 +700,14 @@ pub const Applier = struct {
             if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
             // A row names a member of the cut: an activation adds both.
             const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
-            const kind = node_state.StoreKind.fromRole(columnText(statement, 1)) orelse return error.ProtocolViolation;
+            const kind = node_state.StoreKind.fromRole(try columnText(statement, 1)) orelse return error.ProtocolViolation;
             var store_id: [32]u8 = undefined;
             var bound_set_id: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&store_id, columnText(statement, 3)) catch return error.ProtocolViolation;
-            _ = std.fmt.hexToBytes(&bound_set_id, columnText(statement, 4)) catch return error.ProtocolViolation;
+            _ = std.fmt.hexToBytes(&store_id, try columnText(statement, 3)) catch return error.ProtocolViolation;
+            _ = std.fmt.hexToBytes(&bound_set_id, try columnText(statement, 4)) catch return error.ProtocolViolation;
             var path_buffer: [max_path_bytes]u8 = undefined;
             const relative = std.fmt.bufPrint(&path_buffer, "{s}" ++ promoted_dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ base, slot, member.incarnation }) catch return error.Io;
-            const o = node_state.Override.init(slot, kind, columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
+            const o = node_state.Override.init(slot, kind, try columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
             node.putOverride(o);
             node.path_adoption_pending |= @as(u32, 1) << @intCast(slot);
         }
@@ -803,7 +804,7 @@ pub const Applier = struct {
                 conn.endCommit();
             }
             var insert: ?*c.sqlite3_stmt = null;
-            if (c.sqlite3_prepare_v2(db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, &insert, null) != c.SQLITE_OK) return error.Sqlite;
+            if (cwal.zova_prepare(db, "insert into temp.zova_page_apply(schema, pgno, data) values (?1, ?2, ?3)", -1, 0, &insert, null) != c.SQLITE_OK) return error.Sqlite;
             defer _ = c.sqlite3_finalize(insert);
             entries = view.entries();
             index = 0;
@@ -990,7 +991,9 @@ pub const Applier = struct {
     /// Open the applier's connection on the apply record's members, with
     /// the map at the record's k as its member list (`applierResolver`).
     // badbox-ignore zig/images-keep-schema: the applier writes members only as page images, never through a table
-    fn openConn(self: *Applier) Error!void {
+    fn openConn(self: *Applier, given: ?*cwal.Patience) Error!void {
+        var own: cwal.Patience = .init(0);
+        const patience = given orelse &own;
         cwal_set.ensureRegistered();
         const cut = &self.applied.cut;
         var path_buffers: [sidecar_module.max_members][max_path_bytes]u8 = undefined;
@@ -1015,6 +1018,7 @@ pub const Applier = struct {
             .resolver = applierResolver,
             .replica = true,
             .hold_gate = true,
+            .patience = patience,
         }) catch |err| {
             if (err != error.OpenAgain) return err;
             // A promotion gave up the lock that this applier has now, and
@@ -1023,7 +1027,7 @@ pub const Applier = struct {
             if ((promoting(self.main_path) or !sidecar_module.exists(self.main_path)) and !cwal.fault.mutated("standby-waits-for-promotion")) return error.Busy;
             // Only this applier's lock lets anyone change what the record
             // says, so nothing has to be read again.
-            os.sleepUs(1000);
+            if (!patience.pause(1000)) return error.Busy;
             continue;
         };
         errdefer conn.close();
@@ -1071,7 +1075,7 @@ pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
 
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(conn.db, "select slot, role, name from main._zova_bound_stores", -1, &statement, null) != c.SQLITE_OK) {
+    if (cwal.zova_prepare(conn.db, "select slot, role, name from main._zova_bound_stores", -1, 0, &statement, null) != c.SQLITE_OK) {
         if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(conn.db)), "no such table")) return;
         return error.Sqlite;
     }
@@ -1083,15 +1087,20 @@ pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
         if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
         const incarnation = state[@intCast(slot)] orelse continue;
         var schema_buffer: [96]u8 = undefined;
-        const schema = cwal_set.memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+        const role = columnText(statement, 1) catch return error.Sqlite;
+        const name = columnText(statement, 2) catch return error.Sqlite;
+        const schema = cwal_set.memberSchemaName(&schema_buffer, role, name) orelse return error.ProtocolViolation;
         var path_buffer: [max_path_bytes]u8 = undefined;
         const path = memberPath(&path_buffer, main_path, @intCast(slot), incarnation) catch return error.Io;
         try out.set(@intCast(slot), path, schema);
     }
 }
 
-fn columnText(statement: ?*c.sqlite3_stmt, index: c_int) []const u8 {
-    const text = c.sqlite3_column_text(statement, index) orelse return "";
+/// The text of a column, "" for null. An error if there was no memory for it:
+/// "" would be another role or name than the row has (#912).
+fn columnText(statement: ?*c.sqlite3_stmt, index: c_int) error{NoMemory}![]const u8 {
+    const text = c.sqlite3_column_text(statement, index) orelse
+        return if (c.sqlite3_errcode(c.sqlite3_db_handle(statement)) & 0xff == c.SQLITE_NOMEM) error.NoMemory else "";
     return std.mem.span(text);
 }
 
@@ -1113,8 +1122,8 @@ fn resolveError(err: Error) cwal.Error {
 /// redid (#363). With an applier open, the standby is consistent at its last
 /// commit and nothing is done (null). Like an ordinary CWAL handle that
 /// finds itself alone, a read-only open can so write to the standby's files.
-pub fn recoverForReader(main_path: []const u8) Error!?Applier {
-    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1 }) catch |err| switch (err) {
+pub fn recoverForReader(main_path: []const u8, patience: *cwal.Patience) Error!?Applier {
+    return Applier.open(std.heap.c_allocator, main_path, .{ .redo_max = 1, .patience = patience }) catch |err| switch (err) {
         error.Busy => return null,
         else => return err,
     };
@@ -1189,7 +1198,7 @@ fn memberMarker(db: ?*c.sqlite3, schema: []const u8) Error!u64 {
     const sql = std.fmt.bufPrintSentinel(&sql_buffer, "select txn from \"{s}\"." ++ cwal.marker_table ++ " where k = 0", .{schema}, 0) catch return error.Io;
     var statement: ?*c.sqlite3_stmt = null;
     defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return error.Sqlite;
     return switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse error.ProtocolViolation,
         c.SQLITE_DONE => 0,
@@ -1356,7 +1365,7 @@ fn stepInsert(conn: *cwal.Conn, insert: ?*c.sqlite3_stmt) Error!void {
 
 fn queryInt(db: ?*c.sqlite3, sql: [:0]const u8) Error!u64 {
     var statement: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db, sql.ptr, -1, &statement, null) != c.SQLITE_OK) return error.Sqlite;
+    if (cwal.zova_prepare(db, sql.ptr, -1, 0, &statement, null) != c.SQLITE_OK) return error.Sqlite;
     defer _ = c.sqlite3_finalize(statement);
     if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.Sqlite;
     return std.math.cast(u64, c.sqlite3_column_int64(statement, 0)) orelse error.Sqlite;

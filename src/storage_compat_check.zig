@@ -302,6 +302,7 @@ fn readManifest(allocator: std.mem.Allocator, entries: *std.ArrayListUnmanaged(M
     }
 }
 
+// badbox-ignore zig/panics-on-full-disk: a check that only runs in the repository
 fn copyFixtureInto(allocator: std.mem.Allocator, name: []const u8, destination: []const u8) !void {
     const source = try fixturePath(allocator, name);
     try cwd().copyFile(source, cwd(), destination, io(), .{});

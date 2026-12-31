@@ -83,6 +83,15 @@ pub fn refuseMemberOutOfWal(member: []const u8, mode: []const u8) Error {
     return error.BoundStoreInvalid;
 }
 
+/// `refuseMemberOutOfWal` for the file at `member`, whose header `fileIsWal`
+/// read. One that is no database at all has no journal mode, and gets no
+/// detail here: `damaged_store.zig` names it.
+pub fn refuseFileOutOfWal(member: []const u8) Error {
+    var magic: [16]u8 = undefined;
+    if ((cwal_set.readDatabaseBytes(member, &magic, 0) catch .short) == .full and !std.mem.eql(u8, &magic, "SQLite format 3\x00") and !cwal_set.mutated("zeroed-out-of-wal")) return error.BoundStoreInvalid;
+    return refuseMemberOutOfWal(member, "rollback");
+}
+
 /// Refuse the set when the attached `schema`, the file `member`, is not
 /// in WAL mode, naming the mode SQLite reports.
 pub fn refuseSchemaOutOfWal(db: *sqlite.Database, schema: [:0]const u8, member: []const u8) Error!void {

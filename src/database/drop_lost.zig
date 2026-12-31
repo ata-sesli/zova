@@ -129,8 +129,13 @@ fn verifyAll(self: *Drop, owners: []const ?*sqlite.c.sqlite3) Error!void {
         slots |= @as(u32, 1) << @intCast(row.slot);
     }
     for (rows.items) |*row| {
-        if (slots & (@as(u32, 1) << @intCast(row.slot)) != 0 or !paths.isMissingPath(row.path)) continue;
+        if (slots & (@as(u32, 1) << @intCast(row.slot)) != 0) continue;
         if (findMove(self.moves, row.kind, row.name) != null) continue;
+        switch (paths.presence(row.path)) {
+            .absent => {},
+            .present => continue,
+            .unknown => return refuseUnknown(row.kind, row.name, row.path),
+        }
         const err = if (paths.ensurePathExists(row.path)) |_| error.Busy else |e| e;
         filesystem.setDetail(err, "the {s} \"{s}\" is not at its recorded path {s} either; nothing was changed. If it is lost too, name every lost store in one call; if it was moved, name its new path in the same call", .{ row.kind.role(), row.name, row.path });
         return err;
@@ -152,11 +157,21 @@ fn notBound(store: LostStore, moves: []const StoreMove) Error {
 }
 
 /// A store with a file at its recorded path is not lost, whatever the file
-/// holds: only the caller can say that it is of no use.
+/// holds: only the caller can say that it is of no use. Nor is one lost whose
+/// path does not answer (#922).
 fn refusePresent(kind: StoreKind, name: []const u8, path: []const u8) Error!void {
-    if (paths.isMissingPath(path)) return;
+    switch (paths.presence(path)) {
+        .absent => return,
+        .present => {},
+        .unknown => return refuseUnknown(kind, name, path),
+    }
     filesystem.setDetail(error.BoundStoreExists, "there is a file at {s}, the recorded path of the {s} \"{s}\", so the store is not lost; nothing was changed. To remove a store that still opens, unbind it; if the store was moved and this is another file, relocate it to its new path; if this file is not the store and the store is lost, move it away first", .{ path, kind.role(), name });
     return error.BoundStoreExists;
+}
+
+fn refuseUnknown(kind: StoreKind, name: []const u8, path: []const u8) Error {
+    filesystem.setDetail(error.CantOpen, "the system does not say whether there is a file at {s}, the recorded path of the {s} \"{s}\", so the store may not be lost; nothing was changed. " ++ paths.unknown_advice, .{ path, kind.role(), name });
+    return error.CantOpen;
 }
 
 /// Remove the stores from the set that `conn` opened without them, in one
@@ -202,9 +217,18 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
     // Nor does an open refuse any more the changed files that the caller
     // accepts. After the commit this would be too late: it can write into
     // the WAL of such a file, which `relocateStores` then refuses.
-    if (relocation != null) {
-        conn.acceptChanged() catch |err| return cwal_set.mapError(err);
-        if (!mutated("drop-accepts-late")) conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+    if (relocation != null) conn.acceptChanged() catch |err| return cwal_set.mapError(err);
+    const lives = conn.liveNow();
+    var committed = false;
+    // Main still has the stores at the old paths then, where another file can
+    // be (#931).
+    errdefer if (!committed and relocation != null) conn.liveBack(conn.changed, &lives, false);
+    if (relocation != null and !mutated("drop-accepts-late")) {
+        conn.acceptedSaved() catch |err| return cwal_set.mapError(err);
+        // The commit writes no database file. A death before it leaves the
+        // stamps of the accepted files, so no other one is taken at the old
+        // paths.
+        if (!mutated("drop-stamps-late")) conn.acceptedStamped();
     }
     // No checkpoint before the commit (`Conn.lost_pending`): a commit of main
     // that a lost store lacks must stay in main's WAL until then. If the
@@ -233,8 +257,10 @@ pub fn save(result_allocator: std.mem.Allocator, conn: *cwal_set.Conn, db: *sqli
         errdefer for (rows.items) |*row| cwal_set.storeStays(conn, row.slot);
         for (rows.items) |*row| try cwal_set.storeLeaving(conn, row.slot);
         try db.commit();
+        committed = true;
     }
     conn.lostRemoved();
+    if (relocation != null and mutated("drop-stamps-late")) conn.acceptedStamped();
     cwal_set.hit("drop-durable");
     // The stores are removed. What follows also happens at the next open or
     // checkpoint, so a failure is not the caller's.

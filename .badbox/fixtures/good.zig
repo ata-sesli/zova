@@ -300,6 +300,11 @@ fn compactSource(self: *Db, copy: *sqlite.Database) Error!void {
     try copy.exec("pragma main.auto_vacuum = incremental");
 }
 
+fn mainChanged(self: *Db, version: u32) Error!bool {
+    if (try self.dataVersion("main") != version) return true;
+    return false;
+}
+
 fn stepOnce(self: *Statement) c_int {
     return stepRaw(self.handle);
 }
@@ -341,4 +346,41 @@ fn undoCertain(conn: *Conn, slot: u8, path: [:0]const u8) Error!Undo {
 
 fn openMember(path: [:0]const u8) Error!c_int {
     return os.open(path, .{}) catch |err| return if (err == error.NotFound) error.ReplicationNeedsBootstrap else error.Io;
+}
+
+// zig/raw-prepare (#924)
+fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
+    var statement: ?*c.sqlite3_stmt = null;
+    return sqlite.zova_prepare(db, sql, -1, 0, &statement, null) == c.SQLITE_OK;
+}
+
+fn stepLostPart(self: *Statement, handle: *c.sqlite3, before: Before, frame: *Running) Error!Step {
+    const result = self.stepChecked(frame);
+    if (frame.lostPart()) return partLost(handle);
+    if (before.gone(handle)) before.lost(handle);
+    return result;
+}
+
+fn argumentText(value: ?*c.sqlite3_value) error{NoMemory}![]const u8 {
+    const text = c.sqlite3_value_text(value) orelse
+        return if (c.sqlite3_value_type(value) == c.SQLITE_NULL) "" else error.NoMemory;
+    return text[0..@intCast(c.sqlite3_value_bytes(value))];
+}
+
+// zig/panics-on-windows (#938)
+fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!void {
+    const copy = cwd.openFile(io(), to, .{ .mode = .read_write }) catch return error.Io;
+    defer copy.close(io());
+    copy.setTimestamps(io(), .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
+}
+
+// zig/panics-on-full-disk (#938)
+fn copyBeside(source: std.Io.File, copy: std.Io.File, buf: []u8) Error!void {
+    var done: u64 = 0;
+    while (true) {
+        const len = source.readPositionalAll(io(), buf, done) catch return error.Io;
+        if (len == 0) return;
+        copy.writePositionalAll(io(), buf[0..len], done) catch return error.Io;
+        done += len;
+    }
 }

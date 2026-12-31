@@ -632,11 +632,7 @@ fn assignConstraint(idx: *c.sqlite3_index_info, column_index: c_int, argv_index:
 
 fn valueText(value: *c.sqlite3_value) Error![]const u8 {
     if (c.sqlite3_value_type(value) != c.SQLITE_TEXT) return error.InvalidArgument;
-    const ptr = c.sqlite3_value_text(value) orelse return "";
-    const len = c.sqlite3_value_bytes(value);
-    if (len < 0) return error.InvalidArgument;
-    const many: [*]const u8 = @ptrCast(ptr);
-    return many[0..@intCast(len)];
+    return sqlite.valueText(value);
 }
 
 fn parseDirection(value: []const u8) Error!graph.GraphNeighborDirection {

@@ -3463,14 +3463,36 @@ fn walStart(s: *Scenario) ![32]u8 {
 }
 
 /// E2: t1 restarts m1's WAL in the wal-index, and the write of the new WAL
-/// header fails. Its rollback leaves the old WAL whole and fences t1, and
-/// recovery puts m1 back as it was. `discard-old-wal` cuts the WAL to the
-/// old header, and t1 dies there: then it cannot be told from a WAL that
-/// lost commits (E3).
+/// header fails. Its rollback finishes the restart (#874), and t1 dies there:
+/// the WAL has the new header and no frame, and nothing is lost.
 fn headerFailed(s: *Scenario) !void {
     const a = try s.proc("a", .{ .env = &.{
         .{ "CWAL_FAIL_TAG", "write-wal" },       .{ "CWAL_FAIL_AT", "1" },  .{ "CWAL_SEED", "1" },
         .{ "CWAL_CRASH_TAG", "rollback-fsync" }, .{ "CWAL_CRASH_AT", "1" },
+    } });
+    const d = try s.proc("d", .{ .wait_ms = 1000 });
+    try fillWal(s, d, true);
+    const before = View.of(d.read());
+    const old = try walStart(s);
+    _ = a.begin(1, 0, 6, 'd');
+    _ = a.put(1, 0);
+    _ = a.put(2, 0);
+    s.note("t1 commit: {?s}", .{a.commit(3000)});
+    a.kill();
+    s.note("m1's WAL: {d} bytes", .{walSize(s, 1)});
+    if (walSize(s, 1) != 32 or std.mem.eql(u8, &old, &try walStart(s))) s.violation("RESTART the restart of m1's WAL was not finished", .{});
+    _ = try WalIndex.of(s, "after t1");
+    try recoveredAll(s, d, &before);
+}
+
+/// E2: as `headerFailed`, but the rollback can't write that header either. It
+/// leaves the old WAL whole and fences t1, and recovery puts m1 back as it
+/// was. `discard-old-wal` cuts the WAL to the old header, and t1 dies there:
+/// then it cannot be told from a WAL that lost commits (E3).
+fn restartFailed(s: *Scenario) !void {
+    const a = try s.proc("a", .{ .env = &.{
+        .{ "CWAL_FAIL_TAG", "write-wal,rollback-restart" }, .{ "CWAL_FAIL_AT", "1" },  .{ "CWAL_FAIL_STICKY", "1" }, .{ "CWAL_SEED", "1" },
+        .{ "CWAL_CRASH_TAG", "rollback-fsync" },            .{ "CWAL_CRASH_AT", "1" },
     } });
     const d = try s.proc("d", .{ .wait_ms = 1000 });
     try fillWal(s, d, true);
@@ -3999,8 +4021,10 @@ test "mw C3 failed sync" {
 }
 
 test "mw C3 fenced commit, then the last close" {
+    // A close undoes a failed commit of its own handle first (#892): without
+    // the mutation of that rule, the other one would change nothing.
     try directed("C3 fenced close", 2, c3FencedClose, both, &.{
-        .{ .mode = .declared, .mutate = "close-ignores-fence" },
+        .{ .mode = .declared, .mutate = "failed-commit-closed,close-ignores-fence" },
     });
 }
 
@@ -4040,9 +4064,11 @@ test "mw C4 two torn commits" {
 }
 
 test "mw C5 recovery rule" {
+    // Without `dropped-same-pass`, the pass ends before it uses the wrong rule
+    // on the older commit, and the next one finds that commit in both members.
     try directed("C5 != recovery rule", 2, c5, both, &.{
-        .{ .mode = .occ, .mutate = "ne-rule" },
-        .{ .mode = .declared, .mutate = "ne-rule" },
+        .{ .mode = .occ, .mutate = "ne-rule,dropped-same-pass" },
+        .{ .mode = .declared, .mutate = "ne-rule,dropped-same-pass" },
     });
 }
 
@@ -4350,7 +4376,7 @@ test "mw P2 outside work on a store no live handle has mapped (#416)" {
 }
 
 test "mw P3 outside work on a closed set with a torn commit (#416)" {
-    try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check" }});
+    try directed("P3 a write", 3, outsideAfterAll(.write), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,no-backfill-check,dropped-twice" }});
     // Recovery looks again after it dropped a commit (#630), and would refuse
     // what the VACUUM left at once.
     try directed("P3 a VACUUM", 3, outsideAfterAll(.vacuum), &.{.declared}, &.{.{ .mode = .declared, .mutate = "foreign-closed-ok,recovered-once" }});
@@ -4358,8 +4384,9 @@ test "mw P3 outside work on a closed set with a torn commit (#416)" {
 
 test "mw R6 an outside checkpoint during recovery's truncation is kept out (#528)" {
     // On Windows the mutation drops no lock: closing a file leaves those of
-    // other handles.
-    const mutations: []const Run = if (@import("builtin").os.tag == .windows) &.{} else &.{.{ .mode = .declared, .mutate = "raw-db-file" }};
+    // other handles. Recovery takes the locks again for the pass that cuts, so
+    // the mistake shows only when each pass cuts what it found (#930).
+    const mutations: []const Run = if (@import("builtin").os.tag == .windows) &.{} else &.{.{ .mode = .declared, .mutate = "raw-db-file,cut-each-pass" }};
     try directed("R6 outside checkpoint at recover-truncate", 3, outsideDuringRecovery, &.{.declared}, mutations);
 }
 
@@ -4442,7 +4469,8 @@ test "mw E1 recovery of a restarted WAL dies as it lowers nBackfillAttempted (#4
 
 test "mw E2 a failed commit dies after it emptied a restarted WAL (#416)" {
     try directed("E2 death in the rollback of a failed commit", 3, discardDied, both, &.{.{ .mode = .declared, .mutate = "emptied-wal-unknown" }});
-    try directed("E2 the WAL header of a restart fails", 3, headerFailed, both, &.{.{ .mode = .declared, .mutate = "discard-old-wal" }});
+    try directed("E2 the WAL header of a restart fails", 3, headerFailed, both, &.{.{ .mode = .declared, .mutate = "restart-unfinished" }});
+    try directed("E2 the restart can't be finished", 3, restartFailed, both, &.{.{ .mode = .declared, .mutate = "restart-unfinished,discard-old-wal" }});
 }
 
 test "mw E3 a WAL emptied from outside is not taken for one the set emptied (#416)" {

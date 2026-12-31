@@ -172,7 +172,9 @@ pub const Checker = struct {
             defer self.allocator.free(finding);
             const unread = isReadError(finding);
             const doubt: Doubt = if (unread) .none else self.doubtOf(finding, place) catch |err| return .{ .failed = try self.errorFailure(place, err) };
-            if (doubt == .order) continue;
+            // `quick_check` leaves the order of a table to `integrity_check`,
+            // which some tables refuse.
+            if (doubt == .order or (comptime std.mem.eql(u8, check, "quick_check")) and doubt == .open and keyOrderTable(finding) != null) continue;
             return .{ .failed = .{
                 .err = if (unread) error.SqliteError else error.CheckFailed,
                 .damage = !unread,
@@ -210,18 +212,8 @@ pub const Checker = struct {
     };
 
     fn doubtOf(self: *Checker, finding: []const u8, place: Place) !Doubt {
-        const key_order = "row not in PRIMARY KEY order for ";
-        if (std.mem.startsWith(u8, finding, key_order)) {
-            // The table itself is in this order: there is no second copy.
-            var stmt = try self.db.prepare(
-                \\select 1 from pragma_index_list(?1, ?2) l, pragma_index_xinfo(l.name, ?2) x
-                \\where l.origin = 'pk' and x.key and x.coll <> 'BINARY' collate nocase
-            );
-            defer stmt.deinit();
-            try stmt.bindText(1, finding[key_order.len..]);
-            try stmt.bindText(2, place.schema);
-            return if (try stmt.step() == .row) .open else .none;
-        }
+        // The table itself is in this order: there is no second copy.
+        if (keyOrderTable(finding)) |table| return if (try keyOrderReplaceable(self.db, place.schema, table)) .open else .none;
 
         const index_word = " index ";
         const at = std.mem.indexOf(u8, finding, index_word) orelse return .none;
@@ -323,6 +315,24 @@ const compare_sql =
     \\      or (select sum(1) %s) is not (select sum(1) %s)', text, ix, text, tab, text, tab, text, ix, ix, tab)
     \\from list, source where (select name from alias) is not null
 ;
+
+/// The table that `finding` says is not in the order of its primary key.
+pub fn keyOrderTable(finding: []const u8) ?[]const u8 {
+    return std.mem.cutPrefix(u8, finding, "row not in PRIMARY KEY order for ");
+}
+
+/// Whether the primary key of a WITHOUT ROWID `table` uses a collation that
+/// the application can replace, so that only the application knows its order.
+pub fn keyOrderReplaceable(db: *zova.sqlite.Database, schema: []const u8, table: []const u8) !bool {
+    var stmt = try db.prepare(
+        \\select 1 from pragma_index_list(?1, ?2) l, pragma_index_xinfo(l.name, ?2) x
+        \\where l.origin = 'pk' and x.key and x.coll <> 'BINARY' collate nocase
+    );
+    defer stmt.deinit();
+    try stmt.bindText(1, table);
+    try stmt.bindText(2, schema);
+    return try stmt.step() == .row;
+}
 
 const replaceable_note = "; if the application replaces a function or collation that this index uses, such as lower() or NOCASE, the file can be healthy";
 

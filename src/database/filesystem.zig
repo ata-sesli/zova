@@ -16,6 +16,7 @@ const wasm_opfs = @import("paths.zig").wasm_opfs;
 const emptied_file = @import("emptied_file.zig");
 const sqlite = @import("../sqlite.zig");
 const mapSqliteResultCode = @import("metadata.zig").mapSqliteResultCode;
+const cwal_set = @import("cwal_set.zig");
 
 pub const Location = union(enum) {
     /// A local filesystem this process can write in.
@@ -224,6 +225,11 @@ pub fn clearDetail() void {
     detail = null;
 }
 
+/// Whether this thread's last refusal was `err` and has a detail.
+pub fn hasDetail(err: anyerror) bool {
+    return (detail orelse return false) == err;
+}
+
 /// The detail of this thread's last refusal, if it was `err`. Clears it.
 pub fn takeDetail(err: anyerror) ?[]const u8 {
     const recorded = detail orelse return null;
@@ -262,6 +268,7 @@ pub fn refuseEmptied(path: []const u8, err: Error) Error!void {
 // badbox-ignore zig/existing-file-opened-unchecked: this is the check
 pub fn openExisting(path: [:0]const u8, flags: sqlite.OpenFlags) Error!sqlite.Database {
     try refuseEmptied(path, error.NotZovaDatabase);
+    if (cwal_set.readsPrivately(path)) return cwal_set.openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
     return sqlite.Database.openWithFlags(path, flags);
 }
 
@@ -332,6 +339,7 @@ pub fn openImmutable(path: [:0]const u8) Error!sqlite.Database {
     try refuseEmptied(path, error.NotZovaDatabase);
     const uri = try immutableUri(std.heap.c_allocator, path);
     defer std.heap.c_allocator.free(uri);
+    if (cwal_set.readsPrivately(path)) return cwal_set.openThroughVfs(uri, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI);
     var raw: ?*sqlite.c.sqlite3 = null;
     const rc = sqlite.c.sqlite3_open_v2(uri.ptr, &raw, sqlite.c.SQLITE_OPEN_READONLY | sqlite.c.SQLITE_OPEN_URI, null);
     if (rc != sqlite.c.SQLITE_OK) {

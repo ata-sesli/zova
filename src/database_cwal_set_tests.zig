@@ -1125,6 +1125,9 @@ test "a copy takes nothing over from the coordination files a deleted database l
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fmt.bufPrint(&buffer, "{s}{s}", .{ path, suffix })) catch {};
         };
+        // Else the new main can look like the old one, and its store like one
+        // that was changed.
+        try @import("zova_test_support.zig").testingNextFileTime();
         // The files a copy is refused beside; the test below has them.
         if (deleted == .replicating) for ([_][]const u8{ "copy.zova-repl", "copy.zova-node" }) |left| try tmp.dir.deleteTree(std.testing.io, left);
 

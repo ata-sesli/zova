@@ -3,7 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const sqlite_dir = b.path("../../vendor/sqlite3.53.4");
+    const sqlite_dir = b.path("../../vendor/sqlite3.55.0");
 
     const c_headers = b.addTranslateC(.{
         .root_source_file = b.path("src/csys.h"),
@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     module.addIncludePath(sqlite_dir);
     module.addCSourceFile(.{
         .file = switch (impl) {
-            .prototype => b.path("../../vendor/sqlite3.53.4/sqlite3.c"),
+            .prototype => b.path("../../vendor/sqlite3.55.0/sqlite3.c"),
             .integrated => b.path("../../src/zova_sqlite.c"),
         },
         .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_SNAPSHOT", "-DSQLITE_MAX_ATTACHED=31" },

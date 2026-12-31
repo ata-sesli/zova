@@ -153,6 +153,8 @@ fn sweepCommit(replicated: bool, only: ?*const Call, mutation: [:0]const u8) !?a
     }
     var closed = try Files.read(set.tmp.dir);
     defer closed.deinit();
+    // Files that are put back get a later time than the close recorded.
+    try support.testingNextFileTime();
     if (only == null and !replicated) try expectUntouched(&case, &closed);
     var at: u64 = 1;
     while (at < 400) : (at += 1) {
@@ -161,6 +163,8 @@ fn sweepCommit(replicated: bool, only: ?*const Call, mutation: [:0]const u8) !?a
         try testing.expect(ended != .failed);
         var died = try Files.read(set.tmp.dir);
         defer died.deinit();
+        // Or than the open of the child that died.
+        try support.testingNextFileTime();
         errdefer std.debug.print("#805 killed at file change {d}, replicated: {}\n", .{ at, replicated });
         if (only) |call| {
             membership.setMutation(mutation);

@@ -152,6 +152,34 @@ const DbFile = struct {
     }
 };
 
+/// A database file that no other connection can open while this is
+/// (private_files.zig). This process's own connections to it take no lock.
+pub const LockedFile = struct {
+    file: DbFile,
+
+    /// `InUse` if a connection has it open; `Busy` if one lets no other in, as
+    /// this does, or writes.
+    pub fn open(path: []const u8) (Error || error{InUse})!LockedFile {
+        const file = try DbFile.open(path, true) orelse return error.Io;
+        errdefer file.close();
+        const lock = file.file().pMethods.*.xLock.?;
+        if (lock(file.file(), c.SQLITE_LOCK_SHARED) != c.SQLITE_OK) return error.Busy;
+        // One of several that come here together gets this lock. The others
+        // leave, and until then they look like a connection.
+        if (lock(file.file(), c.SQLITE_LOCK_RESERVED) != c.SQLITE_OK) return error.Busy;
+        const started = os.monotonicNs();
+        while (lock(file.file(), c.SQLITE_LOCK_EXCLUSIVE) != c.SQLITE_OK) {
+            if (os.monotonicNs() - started > 250 * std.time.ns_per_ms) return error.InUse;
+            os.sleepUs(1000);
+        }
+        return .{ .file = file };
+    }
+
+    pub fn close(self: LockedFile) void {
+        self.file.close();
+    }
+};
+
 /// What `readDatabaseFile` found.
 pub const Read = enum { missing, short, full };
 

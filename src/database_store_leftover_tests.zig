@@ -1,6 +1,6 @@
 //! What a dead process leaves beside a store file: a WAL without a frame
 //! (#886), and the record of the database that has the store, `-cwal-own`
-//! (#894). Built with CWAL's test hooks (build.zig: test-cwal-membership).
+//! (#894), also when a power loss took that record (#917). Built with CWAL's test hooks (build.zig: test-cwal-membership).
 
 const std = @import("std");
 const zova = @import("zova.zig");
@@ -459,7 +459,8 @@ const Beside = struct {
     }
 
     fn onPoint(name: []const u8) void {
-        if (!std.mem.eql(u8, name, "open-gated")) return;
+        // The open holds the store, whose record is still to be written.
+        if (!std.mem.eql(u8, name, "recover-begin")) return;
         cwal.test_delay.point_hook = null;
         if (!same) return opens();
         thread = std.Thread.spawn(.{}, opens, .{}) catch @panic("no thread");
@@ -503,4 +504,318 @@ test "#894 mutation own-recovery-busy: an open of the same database fails" {
     setMutation("own-recovery-busy");
     defer setMutation("");
     if (try Beside.run(true)) |err| try testing.expectEqual(error.Busy, err) else return error.MutationNotCaught;
+}
+
+// ---------------------------------------------------------------------------
+// A store whose record is lost (#917)
+// ---------------------------------------------------------------------------
+
+/// How the first database still names the store that the second one took.
+const Named = enum {
+    /// Its unbind is committed, but its database file has the row.
+    unbound,
+    /// Its bind died and left the key.
+    key,
+    /// It lists the store: it was away while the second one bound it.
+    listed,
+};
+
+fn unbindStore(main: [:0]const u8) !void {
+    var db = try open(main);
+    defer db.deinit();
+    try db.unbindNamedStore(.vector, "img");
+}
+
+/// Bind the store and write to both files. `CWAL_KILL` ends it at a step of
+/// the bind, or once the write is acknowledged.
+fn bindAndWrite(main: [:0]const u8, store: [:0]const u8) !void {
+    var db = try open(main);
+    defer db.deinit();
+    try db.bindNamedStore(.vector, "img", store);
+    try (try (try db.storeView(.vector, "img")).vectors()).createVectorCollection("v", .{ .dimensions = 2, .metric = .l2 });
+    try db.exec("insert into main.x values (2)");
+    cwal.test_delay.hit("second-written");
+}
+
+/// The first database names the store as `named` says. The second one binds it
+/// and dies at `at`, and then the store's record is `left`. Each opens, twice:
+/// the second one with all it was told is saved, the first one without the
+/// store, or not at all if it lists it.
+fn lostRecord(named: Named, at: []const u8, left: []const u8, second_first: bool) !void {
+    errdefer std.debug.print("#917 {t}, second dies at {s}, record of {d} bytes, second opens first {}\n", .{ named, at, left.len, second_first });
+    var d = Dir.init();
+    defer d.deinit();
+    const first = try d.path("first.zova");
+    const second = try d.path("second.zova");
+    const store = try d.path("store.zova");
+    for ([_][:0]const u8{ first, second }) |path| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table main.x(a); insert into main.x values (1)");
+    }
+    try zova.createVectorStore(store);
+    if (named != .key) try bindStore(first, store);
+    var child = switch (named) {
+        .unbound => try cwal_child.spawn(unbindStore, .{first}, .{ .env = &.{.{ "CWAL_KILL", "unbind-committed" }} }),
+        .key => try cwal_child.spawn(bindStore, .{ first, store }, .{ .env = &.{.{ "CWAL_KILL", "bind-pending" }} }),
+        .listed => null,
+    };
+    if (child) |*c| try testing.expectEqual(.killed, try cwal_child.outcome(c));
+    const cwd = std.Io.Dir.cwd();
+    const away = try d.path("away.zova");
+    if (named == .listed) try cwd.rename(first, cwd, away, testing.io);
+    var taking = try cwal_child.spawn(bindAndWrite, .{ second, store }, .{ .env = &.{.{ "CWAL_KILL", at }} });
+    try testing.expectEqual(.killed, try cwal_child.outcome(&taking));
+    if (named == .listed) try cwd.rename(away, cwd, first, testing.io);
+    try write(&d, store, "-cwal-own", left);
+
+    const written = std.mem.eql(u8, at, "second-written");
+    for (0..4) |turn| {
+        if (second_first == (turn % 2 == 0)) {
+            var db = try open(second);
+            defer db.deinit();
+            try testing.expectEqual(@as(i64, if (written) 2 else 1), try count(&db, "select count(*) from main.x"));
+            if (db.storeView(.vector, "img")) |view| {
+                try testing.expectEqual(written, try (try view.vectors()).hasVectorCollection("v"));
+            } else |err| {
+                try testing.expectEqual(error.BoundStoreNotFound, err);
+                try testing.expect(!written and !std.mem.eql(u8, at, "bind-committed"));
+            }
+            try membership.expectHealthy(&db);
+        } else if (named == .listed) {
+            try testing.expectError(error.MemberOwned, open(first));
+        } else {
+            var db = try open(first);
+            defer db.deinit();
+            try testing.expectEqual(1, try count(&db, "select count(*) from main.x"));
+            try testing.expectError(error.BoundStoreNotFound, db.storeView(.vector, "img"));
+            try membership.expectHealthy(&db);
+        }
+    }
+    // The second database goes on with the store, or can bind it again.
+    var db = try open(second);
+    defer db.deinit();
+    if (db.storeView(.vector, "img")) |_| {} else |_| try db.bindNamedStore(.vector, "img", store);
+    try (try (try db.storeView(.vector, "img")).vectors()).createVectorCollection("after", .{ .dimensions = 2, .metric = .l2 });
+}
+
+test "#917 a store without a record, which another database bound since, stays that database's" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Named{ .unbound, .key, .listed }) |named| for ([_][]const u8{ "bind-attached", "bind-committed", "second-written" }) |at| {
+        // If a database lists a store and another one's bind of it died,
+        // nothing without the record shows whose it is.
+        if (named == .listed and std.mem.eql(u8, at, "bind-attached")) continue;
+        for ([_][]const u8{ "", "cwal-2\n/tmp/fir", "\x00\x00\x00\x00\x00\x00\x00\x00" }, 0..) |left, i| for ([_]bool{ false, true }) |second_first| {
+            if (i > 0 and !std.mem.eql(u8, at, "second-written")) continue;
+            try lostRecord(named, at, left, second_first);
+        };
+    };
+}
+
+/// A power loss during a checkpoint left the page with the store's binding
+/// damaged, and the store without a record. The database that has the store
+/// does not take it for another one's: `in_wal`, the WAL still has the page and
+/// the set opens; otherwise the open says that the file is damaged, changes
+/// nothing, and the set opens once the file is whole again.
+fn damagedBinding(in_wal: bool) !void {
+    errdefer std.debug.print("#917 the binding's page is damaged, in the WAL {}\n", .{in_wal});
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    {
+        var db = try Database.create(main);
+        defer db.deinit();
+    }
+    try zova.createVectorStore(store);
+    const root: usize = blk: {
+        var db = try @import("sqlite.zig").Database.openWithFlags(store, .read_only);
+        defer db.deinit();
+        var stmt = try db.prepare("select rootpage from sqlite_schema where name = '_zova_meta'");
+        defer stmt.deinit();
+        try testing.expect(try stmt.step() == .row);
+        break :blk @intCast(stmt.columnInt64(0));
+    };
+    // The activation writes the binding, and nothing checkpoints it.
+    if (in_wal) try testing.expectEqual(.killed, try bindIn(main, store, &.{.{ "CWAL_KILL", "bind-committed" }})) else try bindStore(main, store);
+    const whole = try read(&d, store, "");
+    const page_size = std.mem.readInt(u16, whole[16..18], .big);
+    const torn = try d.arena.allocator().dupe(u8, whole);
+    @memset(torn[(root - 1) * page_size ..][0..page_size], 0xff);
+    try write(&d, store, "", torn);
+    try write(&d, store, "-cwal-own", "");
+    if (!in_wal) {
+        cwal_child.setHooks(&.{.{ "CWAL_MUTATE", if (cwal.fault.mutate.len == 0) "changed-unseen,live-unseen" else "changed-unseen,live-unseen,unread-binding-refused" }});
+        defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+        for (0..2) |_| try testing.expectError(error.Corrupt, open(main));
+        try testing.expect(std.mem.eql(u8, torn, try read(&d, store, "")));
+        try write(&d, store, "", whole);
+    }
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "changed-unseen,live-unseen" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    for (0..2) |_| {
+        var db = try open(main);
+        defer db.deinit();
+        _ = try db.storeView(.vector, "img");
+        try membership.expectHealthy(&db);
+    }
+    try testing.expectEqualStrings("main.zova", recorded(try read(&d, store, "-cwal-own")) orelse return error.NoRecord);
+}
+
+/// The store loses its record while a handle has the set open, so that a
+/// second one recovers nothing. It opens the store by its binding; `replaced`:
+/// the file there is one that another database bound, which it leaves alone.
+fn lostBeside(replaced: bool) !void {
+    errdefer std.debug.print("#917 beside an open handle, {s}\n", .{if (replaced) "another store" else "the same store"});
+    var d = Dir.init();
+    defer d.deinit();
+    const main = try d.path("main.zova");
+    const store = try d.path("store.zova");
+    const other = try d.path("other.zova");
+    for ([_][:0]const u8{ main, other }, [_][:0]const u8{ store, try d.path("second.zova") }) |path, own| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try zova.createVectorStore(own);
+        try bindStore(path, own);
+    }
+    var first = try open(main);
+    defer first.deinit();
+    try d.tmp.dir.deleteFile(testing.io, "store.zova-cwal-own");
+    if (replaced) {
+        for ([_][]const u8{ "", "-wal", "-shm" }) |suffix| {
+            const name = try std.fmt.allocPrint(d.arena.allocator(), "store.zova{s}", .{suffix});
+            d.tmp.dir.deleteFile(testing.io, name) catch |err| if (err != error.FileNotFound) return err;
+        }
+        try write(&d, store, "", try read(&d, try d.path("second.zova"), ""));
+        const before = try read(&d, store, "");
+        for ([_]bool{ true, false }) |read_only| {
+            try expectNamed(error.MemberOwned, Database.openWithOptions(main, .{ .read_only = read_only }), &.{ "store.zova", "zova salvage" });
+        }
+        try testing.expectEqualSlices(u8, before, try read(&d, store, ""));
+        try testing.expectEqual(null, recorded(try read(&d, store, "-cwal-own")));
+        return;
+    }
+    for ([_]bool{ true, false }) |read_only| {
+        var db = try Database.openWithOptions(main, .{ .read_only = read_only });
+        defer db.deinit();
+        _ = try db.storeView(.vector, "img");
+        try membership.expectHealthy(&db);
+        try testing.expectEqualStrings("main.zova", recorded(try read(&d, store, "-cwal-own")) orelse return error.NoRecord);
+    }
+}
+
+test "#917 a store that loses its record while the set is open opens by its binding" {
+    // Windows deletes no file that another handle has open; there
+    // `RoutedSet.moveOpenStore` makes such a store.
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replaced| try lostBeside(replaced);
+}
+
+test "#917 mutation unnamed-refused is caught" {
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    defer setMutation("");
+    setMutation("unnamed-refused");
+    try testing.expectError(error.MemberOwned, lostBeside(false));
+}
+
+test "#917 a store without a record whose binding cannot be read is not another database's" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |in_wal| try damagedBinding(in_wal);
+}
+
+test "#917 mutations unrecorded-row-taken, unrecorded-key-taken and unread-binding-refused are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setMutation("");
+    setMutation("unread-binding-refused");
+    try testing.expectError(error.TestUnexpectedError, damagedBinding(false));
+    for ([_][]const u8{ "unrecorded-row-taken", "unrecorded-key-taken" }, [_]Named{ .listed, .key }) |mutation, named| {
+        setMutation(mutation);
+        if (lostRecord(named, "second-written", "", false)) |_| {
+            std.debug.print("{s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |_| {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Another database bound a store that was moved without its record (#923)
+// ---------------------------------------------------------------------------
+
+/// Where the first database's store is after the second one bound it: at the
+/// new path, or put back at the old one, there with or without the records.
+const After = enum { moved, back, back_with_record, back_without_record, unbound };
+
+/// The first database is refused with `err`, whatever opens it, and the message
+/// has each of `parts`.
+fn expectNamed(err: anyerror, got: anytype, parts: []const []const u8) !void {
+    if (got) |_| return error.NotRefused else |e| try testing.expectEqual(err, e);
+    const detail = zova.takeErrorDetail(err) orelse return error.NoDetail;
+    errdefer std.debug.print("detail: {s}\n", .{detail});
+    for (parts) |part| try testing.expect(std.mem.indexOf(u8, detail, part) != null);
+}
+
+fn boundByAnother(after: After) !void {
+    errdefer std.debug.print("#923 {t}\n", .{after});
+    var d = Dir.init();
+    defer d.deinit();
+    const first = try d.path("first.zova");
+    const second = try d.path("second.zova");
+    const old = try d.path("store.zova");
+    const new = try d.path("moved.zova");
+    for ([_][:0]const u8{ first, second }) |path| {
+        var db = try Database.create(path);
+        defer db.deinit();
+        try db.exec("create table main.x(a); insert into main.x values (1)");
+    }
+    try zova.createVectorStore(old);
+    try bindStore(first, old);
+    try d.tmp.dir.rename("store.zova", d.tmp.dir, "moved.zova", testing.io);
+    try bindStore(second, new);
+    const move = [_]zova.StoreMove{.{ .kind = .vector, .name = "img", .path = new }};
+    if (after == .moved) {
+        // Twice: a refused call takes nothing from the second database.
+        for (0..2) |_| try expectNamed(error.MemberOwned, Database.relocateStores(first, &move, .{}), &.{ "moved.zova", "second.zova", "zova salvage" });
+    } else if (after == .unbound) {
+        {
+            var db = try open(second);
+            defer db.deinit();
+            try db.unbindNamedStore(.vector, "img");
+        }
+        // The record and the binding still show that bind.
+        try expectNamed(error.MemberOwned, Database.relocateStores(first, &move, .{}), &.{ "moved.zova", "was bound to another database", "second.zova", "zova salvage" });
+    } else {
+        try d.tmp.dir.rename("moved.zova", d.tmp.dir, "store.zova", testing.io);
+        if (after == .back_with_record) try d.tmp.dir.rename("moved.zova-cwal-own", d.tmp.dir, "store.zova-cwal-own", testing.io);
+        if (after == .back_without_record) try d.tmp.dir.deleteFile(testing.io, "store.zova-cwal-own");
+        const err: anyerror = if (after == .back) error.CommitSetNeedsRepair else error.MemberOwned;
+        const parts: []const []const u8 = switch (after) {
+            .back => &.{ "store.zova", "was changed or replaced outside Zova", "zova relocate-stores" },
+            .back_with_record => &.{ "store.zova", "second.zova", "zova salvage" },
+            else => &.{ "store.zova", "zova salvage" },
+        };
+        for ([_]bool{ true, false, false }) |read_only| try expectNamed(err, Database.openWithOptions(first, .{ .read_only = read_only }), parts);
+        // A name that the database does not have stays the reason (#930).
+        const never = [_]zova.StoreMove{.{ .kind = .vector, .name = "never", .path = old }};
+        try expectNamed(error.BoundStoreNotFound, Database.relocateStores(first, &never, .{}), &.{"never"});
+        // The advice leads to the reason.
+        const here = [_]zova.StoreMove{.{ .kind = .vector, .name = "img", .path = old }};
+        if (after == .back) try expectNamed(error.BoundStoreInvalid, Database.relocateStores(first, &here, .{}), &.{ "store.zova", "img", "before it was last bound", "another database", "zova salvage", "zova drop-lost-stores" });
+    }
+}
+
+test "#923 the first database says that another one bound its moved store, and which" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (std.enums.values(After)) |after| try boundByAnother(after);
+}
+
+test "#923 mutations relocated-recorded-early and relocate-other-unnamed are caught" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    defer setMutation("");
+    for ([_][]const u8{ "relocated-recorded-early", "relocate-other-unnamed" }) |mutation| {
+        setMutation(mutation);
+        if (boundByAnother(.moved)) |_| {
+            std.debug.print("{s} not caught\n", .{mutation});
+            return error.MutationNotCaught;
+        } else |_| {}
+    }
 }

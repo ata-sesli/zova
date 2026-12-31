@@ -357,6 +357,7 @@ pub const Database = struct {
     /// bound. Each call prepares, reads and finalizes its own statement and
     /// holds nothing between pages; continue by passing the last returned key
     /// as `after`. Writes between pages are visible to later pages.
+    // badbox-ignore zig/allocations-inside-loop: the caller frees each key and value by itself, and an empty value takes no memory
     pub fn scan(self: *Database, allocator: std.mem.Allocator, namespace: []const u8, options: ScanOptions) Error!ScanResult {
         if (options.limit == 0) return error.InvalidArgument;
         const query_limit = std.math.cast(i64, std.math.add(usize, options.limit, 1) catch return error.InvalidArgument) orelse
@@ -388,10 +389,10 @@ pub const Database = struct {
         }
 
         var stmt = try self.sqlite_db.prepare(switch (@as(u2, @intFromBool(options.keys_only)) << 1 | @intFromBool(upper != null)) {
-            0b00 => "select key, value from _zova_kv where namespace = ?1 and key >= ?2 order by key limit ?4",
-            0b01 => "select key, value from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit ?4",
-            0b10 => "select key from _zova_kv where namespace = ?1 and key >= ?2 order by key limit ?4",
-            0b11 => "select key from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit ?4",
+            0b00 => "select key, value from _zova_kv where namespace = ?1 and key >= ?2 order by key limit +?4",
+            0b01 => "select key, value from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit +?4",
+            0b10 => "select key from _zova_kv where namespace = ?1 and key >= ?2 order by key limit +?4",
+            0b11 => "select key from _zova_kv where namespace = ?1 and key >= ?2 and key < ?3 order by key limit +?4",
         });
         defer stmt.deinit();
         try stmt.bindBlobBorrowed(1, namespace);

@@ -1,6 +1,7 @@
 //! Salvage planning, recovery execution, and report rendering.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zova = @import("zova");
 
 const CommandContext = @import("types.zig").CommandContext;
@@ -24,12 +25,14 @@ const betweenReads = @import("common.zig").betweenReads;
 const holdsRead = @import("common.zig").holdsRead;
 const writeOneMomentText = @import("common.zig").writeOneMomentText;
 const boundedCommandErrorFormat = @import("parse.zig").boundedCommandErrorFormat;
+const defaultIo = @import("common.zig").defaultIo;
 const cli_json_version = @import("common.zig").cli_json_version;
 const addLeftOutDocumentsIssue = @import("diagnostics.zig").addLeftOutDocumentsIssue;
 const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTransactionsIssue;
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const addDamagedStoresIssue = @import("diagnostics.zig").addDamagedStoresIssue;
 const addLeftOutStoresIssue = @import("diagnostics.zig").addLeftOutStoresIssue;
+const addUnfinishedUnbindsIssue = @import("diagnostics.zig").addUnfinishedUnbindsIssue;
 const leftOutStores = @import("diagnostics.zig").leftOutStores;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
@@ -43,6 +46,7 @@ const isZovaPath = @import("common.zig").isZovaPath;
 const loadDatabaseSummary = @import("inspect.zig").loadDatabaseSummary;
 const openReportedDatabase = @import("common.zig").openReportedDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
+const openErrorWithDetail = @import("render.zig").openErrorWithDetail;
 const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
@@ -102,6 +106,61 @@ fn hasBoundStore(db: *zova.Database) bool {
     return (list.step() catch return true) == .row;
 }
 
+/// The source, open, or the command's exit code. `stderr` gets why not.
+fn openSource(ctx: CommandContext, allocator: std.mem.Allocator, source: [:0]const u8, format: OutputFormat, refused_cwal_set: *bool, stderr: *std.Io.Writer) !union(enum) { open: zova.Database, failed: u8 } {
+    // A CWAL set that refuses to open is read outside the protocol, and the
+    // report names the members that hold its newest commit marker.
+    const opened = openReportedDatabase(ctx, source, zova.classifyCommitProtocol(source) catch null) catch |err| {
+        if (isExtensionHealthError(err)) {
+            return .{ .open = zova.Database.openForExtensionInspectionWithExtensions(source, .{}, ctx.registry) catch |inspect_err| {
+                return .{ .failed = try openErrorFormat(stderr, "salvage", format, inspect_err) };
+            } };
+        }
+        if (err == error.CommitSetNeedsRepair) {
+            refused_cwal_set.* = true;
+            return .{ .open = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err| {
+                return .{ .failed = try openErrorFormat(stderr, "salvage", format, salvage_err) };
+            } };
+        }
+        // Only another database's store explains `MemberOwned`: a main
+        // file that another set holds may have its commits elsewhere.
+        // The other two also say that a store has no file (#630), and
+        // then what stops the salvage open is the reason to give.
+        // `BoundStoreInvalid`: a store's file is not as main lists it.
+        if (err == error.MemberOwned or err == error.BoundStoreInvalid or err == error.NotZovaDatabase or err == error.CantOpen) {
+            // The salvage open replaces the detail of the first one.
+            const detail = if (zova.takeErrorDetail(err)) |text| try allocator.dupe(u8, text) else null;
+            defer if (detail) |text| allocator.free(text);
+            var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err| {
+                if (err == error.MemberOwned or err == error.BoundStoreInvalid) return .{ .failed = try openErrorWithDetail(stderr, "salvage", format, err, detail) };
+                const why = zova.takeErrorDetail(salvage_err) orelse if (salvage_err == err) detail else null;
+                return .{ .failed = try openErrorWithDetail(stderr, "salvage", format, salvage_err, why) };
+            };
+            const left_out = leftOutStores(&salvaged) catch 0;
+            if (left_out != 0) return .{ .open = salvaged };
+            salvaged.deinit();
+            return .{ .failed = try openErrorWithDetail(stderr, "salvage", format, err, detail) };
+        }
+        return .{ .failed = try openErrorFormat(stderr, "salvage", format, err) };
+    };
+    return .{ .open = opened };
+}
+
+fn temporaryDir() []const u8 {
+    const names: []const [:0]const u8 = if (builtin.os.tag == .windows) &.{ "TEMP", "TMP" } else &.{"TMPDIR"};
+    for (names) |name| if (std.c.getenv(name)) |value| if (value[0] != 0) return std.mem.span(value);
+    return if (builtin.os.tag == .windows) "." else "/var/tmp";
+}
+
+/// A new directory for `zova.UnchangedSource`: beside the destination, which
+/// needs the space too, or with the other temporary files.
+fn copiesPath(allocator: std.mem.Allocator, destination: ?[]const u8) ![]u8 {
+    const dir = if (destination) |path| std.fs.path.dirname(path) orelse "." else temporaryDir();
+    var id: [8]u8 = undefined;
+    defaultIo().random(&id);
+    return std.fs.path.join(allocator, &.{ dir, "zova-salvage-" ++ &std.fmt.bytesToHex(id, .lower) });
+}
+
 pub fn salvageCommand(
     ctx: CommandContext,
     allocator: std.mem.Allocator,
@@ -120,36 +179,31 @@ pub fn salvageCommand(
     const source = try allocator.dupeSentinel(u8, parsed.source_path, 0);
     defer allocator.free(source);
 
-    // A CWAL set that refuses to open is read outside the protocol, and the
-    // report names the members that hold its newest commit marker.
+    // The source keeps its bytes, unless another program has it open.
+    var unchanged: zova.UnchangedSource = .{};
+    defer unchanged.end();
+    const copies = try copiesPath(allocator, parsed.destination_path);
+    defer allocator.free(copies);
+    unchanged.begin(source, copies) catch |err| return openErrorFormat(stderr, "salvage", parsed.format, err);
     var refused_cwal_set = false;
-    var db = open_salvage_db: {
-        const opened = openReportedDatabase(ctx, source, zova.classifyCommitProtocol(source) catch null) catch |err| {
-            if (isExtensionHealthError(err)) {
-                break :open_salvage_db zova.Database.openForExtensionInspectionWithExtensions(source, .{}, ctx.registry) catch |inspect_err| {
-                    return openErrorFormat(stderr, "salvage", parsed.format, inspect_err);
-                };
-            }
-            if (err == error.CommitSetNeedsRepair) {
-                refused_cwal_set = true;
-                break :open_salvage_db zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err| {
-                    return openErrorFormat(stderr, "salvage", parsed.format, salvage_err);
-                };
-            }
-            // Only another database's store explains `MemberOwned`: a main
-            // file that another set holds may have its commits elsewhere.
-            // The other two also say that a store has no file (#630), and
-            // then what stops the salvage open is the reason to give.
-            if (err == error.MemberOwned or err == error.NotZovaDatabase or err == error.CantOpen) {
-                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err|
-                    return openErrorFormat(stderr, "salvage", parsed.format, if (err == error.MemberOwned) err else salvage_err);
-                const left_out = leftOutStores(&salvaged) catch 0;
-                if (left_out != 0) break :open_salvage_db salvaged;
-                salvaged.deinit();
-            }
+    var db = while (true) {
+        var failure: std.Io.Writer.Allocating = .init(allocator);
+        defer failure.deinit();
+        refused_cwal_set = false;
+        var result = try openSource(ctx, allocator, source, parsed.format, &refused_cwal_set, &failure.writer);
+        const counts = unchanged.opened() catch |err| {
+            if (result == .open) result.open.deinit();
             return openErrorFormat(stderr, "salvage", parsed.format, err);
         };
-        break :open_salvage_db opened;
+        if (counts) switch (result) {
+            .open => |opened| break opened,
+            .failed => |code| {
+                try stderr.writeAll(failure.written());
+                return code;
+            },
+        };
+        if (result == .open) result.open.deinit();
+        unchanged.end();
     };
     defer db.deinit();
     const source_read = SourceRead.begin(&db);
@@ -210,6 +264,10 @@ pub fn salvageCommand(
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
     addLeftOutStoresIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addUnfinishedUnbindsIssue(allocator, &db, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };

@@ -68,6 +68,12 @@ copied, and they stay in the `-wal`. There is one exception: if a crash left a
 rollback journal (`<name>-journal`) with an unfinished transaction, SQLite first
 rolls that transaction back in the source, as it does whenever the file is opened.
 
+The new file keeps the source's text encoding. If that is UTF-16
+(`pragma encoding`), store files cannot be bound to it or split off, because
+they keep their text in UTF-8; everything stays in the one file. If you read a
+text column of such a database as bytes, with `columnBlob` or
+`zova_statement_column_blob`, you get the text in UTF-8.
+
 A source that is already a Zova database or a Zova store is refused with
 `ZovaNameConflict`, also in an older format, and none of its files change. Use
 `zova migrate` for an older format, or a backup to copy a database. The

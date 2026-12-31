@@ -96,6 +96,18 @@ test "database_store_file_safety_tests suite" {
     _ = @import("database_store_file_safety_tests.zig");
 }
 
+test "database_read_only_files_tests suite" {
+    _ = @import("database_read_only_files_tests.zig");
+}
+
+test "database_lost_commit_tests suite" {
+    _ = @import("database_lost_commit_tests.zig");
+}
+
+test "database_damaged_store_tests suite" {
+    _ = @import("database_damaged_store_tests.zig");
+}
+
 test "database_emptied_file_tests suite" {
     _ = @import("database_emptied_file_tests.zig");
 }
@@ -110,6 +122,22 @@ test "database_decided_hold_tests suite" {
 
 test "database_prepared_schema_tests suite" {
     _ = @import("database_prepared_schema_tests.zig");
+}
+
+test "database_lost_part_tests suite" {
+    _ = @import("database_lost_part_tests.zig");
+}
+
+test "database_failed_commit_fence_tests suite" {
+    _ = @import("database_failed_commit_fence_tests.zig");
+}
+
+test "database_undone_commit_tests suite" {
+    _ = @import("database_undone_commit_tests.zig");
+}
+
+test "database_prepare_temp_tests suite" {
+    _ = @import("database_prepare_temp_tests.zig");
 }
 
 test "database_prepare_open_query_tests suite" {
@@ -134,4 +162,16 @@ test "database_failed_bind_tests suite" {
 
 test "database_cwal_rebound_store_tests suite" {
     _ = @import("database_cwal_rebound_store_tests.zig");
+}
+
+test "database_moved_outcome_tests suite" {
+    _ = @import("database_moved_outcome_tests.zig");
+}
+
+test "database_recovery_cut_tests suite" {
+    _ = @import("database_recovery_cut_tests.zig");
+}
+
+test "database_kept_note_tests suite" {
+    _ = @import("database_kept_note_tests.zig");
 }

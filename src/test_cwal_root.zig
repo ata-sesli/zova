@@ -45,3 +45,7 @@ test "cwal prepare_isolation_tests suite" {
 test "cwal tracking_tests suite" {
     _ = @import("cwal/tracking_tests.zig");
 }
+
+test "cwal private_files suite" {
+    _ = @import("cwal/private_files.zig");
+}

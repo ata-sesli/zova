@@ -506,10 +506,13 @@ const Dead = struct {
 
     /// The dead transaction saw no `t2`. Once `b` has created it, a handle
     /// that sees `t2` sees the dead transaction's rows or never will. A query
-    /// reads beside a commit that is not recovered yet, as if it had not begun.
+    /// that cannot recover a commit, as one of a read-only handle, reads beside
+    /// it as if it had not begun; others recover it first (#906).
     fn afterPartial(set: *Set) !void {
         try set.b.exec("create table vector_store.t2(x)");
-        const rows = try number(&set.a, "select count(*) from main.r where x = 7 and exists (select 1 from vector_store.sqlite_schema where name = 't2')");
+        var reader = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer reader.deinit();
+        const rows = try number(&reader, "select count(*) from main.r where x = 7 and exists (select 1 from vector_store.sqlite_schema where name = 't2')");
         try set.a.exec("insert into g values (1); insert into r values (3)");
         try testing.expectEqual(rows, try number(&set.a, "select count(*) from main.r where x = 7"));
         try testing.expectEqual(rows, try number(&set.a, "select count(*) from graph_store.g where x = 7"));
@@ -1207,6 +1210,177 @@ test "#546 a schema change gets through beside constant transactions in several 
     try testing.expect(done >= 10 and busy == 0);
 }
 
+/// Two handles commit to main and to the graph store in turn while `b` changes
+/// a schema of the vector store: each time that change looks again whether it
+/// may go on, the next commit has started and only then the last one ended. So
+/// it never finds a moment without one, however fast the machine is, unless
+/// the other commits stop for it.
+const Relay = struct {
+    /// Where a writer stands: with a transaction that has not started its
+    /// commit yet, or in the middle of the commit; or it is done.
+    const At = enum(u8) { nowhere, ready, committing, refused, failed };
+    const limit_ms = 30_000;
+
+    threadlocal var me: ?usize = null;
+    var at: [2]std.atomic.Value(At) = undefined;
+    var go: [2]std.atomic.Value(bool) = undefined;
+    var over: std.atomic.Value(bool) = undefined;
+    /// The writer that is in the middle of its commit.
+    var current: usize = 0;
+    var turns: u32 = 0;
+    var broken = false;
+
+    /// What the schema change got, how often a commit took the place of
+    /// another one meanwhile, and whether it left its mark.
+    const Result = struct { change: ?anyerror, turns: u32, mark_left: bool };
+
+    fn hook(name: []const u8) void {
+        if (me) |i| {
+            if (std.mem.eql(u8, name, "hook-begin")) stand(i, .ready) else if (std.mem.eql(u8, name, "hook")) stand(i, .committing);
+        } else if (std.mem.eql(u8, name, "schema-waits")) next() catch {
+            broken = true;
+        };
+    }
+
+    /// A writer waits here until it is let go.
+    fn stand(i: usize, where: At) void {
+        at[i].store(where, .release);
+        while (!go[i].swap(false, .acq_rel) and !over.load(.acquire)) pause();
+    }
+
+    fn pause() void {
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+
+    /// Let writer `i` go on from where it stands; where it stops next.
+    fn let(i: usize) !At {
+        at[i].store(.nowhere, .release);
+        go[i].store(true, .release);
+        return reached(i);
+    }
+
+    fn reached(i: usize) !At {
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(limit_ms));
+        while (std.Io.Clock.awake.now(testing.io).nanoseconds < deadline.nanoseconds) : (pause()) {
+            const where = at[i].load(.acquire);
+            if (where == .failed) return error.WriterFailed;
+            if (where != .nowhere) return where;
+        }
+        return error.WriterStuck;
+    }
+
+    /// The other writer starts its commit; then this one ends its own.
+    fn next() !void {
+        const other = 1 - current;
+        const started = switch (at[other].load(.acquire)) {
+            .ready => try let(other) == .committing,
+            else => false,
+        };
+        if (at[current].load(.acquire) == .committing and try let(current) != .ready) return error.CommitFailed;
+        if (!started) return;
+        current = other;
+        turns += 1;
+    }
+
+    /// Commits until one is refused. Once `over`, that is as good as any end.
+    fn write(i: usize, db: *Database) void {
+        me = i;
+        while (!over.load(.acquire)) {
+            const insert = ([_][:0]const u8{ "insert into r values (4)", "insert into g values (4)" })[i];
+            const done = if (db.begin()) if (db.exec(insert)) db.commit() else |err| err else |err| err;
+            done catch |err| {
+                db.rollback() catch {};
+                at[i].store(if (err == error.Conflict) .refused else .failed, .release);
+                return;
+            };
+        }
+    }
+
+    fn run() !Result {
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        var third = try Set.open(set.main);
+        defer third.deinit();
+        try set.b.setBusyTimeout(2000);
+        at = @splat(.init(.nowhere));
+        go = @splat(.init(false));
+        over = .init(false);
+        current = 0;
+        turns = 0;
+        broken = false;
+        cwal.test_delay.point_hook = hook;
+        defer cwal.test_delay.point_hook = null;
+        var threads: [2]std.Thread = undefined;
+        var started: usize = 0;
+        defer {
+            over.store(true, .release);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for ([_]*Database{ &set.a, &third }, 0..) |db, i| {
+            threads[i] = try std.Thread.spawn(.{}, write, .{ i, db });
+            started += 1;
+            if (try reached(i) != .ready) return error.CommitFailed;
+        }
+        if (try let(0) != .committing) return error.CommitFailed;
+        const change: ?anyerror = if (set.b.exec("create table vector_store.t2(x)")) null else |err| err;
+        if (broken) return error.RelayBroken;
+        return .{ .change = change, .turns = turns, .mark_left = set.b.cwal_conn.?.snap.?.schema_wait != 0 };
+    }
+};
+
+test "#546 a schema change gets through although a new commit starts at each of its tries" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const got = try Relay.run();
+    try testing.expectEqual(@as(?anyerror, null), got.change);
+    // The second commit made it mark that it waits; no third one started.
+    try testing.expectEqual(@as(u32, 1), got.turns);
+    try testing.expect(!got.mark_left);
+}
+
+/// How long a schema change rests in its commit, after another one made a
+/// transaction fail: the time between two points of that commit, which does
+/// next to nothing else there.
+const Rest = struct {
+    var began: i96 = 0;
+    var rested: i96 = -1;
+
+    fn hook(name: []const u8) void {
+        const now = std.Io.Clock.awake.now(testing.io).nanoseconds;
+        if (std.mem.eql(u8, name, "hook-begin")) began = now;
+        if (std.mem.eql(u8, name, "hook")) rested = now - began;
+    }
+
+    /// In milliseconds. At least 50 with the rest, on every machine.
+    fn measure() !i96 {
+        var set: Set = undefined;
+        try set.init();
+        defer set.deinit();
+        try set.a.begin();
+        try set.a.exec("insert into r values (1)");
+        try set.b.exec("create table vector_store.t2(x)");
+        try testing.expectError(error.Conflict, set.a.commit());
+        set.a.rollback() catch {};
+        try set.b.exec("drop table vector_store.t2");
+        const rest = &set.b.cwal_conn.?.snap.?.schema_rest;
+        if (rest.* == 0) return error.NoRest;
+        // As if no time had passed since, however slow the machine is.
+        rest.* = std.math.maxInt(u64);
+        rested = -1;
+        cwal.test_delay.point_hook = hook;
+        defer cwal.test_delay.point_hook = null;
+        try set.b.setBusyTimeout(5000);
+        try set.b.exec("create table vector_store.t2(x)");
+        if (rested < 0) return error.PointNotReached;
+        return @divTrunc(rested, std.time.ns_per_ms);
+    }
+};
+
+test "#546 a schema change rests after another one made a transaction fail" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expect(try Rest.measure() >= 45);
+}
+
 /// Transactions of 5 ms on one member, for two seconds; reports how many
 /// committed, 255 for more.
 fn writeElsewhere(main: [:0]const u8, insert: [:0]const u8) !void {
@@ -1441,16 +1615,15 @@ const Wrong = struct {
     }
 
     fn starved() !bool {
-        const done, const busy = try besideOthers();
-        return done < 10 or busy != 0;
+        const change = (try Relay.run()).change orelse return false;
+        return if (change == error.Busy) true else change;
     }
 
-    /// How many commits get through depends on the machine. With the rule there
-    /// were at most 13 changes for each, also on an overloaded core, and
-    /// without it more than 100 on one that is not overloaded.
-    fn changesOnly() !bool {
-        const commits, const changes = try besideChanges(false);
-        return commits < 20 or changes > 20 * commits;
+    /// A busy machine can stop the process between the two points for as long
+    /// as the rest takes. With the rest no measurement is that short.
+    fn unrested() !bool {
+        for (0..5) |_| if (try Rest.measure() < 25) return true;
+        return false;
     }
 
     fn wholeRest() !bool {
@@ -1458,8 +1631,7 @@ const Wrong = struct {
     }
 
     fn markKept() !bool {
-        _ = besideOthers() catch |err| return if (err == error.MarkLeft) true else err;
-        return false;
+        return (try Relay.run()).mark_left;
     }
 
     fn immediate() !bool {
@@ -1481,7 +1653,7 @@ test "#546 #828 each part of the schema rule is needed" {
     var missed: usize = 0;
     for ([_]struct { [:0]const u8, *const fn () anyerror!bool }{
         .{ "schema-wait-unmarked", Wrong.starved },
-        .{ "schema-unrested", Wrong.changesOnly },
+        .{ "schema-unrested", Wrong.unrested },
         .{ "schema-rest-whole", Wrong.wholeRest },
         .{ "schema-wait-kept", Wrong.markKept },
         .{ "schema-wait-forever", deadWaiterStops },

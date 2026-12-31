@@ -646,24 +646,22 @@ fn mapRc(rc: c_int) sqlite.Error {
     return if (rc == c.SQLITE_NOMEM) error.NoMemory else error.SqliteError;
 }
 
-fn valueText(v: ?*c.sqlite3_value) []const u8 {
-    const p = c.sqlite3_value_text(v) orelse return "";
-    return p[0..@intCast(c.sqlite3_value_bytes(v))];
-}
-
 /// The tracked table named by a function's (schema, tag) arguments, or an
 /// error result: a connection without a capture, or one that does not track
 /// the table, must not let a tracked write through.
-fn lookup(slot: *Slot, schema: ?*c.sqlite3_value, table: ?*c.sqlite3_value, err: *[*c]const u8) ?struct { *Capture, *Table } {
+fn lookup(slot: *Slot, schema_value: ?*c.sqlite3_value, table_value: ?*c.sqlite3_value, err: *[*c]const u8) ?struct { *Capture, *Table } {
     const capture = slot.capture orelse {
         err.* = "change capture is not attached to this connection";
         return null;
     };
-    const t = capture.findTag(valueText(schema), valueText(table)) orelse adopted: {
+    err.* = "out of memory";
+    const schema = sqlite.valueText(schema_value) catch return null;
+    const table = sqlite.valueText(table_value) catch return null;
+    const t = capture.findTag(schema, table) orelse adopted: {
         // A table tracked from another handle after this one attached.
         if (capture.adopt) |a| if (capture.mutation != .no_adopt) {
             a.run(a.ctx);
-            if (capture.findTag(valueText(schema), valueText(table))) |t| break :adopted t;
+            if (capture.findTag(schema, table)) |t| break :adopted t;
         };
         err.* = "table is not tracked on this connection";
         return null;

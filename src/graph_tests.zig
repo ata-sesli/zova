@@ -2373,3 +2373,75 @@ test "batch-driven graph statements keep bounded indexed lookups" {
         .in_operator = "_zova_graph_batch_delete_ids",
     });
 }
+
+test "a write to the first graph prepares no statement twice (#924)" {
+    var db = try zova.Database.create(":memory:");
+    defer db.deinit();
+    try db.createGraph("g");
+    var again: test_support.PreparedAgain = .{};
+    again.install(&db.sqlite_db);
+    defer again.remove(&db.sqlite_db);
+    // The first rounds prepare the cached statements after the last change of
+    // the schema and read their counters; only the last round counts.
+    for ([_][4][]const u8{ .{ "a", "b", "c", "d" }, .{ "e", "f", "g", "h" }, .{ "i", "j", "k", "l" } }) |ids| {
+        again.count = 0;
+        var keys: [1]i64 = undefined;
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = ids[0], .kind = "k" });
+        try db.putGraphNode(.{ .graph_name = "g", .node_id = ids[1], .kind = "k" });
+        try db.putGraphNodes(&.{.{ .graph_name = "g", .node_id = ids[2], .kind = "k" }});
+        try db.putGraphNodesKeyed(&.{.{ .graph_name = "g", .node_id = ids[3], .kind = "k" }}, &keys);
+        try db.putGraphEdge(.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[1] });
+        try db.putGraphEdges(&.{.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[2] }});
+        try db.putGraphEdgesKeyed(&.{.{ .graph_name = "g", .from_node_id = ids[0], .edge_type = "e", .to_node_id = ids[3] }}, &keys);
+    }
+    try again.expectNone();
+}
+
+test "a graph read prepares no statement twice, whatever its limit is (#924)" {
+    const allocator = std.testing.allocator;
+    var db = try zova.Database.create(":memory:");
+    defer db.deinit();
+    try db.createGraph("g");
+    var node_keys: [3]i64 = undefined;
+    try db.putGraphNodesKeyed(&.{
+        .{ .graph_name = "g", .node_id = "a", .kind = "k" },
+        .{ .graph_name = "g", .node_id = "b", .kind = "k" },
+        .{ .graph_name = "g", .node_id = "c", .kind = "k" },
+    }, &node_keys);
+    var edge_keys: [2]i64 = undefined;
+    try db.putGraphEdgesKeyed(&.{
+        .{ .graph_name = "g", .from_node_id = "a", .edge_type = "e", .to_node_id = "b" },
+        .{ .graph_name = "g", .from_node_id = "b", .edge_type = "e", .to_node_id = "c" },
+    }, &edge_keys);
+
+    var again: test_support.PreparedAgain = .{};
+    again.install(&db.sqlite_db);
+    defer again.remove(&db.sqlite_db);
+    // The first round prepares the cached statements and reads their counters.
+    for ([_]usize{ 1, 2, 1000, 1 }) |limit| {
+        if (limit == 2) again.count = 0;
+        for ([_]graph.GraphNeighborDirection{ .outgoing, .incoming }) |direction| {
+            for ([_]?[]const u8{ null, "e" }) |edge_type| {
+                var neighbors = try db.graphNeighbors(allocator, .{ .graph_name = "g", .node_id = "b", .direction = direction, .edge_type = edge_type, .limit = limit });
+                defer neighbors.deinit(allocator);
+                try std.testing.expectEqual(1, neighbors.items.len);
+                var keyed = try db.graphNeighborsKeyed(allocator, .{ .graph_name = "g", .node_id = "b", .direction = direction, .edge_type = edge_type, .limit = limit });
+                defer keyed.deinit(allocator);
+                try std.testing.expectEqual(1, keyed.items.len);
+                try std.testing.expectEqual(1, try db.graphDegree(.{ .graph_name = "g", .node_id = "b", .direction = direction, .edge_type = edge_type }));
+                var degrees: [3]u64 = undefined;
+                try db.graphDegreeManyKeyed("g", &node_keys, direction, edge_type, &degrees);
+                try std.testing.expectEqual(1, degrees[1]);
+                var walk = try db.graphWalkDirection(allocator, .{ .graph_name = "g", .start_node_id = "b", .direction = direction, .edge_type = edge_type, .max_depth = 2, .limit = limit });
+                walk.deinit(allocator);
+            }
+        }
+        var after: [2]graph.GraphScanCursor = .{ .{}, .{} };
+        var page = try db.graphScan(allocator, .{ .graph_name = "g", .node_limit = limit, .edge_limit = limit });
+        after = .{ .{ .created_order = page.nodes[0].created_order, .key = page.nodes[0].node_key }, .{ .created_order = page.edges[0].created_order, .key = page.edges[0].edge_key } };
+        page.deinit(allocator);
+        page = try db.graphScan(allocator, .{ .graph_name = "g", .node_after = after[0], .edge_after = after[1], .node_limit = limit, .edge_limit = limit });
+        page.deinit(allocator);
+    }
+    try again.expectNone();
+}
