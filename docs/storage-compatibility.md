@@ -942,7 +942,7 @@ records that state in two places:
 - An unbind copies the store's rows into main's table, in the commit that takes
   the store out of the list; a row that main has stays. A bind deletes the rows
   that the store brings, before the store joins the set. So an id can have more
-  than one row, in a set that alpha.4 or earlier bound a store to as well. While
+  than one row, in a set that alpha.3 or earlier bound a store to as well. While
   the id is held, the row in the lowest member that the transaction writes
   decides, or main's; without a hold, the row in the lowest member. A forget
   deletes them all in one commit.

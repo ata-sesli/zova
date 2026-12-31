@@ -821,8 +821,9 @@ cases:
   one handle made it larger both before and after the last checkpoint.
 - **The missing commits had changed only the damaged file.** No other file knows
   about them.
-- **After a power loss: a later, interrupted commit without the damaged file had
-  reached another file, but not the main one.** Zova then removes the missing
+- **After a power loss, or if two files are damaged: a later, interrupted commit
+  without the damaged file had reached another file, but not the main one.** Zova
+  then removes the missing
   commit from the other files too.
 
 So keep the `-wal` files together with their databases, and do not delete or
@@ -1396,7 +1397,7 @@ first call may have prepared the id: ask for its outcome instead.
   and their ids stay used. Binding a store removes the outcomes that another
   database left in it: they say nothing about a transaction of this one that
   has the same id. This has three limits:
-  - A store that 2.0.0-alpha.4 or an earlier release unbound took its outcomes
+  - A store that 2.0.0-alpha.3 or an earlier release unbound took its outcomes
     along: their ids read `unknown`. A store that such a release bound can still
     hold another database's outcomes. They never decide a transaction that is
     prepared here, but an id that was never prepared here can read as decided.
