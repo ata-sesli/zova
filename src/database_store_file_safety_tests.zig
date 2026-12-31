@@ -3251,12 +3251,13 @@ test "#631 mutation live-departed-kept: an unbound store's changed file is refus
 /// Child: unbind the object store, whose commit writes main and the vector
 /// store. A reader keeps it out of main's file, which still lists the store.
 fn unbindObjects(main: [:0]const u8) !void {
+    // The unbind's last checkpoints wait this long for the reader.
+    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 20 });
+    // Last, because a reader leaves the WALs as they are.
+    defer db.deinit();
     var reader = try Database.openWithOptions(main, .{ .read_only = true });
     defer reader.deinit();
     try reader.exec("begin; select count(*) from t");
-    // The unbind's last checkpoints wait this long for the reader.
-    var db = try Database.openWithOptions(main, .{ .busy_timeout_ms = 20 });
-    defer db.deinit();
     try db.unbindObjectStore();
 }
 
