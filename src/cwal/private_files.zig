@@ -17,6 +17,7 @@
 //! in vain.
 
 const std = @import("std");
+const c = @import("sqlite_c");
 const cwal = @import("cwal.zig");
 const os = cwal.os;
 const protect = cwal.protect;
@@ -153,6 +154,9 @@ fn beside(path: []const u8) ?Beside {
     return null;
 }
 
+/// The longest name of a file that SQLite opens in the private directory.
+const longest_name = std.fmt.comptimePrint("/{d}-journal", .{cwal.max_members - 1});
+
 pub const PrivateFiles = struct {
     /// The private directory. SQLite opens files in it: an absolute name.
     dir: [:0]u8,
@@ -192,6 +196,10 @@ pub const PrivateFiles = struct {
     pub fn init(files: *PrivateFiles, main: []const u8, dir: []const u8, busy_timeout_ms: u64) Error!void {
         files.* = .{ .dir = cwal.fullPath(dir) catch return error.Io, .patience = .init(busy_timeout_ms) };
         errdefer allocator.free(files.dir);
+        // SQLite checks the length of a database's name, but not that of the
+        // WAL name it is given for it. This is its rule.
+        const vfs = c.sqlite3_vfs_find(os.vfs_name) orelse return error.Io;
+        if (files.dir.len + longest_name.len > vfs.*.mxPathname) return error.Io;
         try os.mkdirPrivate(files.dir);
         errdefer files.release();
         while (!try files.lockSet(main)) try files.wait();

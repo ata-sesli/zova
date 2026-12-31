@@ -695,6 +695,62 @@ test "#938: salvage with a relative name for the copies" {
     try before.expectNow(&set);
 }
 
+/// An absolute name of `len` bytes for the copies, in a folder that exists.
+fn longCopies(set: *Set, len: usize) ![:0]const u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try set.d.tmp.dir.realPathFile(testing.io, ".", &buffer)];
+    const rest = len - base.len - 2;
+    const fill: [255]u8 = @splat('x');
+    const folder = fill[0 .. rest / 2];
+    try set.d.tmp.dir.createDirPath(testing.io, folder);
+    const copies = try std.fmt.allocPrintSentinel(set.d.arena.allocator(), "{s}/{s}/{s}", .{ base, folder, fill[0 .. rest - folder.len] }, 0);
+    try testing.expectEqual(len, copies.len);
+    return copies;
+}
+
+test "#938: salvage refuses a name for the copies that is too long" {
+    // Windows itself refuses a directory name of 248 characters or more, and
+    // SQLite has no buffer of a fixed size for the name there.
+    if (!cwal_set.available or builtin.os.tag == .windows) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init(&commits, false);
+    defer set.deinit();
+    // The usual open takes the last commit back.
+    testing.allocator.free(try set.damage(2, .cut));
+    var before = try Snapshot.take(&set);
+    defer before.deinit();
+    // SQLite's limit is 512 bytes, for the longest name in the directory.
+    const longest = 512 - "/30-journal".len;
+    // The first one is too long for SQLite's buffer.
+    for ([_]usize{ 520, longest + 1 }) |len| {
+        errdefer std.debug.print("{d} bytes\n", .{len});
+        const copies = try longCopies(&set, len);
+        var unchanged: zova.UnchangedSource = .{};
+        defer unchanged.end();
+        if (unchanged.begin(set.main, copies)) |_| {
+            var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+            db.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.CantOpen, err);
+        try testing.expect(std.mem.indexOf(u8, zova.takeErrorDetail(error.CantOpen).?, copies) != null);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, copies, .{}));
+        try before.expectNow(&set);
+    }
+    const copies = try longCopies(&set, longest);
+    {
+        var unchanged: zova.UnchangedSource = .{};
+        defer unchanged.end();
+        try unchanged.begin(set.main, copies);
+        var db = try Database.openWithOptions(set.main, .{ .read_only = true });
+        defer db.deinit();
+        try testing.expect(try unchanged.opened());
+        try testing.expectEqual(names.len, try walCount(copies));
+        try lost_commit.expectIn(&db, commits[0 .. commits.len - 1], all);
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, copies, .{}));
+    try before.expectNow(&set);
+}
+
 /// Without the files that say who has the set open.
 fn removeLockFiles(set: *Set) !void {
     for ([_][]const u8{ "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }) |suffix| {
