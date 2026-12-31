@@ -293,23 +293,28 @@ test "#938: salvage changes no file of a set without the files that Zova keeps b
 
 test "#938: salvage changes no file of a set that no open accepts" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var set: Set = undefined;
-    try set.init(&commits, false);
-    defer set.deinit();
-    // The last but one commit of b.zova is lost too.
-    testing.allocator.free(try set.damage(2, .deleted));
-    var before = try Snapshot.take(&set);
-    defer before.deinit();
-    var salvage: Salvage = undefined;
-    try salvage.open(&set);
-    {
-        defer salvage.close();
-        try testing.expect(salvage.refused);
-        try lost_commit.expectIn(&salvage.db, &commits, all & ~@as(usize, 4));
-        try expectElsewhere(&set, 1);
-        try before.expectNow(&set);
+    // The last but one commit of the file is lost too. In the second case only
+    // the older commits in the other WALs show it.
+    for ([_]struct { []const u8, usize }{ .{ &commits, 2 }, .{ &.{ all, all, 7 }, 3 } }) |case| {
+        const masks, const file = case;
+        errdefer std.debug.print("without the WAL of {s}\n", .{names[file]});
+        var set: Set = undefined;
+        try set.init(masks, false);
+        defer set.deinit();
+        testing.allocator.free(try set.damage(file, .deleted));
+        var before = try Snapshot.take(&set);
+        defer before.deinit();
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        {
+            defer salvage.close();
+            try testing.expect(salvage.refused);
+            try lost_commit.expectIn(&salvage.db, masks, all & ~(@as(usize, 1) << @intCast(file)));
+            try expectElsewhere(&set, 1);
+            try before.expectNow(&set);
+        }
+        try expectDataFiles(&before, &set);
     }
-    try expectDataFiles(&before, &set);
 }
 
 test "#938: salvage changes no file of a set that lacks a store" {
