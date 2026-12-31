@@ -1280,6 +1280,8 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         .footprint_violation = footprintViolation,
         .denied_reason = deniedReason,
         .reads_schema = readsSchema,
+        .refuse_undone = refuseUndone,
+        .reads_undone = readsUndone,
         .count_reads = countReads,
         .set_authorizer = setAuthorizer,
         .savepoint = savepoint,
@@ -1304,6 +1306,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     try db.setCoordinator(coordinator, destroyCoordinator);
     conn.on_rollback = sqlite.rolledBackInStep;
     conn.lost_part = sqlite.lostPartInStep;
+    conn.on_undone = sqlite.queriesUndone;
     try reconcileOpen(conn);
     return conn;
 }
@@ -1852,6 +1855,7 @@ fn prepareAgain(statement: *sqlite.c.sqlite3_stmt) sqlite.Error!void {
 /// SQLite helpers (`zova_sqlite.c`).
 extern fn zova_temp_write_reads(statement: *sqlite.c.sqlite3_stmt) c_int;
 extern fn zova_prepare_again(statement: *sqlite.c.sqlite3_stmt) c_int;
+extern fn zova_uses_schema(statement: *sqlite.c.sqlite3_stmt, schema: [*:0]const u8) c_int;
 extern fn zova_release_ends(db: *sqlite.c.sqlite3, name: ?[*:0]const u8) c_int;
 extern fn zova_step(statement: *sqlite.c.sqlite3_stmt, keep: c_int) c_int;
 
@@ -2294,6 +2298,29 @@ fn deniedReason(context: *anyopaque) ?[:0]const u8 {
 
 fn readsSchema(context: *anyopaque, schema: []const u8) void {
     connFrom(context).readsSchema(schema);
+}
+
+/// `Coordinator.refuse_undone`. While the caller's transaction is lost, each
+/// statement gets its `Conflict` elsewhere, and the rollback runs.
+fn refuseUndone(context: *anyopaque, statement: ?*sqlite.c.sqlite3_stmt, schema: ?[:0]const u8) sqlite.Error!void {
+    const coordination = coordinationFrom(context);
+    const conn = coordination.conn;
+    const undone = conn.undoneReads();
+    if (undone == 0) {
+        if (coordination.coordinator.undone_open.items.len == 0) coordination.coordinator.undone = false;
+        return;
+    }
+    if (coordination.coordinator.conflicted or mutated("undone-file-read")) return;
+    for (conn.schemas, 0..) |name, m| {
+        if (undone & (@as(u32, 1) << @intCast(m)) == 0) continue;
+        const reads = if (statement) |s| zova_uses_schema(s, name.ptr) != 0 else std.ascii.eqlIgnoreCase(name, schema.?);
+        if (reads) return sqlite.undoneRead(conn.db.?);
+    }
+}
+
+/// `Coordinator.reads_undone`.
+fn readsUndone(context: *anyopaque) bool {
+    return connFrom(context).undoneReads() != 0;
 }
 
 fn countReads(context: *anyopaque, on: bool) void {
@@ -4750,6 +4777,11 @@ pub fn remintHistory(conn: *Conn, db: *sqlite.Database) Error!void {
         filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is; the history cannot be re-minted until the query ends", .{});
         return error.Busy;
     }
+    // Or with a commit that was undone (#877).
+    if (conn.undoneReads() != 0 and !mutated("remint-undone")) {
+        filesystem.setDetail(error.Busy, "a query that was open when a commit of this handle was undone still is; the history cannot be re-minted until the query ends", .{});
+        return error.Busy;
+    }
     try payOwedTranslation(conn);
     // Writes no held member, and a write of one is still refused.
     const held = if (mutated("remint-hold-alone-plain")) conn.holdAlone() else conn.holdAloneOverPrepares();
@@ -4936,9 +4968,14 @@ pub fn readEnvelope(conn: *Conn, out_allocator: std.mem.Allocator, history_id: [
 /// Refuse a copy of the set beside a query that was open when this handle
 /// prepared a transaction and still is. SQLite reads the set as prepared
 /// until then, also for a query that began later, and the copy would take
-/// rows that nobody has decided yet (#868).
-pub fn refuseCopyOfOwnPrepare(conn: *Conn) Error!void {
+/// rows that nobody has decided yet (#868). The same beside a query that was
+/// open when a commit was undone: the copy would take undone rows (#877).
+pub fn refuseCopyBesideOldQuery(conn: *Conn) Error!void {
     if (!available) unreachable;
+    if (conn.undoneReads() != 0 and !mutated("copy-undone")) {
+        filesystem.setDetail(error.Busy, "a query that was open when a commit of this handle was undone still is; the set cannot be copied until that query ends", .{});
+        return error.Busy;
+    }
     if (conn.ownPrepares() == 0 or mutated("copy-own-prepare")) return;
     filesystem.setDetail(error.Busy, "a query that was open when this handle prepared a transaction still is, or one that began beside it; the set cannot be copied until those queries end", .{});
     return error.Busy;

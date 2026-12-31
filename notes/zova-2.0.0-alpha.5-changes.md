@@ -105,6 +105,15 @@ constraint error. Now none of its rows are saved, and it fails: usually with
 `Conflict`, or with its own error. In a transaction, everything after it fails
 with `Conflict` until `rollback()`.
 
+## Queries beside a commit that failed (#877)
+
+A commit over several files that failed on a disk error could leave its handle
+reading one of the files with the rows that were undone, for as long as a query
+was open on it. Now every query that was open on the handle ends with `Conflict`.
+Until they are closed, new queries of that file, writes and `begin` fail with
+`Conflict`, and copies with `Busy`. The other handles always read what was
+saved.
+
 ## After a commit that failed on a disk error (#874, #906, #892)
 
 - The next write on the handle works at once if the disk failed while SQLite

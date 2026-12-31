@@ -3658,7 +3658,8 @@ pub const Database = struct {
     /// transaction still runs on this handle, such as an `insert` whose
     /// `returning` rows are not all read. Fails with `Busy` as well inside a
     /// transaction with uncommitted changes in any file of the set; one that
-    /// only read does not stop it.
+    /// only read does not stop it. And it fails with `Busy` while a query is
+    /// open that was open when a commit of this handle failed and was undone.
     pub fn backupTo(self: *Database, destination_path: [:0]const u8, options: BackupOptions) Error!void {
         try self.refuseRunningWrite();
         try self.refuseUndecidedCopy();
@@ -4767,11 +4768,12 @@ pub const Database = struct {
     }
 
     /// Refuse a copy that would take the rows of a transaction this handle
-    /// prepared (#868). A transaction that is lost already fails with its
+    /// prepared (#868), or those of a commit that was undone (#877). A
+    /// transaction that is lost already fails with its
     /// `Conflict` first.
     fn refuseUndecidedCopy(self: *Database) Error!void {
         if (self.sqlite_db.conflicted()) return;
-        if (self.cwal_conn) |conn| try cwal_set.refuseCopyOfOwnPrepare(conn);
+        if (self.cwal_conn) |conn| try cwal_set.refuseCopyBesideOldQuery(conn);
     }
 
     /// Refuse a copy inside a transaction that wrote a file of the set.

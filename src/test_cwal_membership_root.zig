@@ -120,6 +120,10 @@ test "database_failed_commit_fence_tests suite" {
     _ = @import("database_failed_commit_fence_tests.zig");
 }
 
+test "database_undone_commit_tests suite" {
+    _ = @import("database_undone_commit_tests.zig");
+}
+
 test "database_prepare_open_query_tests suite" {
     _ = @import("database_prepare_open_query_tests.zig");
 }

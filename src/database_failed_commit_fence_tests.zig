@@ -128,7 +128,7 @@ fn restartFails(one: bool) !void {
         } else |_| {
             if (inside or !one) try a.rollback();
             // Nothing was published, so nothing is blocked.
-            if (a.cwal_conn.?.own_fence == null) {
+            if (a.cwal_conn.?.undoneReads() == 0) {
                 try testing.expectEqual(null, a.cwal_conn.?.own_fence);
                 try set.write(a);
                 try testing.expect(try query.step() == .row);

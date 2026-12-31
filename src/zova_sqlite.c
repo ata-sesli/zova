@@ -923,6 +923,28 @@ int zova_failed_keeping(sqlite3_stmt *pStmt){
       && p->errorAction==OE_Fail;
 }
 
+/* A commit was undone after `zSchema` had been published, and SQLite goes on
+** reading it as it was then while any statement is open (#877). Every open
+** cursor on it fails from now on: a blob handle has no step that Zova could
+** refuse. It needs no memory. With SQLITE_ABORT the handle also gives its read
+** back. S4 item 25. */
+void zova_trip_reads(sqlite3 *db, const char *zSchema){
+  int i;
+  sqlite3_mutex_enter(db->mutex);
+  i = sqlite3FindDbName(db, zSchema);
+  if( i>=0 ) sqlite3BtreeTripAllCursors(db->aDb[i].pBt, SQLITE_ABORT, 0);
+  sqlite3_mutex_leave(db->mutex);
+}
+
+/* 1 if `pStmt` may read or write `zSchema`, and also if SQLite prepares it
+** again before it runs. S4 item 24. */
+int zova_uses_schema(sqlite3_stmt *pStmt, const char *zSchema){
+  Vdbe *p = (Vdbe*)pStmt;
+  int i = sqlite3FindDbName(p->db, zSchema);
+  /* S2: Vdbe.db, btreeMask, expired. */
+  return i>=0 && (p->expired || DbMaskTest(p->btreeMask, i));
+}
+
 /* 1 if `pStmt`, which is being stepped, has an error of its own. SQLite sets
 ** that before it rolls back for the statement: for its error, for ON CONFLICT
 ** ROLLBACK and RAISE(ROLLBACK), and for a refused commit. S2: Vdbe.rc. */

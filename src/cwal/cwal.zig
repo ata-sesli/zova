@@ -346,6 +346,13 @@ pub const fault = struct {
     /// success), "lost-write-commits" (what it writes afterwards is saved),
     /// "lost-part-by-success-only" (its own error hides the loss),
     /// "index-terms-kept" (FTS5 keeps the terms that it was given afterwards).
+    /// A query beside a commit that was undone after it published a file
+    /// (#877): "undone-view-trusted" (the handle reads on), "undone-query-goes-on"
+    /// (the query does), "undone-file-read" (a new query may read the file),
+    /// "undone-schema-kept" (what was prepared on it stays),
+    /// "undone-schema-corrupt" (a prepare that finds its pages gone calls the
+    /// file damaged), "copy-undone" and "remint-undone" (a copy and a new
+    /// history take it).
     /// A member file's stamp while the set is open (`LiveStamp`, #631):
     /// "live-unseen" (a change that a stamp shows after a death is ignored),
     /// "live-with-main" (it counts although main changed too), "live-kept" (a
@@ -5003,6 +5010,9 @@ pub const Conn = struct {
     /// The transaction that this handle prepared on the member, if SQLite has
     /// begun no read of it since (`ownPrepares`).
     own_prepare: [max_members]?Xid = @splat(null),
+    /// The members that a failed commit of this handle had published before it
+    /// was undone, until the next read of each begins (`undoneReads`, #877).
+    undone: u32 = 0,
     /// The member of the last `footprint` refusal (`takeFootprintRefusal`).
     footprint_refused: ?u8 = null,
     /// The member of the last `unbound` refusal.
@@ -5211,6 +5221,8 @@ pub const Conn = struct {
     /// Whether a write that is running has lost a part of what it wrote, so
     /// that nothing may commit until it ends (#883, sqlite.zig).
     lost_part: ?*const fn (db: *c.sqlite3) bool = null,
+    /// Called when a failed commit is undone after it had published a member.
+    on_undone: ?*const fn (db: *c.sqlite3) void = null,
     /// The caller's hooks (`setTrackingHooks`, #404).
     tracking: ?*const TrackingHooks = null,
 
@@ -12331,6 +12343,7 @@ pub const Conn = struct {
     fn noteView(conn: *Conn, m: u8) void {
         const b = slotBit(m);
         conn.own_prepare[m] = null;
+        conn.undone &= ~b;
         if ((conn.txn == .read or conn.txn == .occ) and !conn.stmt_occ and conn.cut_mask & b != 0) {
             conn.view_ver[m] = conn.cut_ver[m];
             return;
@@ -12415,6 +12428,31 @@ pub const Conn = struct {
             if (own != null) mask |= slotBit(@intCast(m));
         }
         return if (mask == 0) 0 else mask & conn.membersRead();
+    }
+
+    /// The members that SQLite still reads with a commit of this handle that
+    /// was undone, because a query was open at the failure and still is.
+    pub fn undoneReads(conn: *const Conn) u32 {
+        return if (conn.undone == 0) 0 else conn.undone & conn.membersRead();
+    }
+
+    /// A commit failed after it had published the members of `mask`, or
+    /// nobody can say whether it had, and is undone. SQLite goes on reading
+    /// each of them as published while any statement is open, and there the
+    /// version says nothing: what was undone keeps the old one. The others
+    /// are read as they were before. It may also have loaded a schema that is
+    /// undone, whose cookie the next change takes again (as #840).
+    fn markUndone(conn: *Conn, mask: u32) void {
+        if (mask == 0) return;
+        if (!fault.mutated("undone-view-trusted")) for (0..max_members) |m| {
+            if (mask & slotBit(m) != 0) conn.view_ver[m] = unknown_view;
+        };
+        if (!fault.mutated("undone-schema-kept")) conn.schemas_raw = true;
+        conn.undone |= mask;
+        for (0..max_members) |m| {
+            if (mask & slotBit(m) != 0) zova_trip_reads(conn.db.?, conn.schemas[m].ptr);
+        }
+        if (conn.on_undone) |told| told(conn.db.?);
     }
 
     /// A statement that joined an open write (`joined`) starts to read
@@ -13212,6 +13250,8 @@ pub const Conn = struct {
         // If it can't be done now, the next transaction does it.
         conn.recoverFence(m) catch return;
         conn.own_fence = null;
+        // A statement may have been prepared on what was undone since.
+        if (conn.schemasStale()) conn.dropPrepared();
     }
 
     /// Before the close: a commit of this handle that failed is rolled back in
@@ -13403,7 +13443,12 @@ pub const Conn = struct {
     /// this handle has not reserved is another one's to write: it is neither
     /// truncated nor is its window closed.
     fn failedCommit(conn: *Conn) void {
-        if (!conn.in_commit) return;
+        if (conn.in_commit) conn.markUndone(conn.endFailed());
+    }
+
+    /// `failedCommit` on the page and in the files. Returns the members that
+    /// were published, and those of which that is not known.
+    fn endFailed(conn: *Conn) u32 {
         conn.in_commit = false;
         const w = conn.hook_w & conn.mayTruncate();
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
@@ -13411,25 +13456,25 @@ pub const Conn = struct {
         if (conn.hook_solo) return conn.failedSolo(entry);
         conn.pageLock();
         defer conn.pageUnlock();
-        var published = false;
+        var published: u32 = 0;
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0) continue;
             var live: [48]u8 = undefined;
             conn.liveHeader(m, &live, true) catch {
-                published = true;
+                published |= slotBit(m);
                 continue;
             };
-            if (publishedSince(&live, &conn.view().hdr[m])) published = true;
+            if (publishedSince(&live, &conn.view().hdr[m])) published |= slotBit(m);
         }
-        conn.log("commit failed published={}", .{published});
-        if (published and !fault.mutated("no-fence-on-rollback")) {
+        conn.log("commit failed published={x}", .{published});
+        if (published != 0 and !fault.mutated("no-fence-on-rollback")) {
             const d = conn.pageBegin();
             recordFence(d, entry, foot);
             conn.own_fence = @intCast(lowestSlot(w));
             d.commit[conn.slot.?] = .{};
             conn.pageCommit(false);
             conn.stats.fenced_failed += 1;
-            return;
+            return published;
         }
         var failed = false;
         if (!fault.mutated("no-truncate-on-failure")) {
@@ -13451,6 +13496,7 @@ pub const Conn = struct {
         }
         d.commit[conn.slot.?] = .{};
         conn.pageCommit(false);
+        return published;
     }
 
     /// The members whose WAL a failed commit may shorten.
@@ -13463,22 +13509,22 @@ pub const Conn = struct {
     /// finished commit. Otherwise its frames are discarded durably. If its
     /// state is unknown or the discard fails, it is fenced as a windowed
     /// commit would be, with the header from before it.
-    fn failedSolo(conn: *Conn, entry: Entry) void {
+    fn failedSolo(conn: *Conn, entry: Entry) u32 {
         conn.hook_solo = false;
-        if (entry.wmask == 0) return;
+        if (entry.wmask == 0) return 0;
         const m = lowestSlot(entry.wmask);
         var live: [48]u8 = undefined;
         const known = if (conn.liveHeader(m, &live, true)) |_| true else |_| false;
         if (known and publishedSince(&live, &conn.solo_hdr)) {
             conn.log("one-member commit failed after it published", .{});
-            return;
+            return 0;
         }
         if (known) {
-            if (fault.mutated("no-truncate-on-failure")) return;
+            if (fault.mutated("no-truncate-on-failure")) return 0;
             if (conn.discardUnpublished(m, &conn.solo_hdr, conn.wal_copied & slotBit(m) != 0, "rollback")) |_| {
                 conn.stats.truncated_failed += 1;
-                return;
-            } else |_| if (fault.mutated("no-rollback-broken")) return;
+                return 0;
+            } else |_| if (fault.mutated("no-rollback-broken")) return 0;
         }
         conn.log("one-member commit failed, fenced", .{});
         conn.pageLock();
@@ -13490,6 +13536,7 @@ pub const Conn = struct {
         conn.own_fence = @intCast(m);
         conn.pageCommit(false);
         conn.stats.fenced_failed += 1;
+        return if (known) 0 else entry.wmask;
     }
 
     /// Main's live wal-index header, which every commit to main changes.
@@ -15979,6 +16026,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
+extern fn zova_trip_reads(db: *c.sqlite3, schema: [*:0]const u8) void;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run
 /// beside an open write (#841).
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;

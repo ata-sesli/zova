@@ -853,6 +853,8 @@ begins and keeps it until the transaction ends:
     Closing the handle without a rollback undoes such a commit too, and can wait
     as long. If the disk still fails then, or the process ends before it, look
     after the next open whether the commit is there.
+    A query that was open on the handle when such a commit failed can end with
+    `Conflict` ([below](#statements-that-overlap-on-one-handle)).
     A commit that changed nothing can be tried again: with a deferred foreign
     key that is not satisfied, or while a write still has rows to return.
   - Only a transaction that you started waits for your rollback. After a Zova
@@ -1098,6 +1100,14 @@ transaction. Outside one, on any database:
 
 On a CWAL set, also:
 
+- **After a commit over several files that failed on a disk error,** when it had
+  already written one of the files completely, every query that was open on the
+  handle ends with `Conflict` at its next step. Until those queries have ended or
+  are closed, also after your `rollback()`, the handle would read rows of the
+  failed commit in that file. So a new query of the file, a write and `begin`
+  fail with `Conflict`, and `backupTo`, `compactTo` and `remintHistory` with
+  `Busy`. Other handles are not affected. If no file was written completely, as
+  on a full disk, the queries go on.
 - **While a write has rows left,** it keeps its reservations, whatever else runs
   on the handle, so another handle that writes the same member gets `Busy`.
   Another SQL write on the handle becomes a part of it: SQLite saves both when
