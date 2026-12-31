@@ -789,25 +789,6 @@ test "mutation recovered-under-main-only: recoveries that die between two of the
     }
 }
 
-test "#937: a dead removal in main alone does not prove that the commit under it was finished" {
-    if (!cwal_set.available) return error.SkipZigTest;
-    // The mutation takes the removal, which recovery drops too, as the proof.
-    for ([_][]const u8{ "", "dropped-proves" }) |mutation| {
-        errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
-        var set = try Set.init();
-        defer set.deinit();
-        try (Three{}).makeFirst(&set);
-        try killedAt(&set, only_main, "", dropImages);
-        try moveImages(&set, false);
-        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
-        const opened = std.meta.eql(try child.wait(), .{ .exited = 0 });
-        try testing.expectEqual(mutation.len == 0, opened);
-        if (!opened) continue;
-        try moveImages(&set, true);
-        try testing.expect(!try Three.check(&set));
-    }
-}
-
 /// The number of the newest commit that the file `path` has, read by plain
 /// SQLite through its WAL.
 fn markerOf(path: [:0]const u8) !i64 {
@@ -817,6 +798,38 @@ fn markerOf(path: [:0]const u8) !i64 {
     defer stmt.deinit();
     try testing.expect(try stmt.step() == .row);
     return stmt.columnInt64(0);
+}
+
+test "#937: a dead removal that main lost does not prove that the commit under it was finished" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The mutation takes the removal, which recovery drops too, as the proof.
+    for ([_][]const u8{ "", "dropped-proves" }) |mutation| {
+        errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
+        var set = try Set.init();
+        defer set.deinit();
+        try (Three{}).makeFirst(&set);
+        const commit = try markerOf(set.main);
+        try testing.expectEqual(commit, try markerOf(set.objects));
+        const wal = try set.path("main.zova-wal");
+        const before = (try std.Io.Dir.cwd().statFile(testing.io, wal, .{})).size;
+        try killedAt(&set, "sync-m1", "", dropImages);
+        // Power loss: `objects` keeps the removal, main loses it.
+        {
+            const file = try std.Io.Dir.cwd().openFile(testing.io, wal, .{ .mode = .read_write });
+            defer file.close(testing.io);
+            try file.setLength(testing.io, before);
+        }
+        std.Io.Dir.cwd().deleteFile(testing.io, try set.path("main.zova-shm")) catch {};
+        try testing.expectEqual(commit, try markerOf(set.main));
+        try testing.expect(try markerOf(set.objects) > commit);
+        try moveImages(&set, false);
+        var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{.{ "CWAL_MUTATE", mutation }} });
+        const opened = std.meta.eql(try child.wait(), .{ .exited = 0 });
+        try testing.expectEqual(mutation.len == 0, opened);
+        if (!opened) continue;
+        try moveImages(&set, true);
+        try testing.expect(!try Three.check(&set));
+    }
 }
 
 test "a killed commit, then a removal that a power loss ends: whole or absent, also where a store keeps the removal and main loses it" {
