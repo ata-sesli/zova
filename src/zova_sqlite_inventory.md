@@ -26,7 +26,8 @@ savepoint for a write that calls a trigram function (#844, #857:
 `zova_end_reads`), and a parsed schema that SQLite keeps after a schema change
 failed beside a running statement (#924: `zova_reset_schemas`,
 `zova_prepare`), and full-text terms that survive a failed write (#869:
-`zova_keep_index_terms`).
+`zova_keep_index_terms`), and TEMP in a prepare (#881: `zova_temp_aside`,
+`zova_temp_settle`).
 
 The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
 O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_savepoint_depth`,
@@ -125,6 +126,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct Vdbe` fields `db`, `btreeMask`, `expired`; `DbMaskTest` | 25217 | `zova_uses_schema` (#877): the files that a statement uses (S4 item 24) |
 | `IsVirtual`; `struct VTable` fields `pMod`, `pVtab`; `struct Module` fields `pModule`; `fts5RollbackMethod` | 19727, 269384 | `zova_drop_index_terms` (#883): the terms that FTS5 holds in memory (S4 item 36) |
 | `struct sqlite3` fields `aModule`, `aVTrans`, `nStatement`, `nSavepoint`, `autoCommit`; `struct Module` field `pModule`; `struct Fts5FullTable` fields `p`, `pStorage`, `iSavepoint`; `struct Fts5Storage` fields `pIndex`, `bTotalsValid`; `struct Fts5Index` fields `rc`, `flushRc`, `bInSync`, `nPendingData`, `nContentlessDelete`, `iWriteRowid`, `bDelete`; `struct Fts5Config` fields `db`, `zDb`, `pzErrmsg` | 18976, 19534, 267334, 271197, 257634, 248698 | `zova_keep_index_terms` (#869): the terms survive a failed flush (S4 item 37) |
+| `struct Db` field `pBt` of TEMP; `struct sqlite3` field `nVdbeRead` | 18791, 18976 | `zova_temp_aside`, `zova_temp_settle` (#881, S4 item 38) |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
@@ -445,6 +447,15 @@ S1 functions.
     `Fts5Index` or `Fts5Storage`, or writes terms at another time, has to be
     looked at here. `src/sqlite_memory_fulltext_tests.zig` tries every
     allocation.
+38. `vdbeCommit` calls the commit hook before it looks at any file, and
+    afterwards skips a database whose `aDb[].pBt` is 0. `zova_temp_aside` uses
+    that to take TEMP out of a prepare's commit (#881), after phase one of
+    TEMP's own commit. FTS5 has written its terms by then: `sqlite3VtabSync`
+    comes before the hook. Between the hook and `zova_temp_settle` no other
+    statement runs on the connection. `zova_temp_settle` does what
+    `vdbeCommit` and `sqlite3RollbackAll` do for one database; `nVdbeRead` is
+    raised around it because `btreeEndTransaction` keeps a read open only if
+    another statement reads.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

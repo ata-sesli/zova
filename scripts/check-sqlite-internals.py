@@ -57,9 +57,9 @@ ITEMS = [
     ("macro", "PENDING_BYTE", "S2"),
     ("macro", "SQLITE_NOMEM_BKPT", "S2"),
     # S4: the commit path the module relies on.
-    ("function", "vdbeCommit", "S4.1, S4.2"),
-    ("function", "sqlite3VtabSync", "S4.1"),
-    ("function", "sqlite3BtreeCommitPhaseOne", "S4.1"),
+    ("function", "vdbeCommit", "S4.1, S4.2, S4.38"),
+    ("function", "sqlite3VtabSync", "S4.1, S4.38"),
+    ("function", "sqlite3BtreeCommitPhaseOne", "S1, S4.1, S4.38"),
     ("function", "autoVacuumCommit", "S4.6"),
     ("function", "sqlite3PagerCommitPhaseOne", "S4.4"),
     ("function", "pagerWalFrames", "S4.4"),
@@ -120,9 +120,9 @@ ITEMS = [
     ("function", "sqlite3OomClear", "S1"),
     ("macro", "VDBE_RUN_STATE", "S2"),
     ("opcode", "OP_AutoCommit", "S4.25, S4.26"),
-    ("function", "sqlite3BtreeRollback", "S4.25"),
+    ("function", "sqlite3BtreeRollback", "S1, S4.25, S4.38"),
     ("function", "sqlite3BtreeTripAllCursors", "S4.25"),
-    ("function", "btreeEndTransaction", "S4.25"),
+    ("function", "btreeEndTransaction", "S4.25, S4.38"),
     ("function", "checkActiveVdbeCnt", "S4.25"),
     # Writes that are open together, and a BEGIN beside one (#839, #841).
     ("function", "sqlite3VdbeCloseStatement", "S4.26, S4.27, S4.30"),
@@ -156,7 +156,7 @@ ITEMS = [
     ("function", "pagerOpenSavepoint", "S4.30"),
     # Reads that nothing needs (#871): what keeps one, and what ends it.
     ("function", "sqlite3BtreeCommit", "S1, S4.31"),
-    ("function", "sqlite3BtreeCommitPhaseTwo", "S1, S4.31"),
+    ("function", "sqlite3BtreeCommitPhaseTwo", "S1, S4.31, S4.38"),
     ("function", "rtreeEndTransaction", "S4.31"),
     ("function", "rtreeSavepoint", "S4.31"),
     ("function", "nodeAcquire", "S4.31"),
@@ -192,6 +192,9 @@ ITEMS = [
     ("struct", "Fts5Index", "S2: rc, flushRc, bInSync, nPendingData, nContentlessDelete, iWriteRowid, bDelete"),
     ("struct", "Fts5Config", "S2: db, zDb, pzErrmsg"),
     ("struct", "Module", "S2: pModule"),
+    # TEMP in a prepare (#881).
+    ("function", "sqlite3ExpirePreparedStatements", "S1, S4.38"),
+    ("function", "sqlite3ResetAllSchemasOfConnection", "S1, S4.38"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

@@ -124,6 +124,10 @@ test "database_undone_commit_tests suite" {
     _ = @import("database_undone_commit_tests.zig");
 }
 
+test "database_prepare_temp_tests suite" {
+    _ = @import("database_prepare_temp_tests.zig");
+}
+
 test "database_prepare_open_query_tests suite" {
     _ = @import("database_prepare_open_query_tests.zig");
 }

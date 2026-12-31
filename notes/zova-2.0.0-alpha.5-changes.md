@@ -148,3 +148,10 @@ possible, the whole transaction is lost, and everything after it fails with
 Known limit, new with SQLite 3.55.0: after a full-text write that ran out of
 memory in the tokenizer, further writes to that table on the same handle can fail
 with "fts5 tokenizer error" until a `rollback()`. They save nothing.
+
+## `TEMP` tables of a prepare that failed (#881)
+
+If `prepareTransaction` failed on a disk error, what the transaction had written
+to `TEMP` tables could stay, while everything else was undone. Now it is undone
+too. A prepare whose `TEMP` rows cannot be written, for example on a full disk,
+fails before it promises anything.

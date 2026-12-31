@@ -1233,6 +1233,9 @@ size leaves the transaction in doubt.
    resolved: see [Holds and Busy](#holds-and-busy). Without an open preparable
    transaction it fails with `Misuse`, and any other open transaction stays
    open.
+   What it wrote to `TEMP` tables, which only this handle sees, is committed by
+   a prepare that succeeds, whatever the decision is later. A prepare that fails
+   undoes that too.
 3. `resolvePrepared(xid, commit | abort)` records the decision and releases
    the holds. Any writer handle of the set can call it, in this process or
    another, including after a crash and reopen.

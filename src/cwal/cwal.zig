@@ -356,6 +356,9 @@ pub const fault = struct {
     /// Memory that runs out: "memory-release-stays-open" (in memory, a release
     /// that lost the transaction leaves it open, #880), "index-terms-unprotected"
     /// (FTS5 loses terms with a write that failed, #869).
+    /// TEMP in a prepare (#881): "prepare-commits-temp" (it is committed before
+    /// the prepare file is safe), "prepare-temp-full" (its first phase fails as
+    /// on a full disk).
     /// A member file's stamp while the set is open (`LiveStamp`, #631):
     /// "live-unseen" (a change that a stamp shows after a death is ignored),
     /// "live-with-main" (it counts although main changed too), "live-kept" (a
@@ -5191,6 +5194,10 @@ pub const Conn = struct {
     /// The last commit was refused by this module's hook or by the caller's
     /// (`tracking`), and not by a hook that replaced it.
     commit_vetoed: bool = false,
+    /// During the commit of a prepare: SQLite's TEMP file, which the hook took
+    /// aside (`prepareTemp`), and the error if it could not.
+    temp_aside: ?*anyopaque = null,
+    temp_rc: c_int = c.SQLITE_OK,
     /// The member this handle checkpoints now (`checkpointMember`).
     ckpt_member: ?u8 = null,
     /// Prepared transactions (#401). `prep_xid`: set while `prepare`
@@ -12873,9 +12880,27 @@ pub const Conn = struct {
 
     fn commitHook(arg: ?*anyopaque) callconv(.c) c_int {
         const conn: *Conn = @ptrCast(@alignCast(arg.?));
-        const rc = conn.mayCommit();
+        const rc = if (conn.mayCommit() != 0 or !conn.prepareTemp()) @as(c_int, 1) else 0;
         conn.commit_vetoed = rc != 0;
         return rc;
+    }
+
+    /// The commit of a prepare also commits the handle's TEMP tables, but
+    /// whether the prepare succeeds is known only after it (#881). So TEMP
+    /// gets ready here, where a full disk still refuses the prepare, and is
+    /// not part of that commit: `settleTemp` ends it. The hook is the first
+    /// place for that: a full-text table writes to TEMP just before.
+    fn prepareTemp(conn: *Conn) bool {
+        if (conn.prep_xid == null or fault.mutated("prepare-commits-temp")) return true;
+        conn.temp_rc = if (fault.mutated("prepare-temp-full")) c.SQLITE_FULL else zova_temp_aside(conn.db, &conn.temp_aside);
+        return conn.temp_rc == c.SQLITE_OK;
+    }
+
+    /// Commit what `prepareTemp` took aside, or roll it back.
+    fn settleTemp(conn: *Conn, keep: bool) void {
+        const aside = conn.temp_aside orelse return;
+        conn.temp_aside = null;
+        zova_temp_settle(conn.db, aside, @intFromBool(keep));
     }
 
     /// 0, or 1 to refuse the commit.
@@ -14762,7 +14787,12 @@ pub const Conn = struct {
         try conn.writeMarkers();
         defer conn.endCommit();
         conn.prep_schema = false;
-        try conn.exec("commit");
+        conn.temp_rc = c.SQLITE_OK;
+        const committed = conn.exec("commit");
+        conn.settleTemp(!std.meta.isError(committed) and conn.prep_err == null and conn.prep_index != null);
+        // SQLite only says that a hook refused the commit.
+        if (conn.temp_rc != c.SQLITE_OK) _ = c.sqlite3_set_errmsg(conn.db, conn.temp_rc, null);
+        try committed;
         if (conn.prep_schema and !fault.mutated("prepare-keeps-schema")) conn.dropPrepared();
         if (conn.prep_err) |err| return err;
         if (conn.prep_index == null) return error.ProtocolViolation;
@@ -16030,6 +16060,8 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
 extern fn zova_keep_index_terms(db: ?*c.sqlite3) void;
+extern fn zova_temp_aside(db: ?*c.sqlite3, aside: *?*anyopaque) c_int;
+extern fn zova_temp_settle(db: ?*c.sqlite3, aside: *anyopaque, commit: c_int) void;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
 extern fn zova_trip_reads(db: *c.sqlite3, schema: [*:0]const u8) void;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run

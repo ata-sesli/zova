@@ -1207,6 +1207,44 @@ int zova_exec(sqlite3 *db, const char *zSql){
   return rc;
 }
 
+/* In the commit hook of a prepare (#881): if TEMP was written, run the first
+** phase of its commit, which writes its file, and take it out of the commit
+** that goes on. `*ppAside` is what `zova_temp_settle` needs, or 0. With an
+** error nothing was taken, and the hook has to refuse the commit. S4 item 38. */
+int zova_temp_aside(sqlite3 *db, void **ppAside){
+  Btree *p = db->aDb[1].pBt;
+  int rc;
+  *ppAside = 0;
+  if( p==0 || sqlite3BtreeTxnState(p)!=SQLITE_TXN_WRITE ) return SQLITE_OK;
+  rc = sqlite3BtreeCommitPhaseOne(p, 0);
+  if( rc!=SQLITE_OK ) return rc;
+  *ppAside = p;
+  db->aDb[1].pBt = 0;
+  return SQLITE_OK;
+}
+
+/* After that commit, however it ended: give TEMP back, and commit it or roll it
+** back. */
+void zova_temp_settle(sqlite3 *db, void *pAside, int commit){
+  Btree *p = (Btree*)pAside;
+  sqlite3_mutex_enter(db->mutex);
+  db->aDb[1].pBt = p;
+  /* In place of the COMMIT that is over: the b-tree layer keeps TEMP open to
+  ** read if another statement is. */
+  db->nVdbeRead++;
+  if( commit ){
+    /* With `bCleanup`, SQLite goes on after an error too: the journal of TEMP
+    ** is of no use to anyone else. */
+    sqlite3BtreeCommitPhaseTwo(p, 1);
+  }else{
+    sqlite3BtreeRollback(p, SQLITE_OK, 0);
+    sqlite3ExpirePreparedStatements(db, 0);
+    sqlite3ResetAllSchemasOfConnection(db);
+  }
+  db->nVdbeRead--;
+  sqlite3_mutex_leave(db->mutex);
+}
+
 #ifdef SQLITE_ENABLE_FTS5
 /* FTS5 keeps the terms of new rows in memory and writes them to its tables
 ** when a savepoint opens, and some of them when one is released. If that
