@@ -4196,6 +4196,47 @@ pub const Database = struct {
         return stores;
     }
 
+    /// On a handle for salvage, the stores that main's file lists and its WAL
+    /// does not, if a file lacks the newest commit over several files. That
+    /// commit can be the unbind of these stores, and recovery would drop it:
+    /// a copy without them leaves out what the set still has. A bind that no
+    /// checkpoint brought into main's file is not found.
+    pub fn listUnfinishedUnbinds(self: *Database, allocator: std.mem.Allocator) Error!StoreList {
+        if (!self.salvage or cwal_set.mutated("salvage-hides-unbind")) return .{};
+        const newest = try self.memberMarker("main") orelse return .{};
+        for (1..max_bound_store_slot + 1) |slot| {
+            if (newest.mask >> @intCast(slot) & 1 == 0) continue;
+            const store = self.stores[slot - 1] orelse break;
+            const marker = try self.memberMarker(store.schema.sqliteName()) orelse break;
+            if (marker.txn < newest.txn) break;
+        } else return .{};
+        const path = try self.mainPathAlloc();
+        defer std.heap.c_allocator.free(path);
+        var file = cwal_set.openImmutable(path) catch |err| return if (mayBeTorn(err)) .{} else err;
+        defer file.deinit();
+        var stores = loadBoundStoreRows(allocator, &file) catch |err| return if (mayBeTorn(err)) .{} else err;
+        errdefer stores.deinit(allocator);
+        var listed = try loadBoundStoreRows(allocator, &self.sqlite_db);
+        defer listed.deinit(allocator);
+        var keep: [max_bound_store_slot]bool = @splat(true);
+        for (stores.items, 0..) |*info, index| for (listed.items) |*row| {
+            if (row.kind == info.kind and std.mem.eql(u8, row.name, info.name)) keep[index] = false;
+        };
+        try stores.retain(allocator, keep[0..stores.items.len]);
+        return stores;
+    }
+
+    /// The marker of the newest commit over several files in one member.
+    fn memberMarker(self: *Database, schema: []const u8) Error!?struct { txn: i64, mask: u32 } {
+        var buffer: [128]u8 = undefined;
+        var exists = try self.sqlite_db.prepare(std.fmt.bufPrintSentinel(&buffer, "select 1 from {s}.sqlite_schema where name = '_zova_cwal_marker'", .{schema}, 0) catch return error.Misuse);
+        defer exists.deinit();
+        if (try exists.step() == .done) return null;
+        var stmt = try self.sqlite_db.prepare(std.fmt.bufPrintSentinel(&buffer, "select txn, mask from {s}._zova_cwal_marker where k = 0", .{schema}, 0) catch return error.Misuse);
+        defer stmt.deinit();
+        return if (try stmt.step() == .row) .{ .txn = stmt.columnInt64(0), .mask = @intCast(stmt.columnInt64(1)) } else null;
+    }
+
     /// Set `info.epoch`, read from main's binding row, to the store's own
     /// counter: the public epoch in both protocols. Under CWAL main's column
     /// is not kept; under plain WAL it mirrors the store's (#310). A handle

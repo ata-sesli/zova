@@ -220,6 +220,8 @@ pub fn verify(engine: *cwal.Relocation, conn: *cwal.Conn, owners: []const ?*sqli
     const self = Relocation.of(engine);
     // Recovery can run it again, after it rolled a commit back.
     engine.unbound = false;
+    if (engine.unlisted) filesystem.clearDetail();
+    engine.unlisted = false;
     engine.moved = 0;
     verifyAll(self, conn, owners) catch |err| {
         self.refusal = err;
@@ -240,7 +242,13 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
     for (self.moves, 0..) |move, i| {
         const row = findRow(rows.items, move) orelse {
             filesystem.setDetail(error.BoundStoreNotFound, "the set has no {s} \"{s}\"", .{ move.kind.role(), move.name });
-            return error.BoundStoreNotFound;
+            if (mutated("relocate-unlisted-refused")) return error.BoundStoreNotFound;
+            // The error of the call, unless recovery takes back the unbind
+            // that removed the row. It then runs this check again, which
+            // makes the checks left out here.
+            self.engine.unlisted = true;
+            self.refusal = error.BoundStoreNotFound;
+            continue;
         };
         const bit = @as(u32, 1) << @intCast(row.slot);
         self.slots[i] = row.slot;
@@ -248,6 +256,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
         // changed, is no other than an open without the move would take. A
         // removal that died leaves main so: its commit has the new paths.
         if (conn.changed & bit != 0 or !try atRecordedPath(move, row.path) or mutated("moved-always")) self.engine.moved |= bit;
+        if (self.engine.unlisted) continue;
         verifyMove(self, conn, owners, move, row, rows.items) catch |err| {
             // The error of the open, unless recovery rolls the bind or the
             // unbind back that left the store so.
@@ -256,6 +265,7 @@ fn verifyAll(self: *Relocation, conn: *cwal.Conn, owners: []const ?*sqlite.c.sql
         };
         if (self.engine.unchanged & bit == 0) conn.unsaved |= bit;
     }
+    if (self.engine.unlisted) return;
     // A store that is missing and not moved would fail the open later,
     // after recovery changed the set.
     for (rows.items) |*row| {

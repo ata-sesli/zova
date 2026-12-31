@@ -3324,6 +3324,139 @@ test "#631 an older copy after an unbind that was killed at any event: refused, 
     }
 }
 
+/// Whether salvage of a refused set reads the object store, or names it as
+/// left out. Only one of both.
+fn salvageNamesObjects(set: *Set) !bool {
+    var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.bundledExtensionRegistry());
+    defer db.deinit();
+    var hidden = try db.listUnfinishedUnbinds(a);
+    defer hidden.deinit(a);
+    if (try db.boundObjectStore(a)) |found| {
+        var info = found;
+        info.deinit(a);
+        try testing.expectEqual(0, hidden.items.len);
+        return true;
+    }
+    if (hidden.items.len == 0) return false;
+    try testing.expectEqual(1, hidden.items.len);
+    try testing.expectEqual(.object, hidden.items[0].kind);
+    try testing.expectEqualStrings(set.objects, hidden.items[0].path);
+    return true;
+}
+
+const Accepted = struct { bound: usize = 0, unbound: usize = 0, refused: usize = 0 };
+
+/// Another file takes the place of the object store after `unbindObjects`
+/// ended at any event: the same content, written again, or for `older` a copy
+/// that lacks the last commit over every file. A relocation accepts the first
+/// if the unbind never finished, and never the second. It says that the store
+/// is not bound if the unbind did finish.
+fn acceptedAfterUnbind(source: bool, older: bool, mutation: []const u8) !Accepted {
+    var ends: Accepted = .{};
+    var at: usize = 1;
+    while (at < 1000) : (at += 1) {
+        errdefer if (mutation.len == 0) std.debug.print("#930 unbind, source {}, older {}, event {d}\n", .{ source, older, at });
+        var set = try Set.init();
+        defer set.deinit();
+        if (source) try enableSource(&set);
+        if (older) {
+            try copy(&set, "objects.zova", "older.zova");
+            try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{});
+        }
+        var buffer: [24]u8 = undefined;
+        var child = try cwal_child.spawn(unbindObjects, .{set.main}, .{ .env = &.{
+            .{ "CWAL_CRASH_TAG", live_tags },
+            .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&buffer, "{d}", .{at}) },
+        } });
+        const outcome = try cwal_child.outcome(&child);
+        try testing.expect(outcome != .failed);
+        if (older) {
+            try set.rename("objects.zova", "newest.zova");
+            for (all_wal_files) |suffix| try renameSuffix(&set, "objects.zova", "newest.zova", suffix);
+            try set.rename("older.zova", "objects.zova");
+        } else try touch(&set, "objects.zova");
+        setMutation(mutation);
+        defer setMutation("");
+        const opens = if (Database.open(set.main)) |handle| blk: {
+            var db = handle;
+            db.deinit();
+            break :blk true;
+        } else |err| blk: {
+            try testing.expectEqual(error.CommitSetNeedsRepair, err);
+            break :blk false;
+        };
+        const named = if (opens or source) null else try salvageNamesObjects(&set);
+        if (acceptObjects(&set)) |_| {
+            if (older) return error.OlderCopyAccepted;
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            var info = try db.boundObjectStore(a) orelse return error.StoreNotBound;
+            info.deinit(a);
+            try testing.expect(try db.hasObject(zova.objectId("payload")));
+            // Salvage copied the store or said that it left it out.
+            if (named) |it| if (!it) return error.StoreLeftOutUnnamed;
+            ends.bound += 1;
+        } else |err| switch (err) {
+            // Only a finished unbind leaves the store unbound.
+            error.BoundStoreNotFound => {
+                if (!opens) return error.NoWayOut;
+                try expectDetail(err, &.{"the set has no object_store"});
+                ends.unbound += 1;
+            },
+            error.CommitSetNeedsRepair, error.BoundStoreInvalid => {
+                if (!older) return err;
+                try set.rename("objects.zova", "older.zova");
+                try set.rename("newest.zova", "objects.zova");
+                for (all_wal_files) |suffix| try renameSuffix(&set, "newest.zova", "objects.zova", suffix);
+                try expectRows(set.main, 2);
+                ends.refused += 1;
+            },
+            else => return err,
+        }
+        if (outcome == .finished) return ends;
+    }
+    return error.SweepTooLong;
+}
+
+test "#930 a store file replaced after an unbind that was killed at any event: a relocation accepts it, unless the store is unbound" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |source| for ([_]bool{ false, true }) |older| {
+        const ends = try acceptedAfterUnbind(source, older, "");
+        std.debug.print("#930 relocation after an unbind, source {}, older {}: {d} bound, {d} unbound, {d} refused\n", .{ source, older, ends.bound, ends.unbound, ends.refused });
+        try testing.expect((if (older) ends.refused else ends.bound) > 5 and ends.unbound > 5);
+    };
+}
+
+test "#930 mutation relocate-unlisted-refused: nothing accepts the file after a torn unbind" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.NoWayOut, acceptedAfterUnbind(false, false, "relocate-unlisted-refused"));
+}
+
+test "#930 mutation salvage-hides-unbind: salvage leaves the store out and does not say so" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try testing.expectError(error.StoreLeftOutUnnamed, acceptedAfterUnbind(false, false, "salvage-hides-unbind"));
+}
+
+test "#930 a relocation that names a store which was never bound changes nothing after a torn commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set = try Set.init();
+    defer set.deinit();
+    try killed(commitAndDie, .{ set.main, Kill{ .cross = true } }, &.{.{ "CWAL_KILL", "sync-m0" }});
+    const names = [_][]const u8{ "main.zova", "main.zova-wal", "main.zova-zwal" };
+    var before: [names.len]?[]u8 = @splat(null);
+    defer for (before) |bytes| if (bytes) |b| a.free(b);
+    for (names, &before) |name, *bytes| bytes.* = read(&set, name) catch |err| if (err == error.FileNotFound) null else return err;
+    try testing.expectError(error.BoundStoreNotFound, Database.relocateStores(set.main, &.{.{ .kind = .object, .name = "never", .path = set.objects }}, .{}));
+    try expectDetail(error.BoundStoreNotFound, &.{"never"});
+    for (names, before) |name, was| {
+        const now = read(&set, name) catch |err| if (err == error.FileNotFound) null else return err;
+        defer if (now) |bytes| a.free(bytes);
+        try testing.expectEqual(was == null, now == null);
+        if (was) |bytes| try testing.expectEqualSlices(u8, bytes, now.?);
+    }
+    try expectRows(set.main, 1);
+}
+
 /// Child: an unbind that fails, and what `after` says before the death.
 fn failUnbindAndDie(main: [:0]const u8, after: enum { nothing, checkpoint }) !void {
     var db = try Database.open(main);

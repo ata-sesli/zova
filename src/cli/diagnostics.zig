@@ -487,6 +487,27 @@ pub fn addLeftOutStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, r
     report.issues = try issues.toOwnedSlice(allocator);
 }
 
+/// One `bound_store` issue per store that main's WAL no longer lists because
+/// of an unbind that may never have finished: salvage copies nothing of it
+/// (#930).
+pub fn addUnfinishedUnbindsIssue(allocator: std.mem.Allocator, db: *zova.Database, report: *DiagnosticReport) !void {
+    var stores = try db.listUnfinishedUnbinds(allocator);
+    defer stores.deinit(allocator);
+    if (stores.items.len == 0) return;
+    var issues: std.ArrayList(DiagnosticIssue) = .fromOwnedSlice(report.issues);
+    report.issues = &.{};
+    errdefer {
+        for (issues.items) |*issue| issue.deinit(allocator);
+        issues.deinit(allocator);
+    }
+    for (stores.items) |store| {
+        const detail = try std.fmt.allocPrint(allocator, "the {s} \"{s}\" at {s} was left out, and nothing it holds was copied: main's file lists it, and a commit that did not reach every file may have unbound it; to keep it, first accept its file with `zova relocate-stores <main.zova> {t}-store:{s}=<present path>`, which takes an unfinished unbind back, then open the database or salvage it again", .{ store.kind.role(), store.name, store.path, store.kind, store.name });
+        defer allocator.free(detail);
+        try addDiagnosticIssue(allocator, report, &issues, .bound_store, "store_unbind_unfinished", detail, null, null, null, null, null);
+    }
+    report.issues = try issues.toOwnedSlice(allocator);
+}
+
 /// One `bound_store` issue per store in `slots`, which failed the check of its
 /// whole file though salvage copies it (`salvageQuickCheck`, #466).
 pub fn addDamagedStoresIssue(allocator: std.mem.Allocator, db: *zova.Database, slots: StoreSlots, report: *DiagnosticReport) !void {

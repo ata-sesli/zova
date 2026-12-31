@@ -304,7 +304,8 @@ A set whose store file is lost for good cannot be opened, not even read-only. A
 backup of the whole set from before the loss is the best way back. Without one,
 `zova salvage` copies what the other files hold into a new database, and names
 each store that has no file, or none that can be accessed, with its path, under
-`missing_stores`. The files may disagree about the last commit that wrote more than one of them. A
+`missing_stores`. A store that a process was unbinding when it died can be left out
+too; the issue `store_unbind_unfinished` names it and says how to keep it. The files may disagree about the last commit that wrote more than one of them. A
 replication source is refused; remove the lost store first.
 
 ### Removing a lost store

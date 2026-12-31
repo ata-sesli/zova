@@ -30,6 +30,7 @@ const addPreparedTransactionsIssue = @import("diagnostics.zig").addPreparedTrans
 const addRefusedCwalSetIssue = @import("diagnostics.zig").addRefusedCwalSetIssue;
 const addDamagedStoresIssue = @import("diagnostics.zig").addDamagedStoresIssue;
 const addLeftOutStoresIssue = @import("diagnostics.zig").addLeftOutStoresIssue;
+const addUnfinishedUnbindsIssue = @import("diagnostics.zig").addUnfinishedUnbindsIssue;
 const leftOutStores = @import("diagnostics.zig").leftOutStores;
 const diagnosticErrorReport = @import("diagnostics.zig").diagnosticErrorReport;
 const diagnosticIssueAreaText = @import("render.zig").diagnosticIssueAreaText;
@@ -211,6 +212,10 @@ pub fn salvageCommand(
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };
     addLeftOutStoresIssue(allocator, &db, &report) catch |err| {
+        report.deinit(allocator);
+        return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
+    };
+    addUnfinishedUnbindsIssue(allocator, &db, &report) catch |err| {
         report.deinit(allocator);
         return salvageExecutionErrorFormat(stderr, parsed.format, parsed.source_path, parsed.destination_path orelse "", err);
     };

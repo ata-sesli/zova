@@ -3643,6 +3643,86 @@ test "cli salvage reads the commits in the WALs of a killed set whose store fold
     try std.testing.expectEqual(@as(u64, 2), docs.vector_count);
 }
 
+test "cli salvage names a store that only an unfinished unbind took off the list, and its advice brings it back (#930)" {
+    if (!try cwalBuild()) return error.SkipZigTest;
+    const io = defaultIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "set", .default_dir);
+    try tmp.dir.createDir(io, "killed", .default_dir);
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const main_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "set/main.zova");
+    const vectors = try testingDbPath(&buffers[1], tmp.sub_path[0..], "set/vectors.zova");
+    const objects = try testingDbPath(&buffers[2], tmp.sub_path[0..], "set/objects.zova");
+    const destination = try testingDbPath(&buffers[3], tmp.sub_path[0..], "salvaged.zova");
+    // The last one records how Zova left the other files.
+    const files = [_][]const u8{ "main.zova", "main.zova-wal", "vectors.zova", "objects.zova", "main.zova-cwal-snap" };
+    const copyAll = struct {
+        /// The copies keep their modification times.
+        fn copyAll(dir: std.Io.Dir, names: []const []const u8, comptime from: []const u8, comptime to: []const u8) !void {
+            for (names) |name| {
+                var buffer: [2][64]u8 = undefined;
+                const source = try std.fmt.bufPrint(&buffer[0], from ++ "/{s}", .{name});
+                const copy = try std.fmt.bufPrint(&buffer[1], to ++ "/{s}", .{name});
+                try dir.copyFile(source, dir, copy, defaultIo(), .{});
+                const stat = try dir.statFile(defaultIo(), source, .{});
+                try dir.setTimestamps(defaultIo(), copy, .{ .modify_timestamp = .{ .new = stat.mtime } });
+            }
+        }
+    }.copyAll;
+    try zova.createObjectStore(objects);
+    try createCwalSet(main_path, vectors);
+    {
+        var db = try zova.Database.open(main_path);
+        defer db.deinit();
+        try db.bindObjectStore(objects);
+        // The unbind has to write the vector store too.
+        try db.begin();
+        try db.exec("insert into t values (2)");
+        try db.putVector("docs", "b", .{ .f32 = &.{ 3, 4 } });
+        _ = try db.putObject("kept");
+        try db.commit();
+    }
+    // The process dies while it unbinds the object store: main has the
+    // commit in its WAL, and the vector store's WAL is still empty. The open
+    // read keeps a checkpoint from copying the commit into the files.
+    {
+        var reader = try zova.Database.openWithOptions(main_path, .{ .read_only = true });
+        defer reader.deinit();
+        try reader.exec("begin; select count(*) from t");
+        var db = try zova.Database.openWithOptions(main_path, .{ .busy_timeout_ms = 20 });
+        defer db.deinit();
+        try db.unbindObjectStore();
+        try copyAll(tmp.dir, &files, "set", "killed");
+    }
+    try tmp.dir.deleteTree(io, "set");
+    try tmp.dir.createDir(io, "set", .default_dir);
+    try copyAll(tmp.dir, &files, "killed", "set");
+    // Something else wrote the object store's file again.
+    try tmp.dir.setTimestamps(io, "set/objects.zova", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+    try std.testing.expectError(error.CommitSetNeedsRepair, zova.Database.open(main_path));
+
+    var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination });
+    defer salvage.deinit();
+    errdefer std.debug.print("{s}\n{s}\n", .{ salvage.stdout, salvage.stderr });
+    try expectCliCode(&salvage, 0);
+    for ([_][]const u8{ "\"store_unbind_unfinished\"", "objects.zova was left out", "zova relocate-stores <main.zova> object-store:default=" }) |part| try expectContains(salvage.stdout, part);
+    {
+        var db = try zova.Database.open(destination);
+        defer db.deinit();
+        try std.testing.expectEqual(@as(i64, 2), try countRawRows(&db.sqlite_db, "select count(*) from t"));
+        try std.testing.expect(!try db.hasObject(zova.objectId("kept")));
+    }
+    var move: [std.fs.max_path_bytes + 32]u8 = undefined;
+    var relocate = try runCli(&.{ "zova", "relocate-stores", main_path, try std.fmt.bufPrint(&move, "object-store:default={s}", .{objects}) });
+    defer relocate.deinit();
+    errdefer std.debug.print("{s}\n", .{relocate.stderr});
+    try expectCliCode(&relocate, 0);
+    var db = try zova.Database.open(main_path);
+    defer db.deinit();
+    try std.testing.expect(try db.hasObject(zova.objectId("kept")));
+}
+
 test "cli salvage of a set with a lost store reports its prepares, and refuses it with replication (#630)" {
     if (!try cwalBuild()) return error.SkipZigTest;
     const io = defaultIo();

@@ -29,7 +29,10 @@ After a crash, an open also refuses a store file that another file replaced sinc
 its bind or since a relocation: `CommitSetNeedsRepair`, with the message that the
 file was changed or replaced outside Zova. Before, such an open could succeed
 without the commits, or without the store, if the store had not been checkpointed
-since. To use the new file, accept it with `zova relocate-stores` (#930).
+since. To use the new file, accept it with `zova relocate-stores` (#930). That also
+works if the process died while it unbound this store; the store is bound again then.
+A copy that `zova salvage` makes of such a database can lack that store: it names the
+store now, with the issue `store_unbind_unfinished`.
 
 A call that is refused, fails or stops halfway leaves this check as it was. Before,
 a `zova relocate-stores` that was refused because another database had bound the

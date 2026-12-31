@@ -404,6 +404,10 @@ pub const fault = struct {
     /// "lost-clean-lost" (a refused open takes away the proof of which files
     /// are unchanged), "moved-always" (a store that is where main has it counts
     /// as moved),
+    /// "relocate-unlisted-refused" (a relocation does not take back the torn
+    /// unbind of a store that it names, #930),
+    /// "salvage-hides-unbind" (salvage does not say that it leaves out a
+    /// store whose unbind may never have finished, #930),
     /// "lost-swept-early" (the open takes away the file of a prepare whose
     /// outcome recovery can still take back),
     /// "lost-accepted-early" (a refused one has ended the history for a store
@@ -4595,6 +4599,11 @@ pub const Relocation = struct {
     /// An interrupted bind looks like that too, so recovery reads the
     /// markers before it refuses.
     unbound: bool = false,
+    /// Main does not list a store that the call names. If its row is gone by a
+    /// torn unbind, recovery takes that back and lists the members again, as
+    /// for `Lost.unlisted`: the open rolls nothing back while it refuses the
+    /// store's file (#930), and only this call can accept that file.
+    unlisted: bool = false,
     /// Recovery stopped: `verify` failed, or a commit would have been rolled
     /// back (`torn`). It has changed no file unless
     /// `Conn.recovery_cut`.
@@ -8751,9 +8760,9 @@ pub const Conn = struct {
             }
             if (lacking != 0) torn = true;
             // An older copy of a moved store lacks a commit too.
-            if (torn) if (conn.relocation) |r| if ((conn.lost == null or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
+            if (torn) if (conn.relocation) |r| if ((conn.lost == null and !r.unlisted or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
                 r.refused = true;
-                r.torn = true;
+                r.torn = !r.unlisted;
                 return conn.refuseRecovery("a relocation rolls nothing back", n);
             };
             if (torn and !fault.mutated("no-marker-rollback")) {
@@ -8807,10 +8816,12 @@ pub const Conn = struct {
             // pass sees main's list without it, before it drops anything that
             // only an older copy of that store lacks.
             if (torn and conn.leaving != 0 and holders & 1 != 0 and !fault.mutated("live-leaving-passed")) break;
+            // The next pass finds the store in main's list, or refuses.
+            if (torn) if (conn.relocation) |r| if (r.unlisted) break;
         }
         var again = false;
         for (fds) |fd| again = again or fd >= 0;
-        if (conn.relocation) |r| if (r.unbound and !again) {
+        if (conn.relocation) |r| if ((r.unbound or r.unlisted) and !again) {
             r.refused = true;
             return conn.refuseRecovery("a moved store is not bound", max_txn.*);
         };
