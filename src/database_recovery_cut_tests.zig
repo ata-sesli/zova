@@ -12,6 +12,7 @@ const cwal_set = @import("database/cwal_set.zig");
 const membership = @import("database_cwal_membership_tests.zig");
 const drop_tests = @import("database_drop_lost_tests.zig");
 const test_child = @import("test_child.zig");
+const testingNextFileTime = @import("zova_test_support.zig").testingNextFileTime;
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -100,7 +101,17 @@ const Set = struct {
             .own_without_wal => unreachable,
         };
         defer gpa.free(bytes);
+        // The other file can have the size of the store's own.
+        try testingNextFileTime();
         try set.d.tmp.dir.writeFile(io, .{ .sub_path = "s.zova", .data = bytes });
+    }
+
+    /// The times that show that the file is not the store's own.
+    fn printTimes(set: *Set) void {
+        for ([_][]const u8{ "m.zova", "away.zova", "s.zova" }) |name| {
+            const stat = set.d.tmp.dir.statFile(io, name, .{}) catch continue;
+            std.debug.print("{s}: {d} bytes, written {d}\n", .{ name, stat.size, stat.mtime.nanoseconds });
+        }
     }
 
     fn deinit(set: *Set) void {
@@ -184,6 +195,7 @@ fn refusedKeeps(found: Found, beside: bool, unseen: bool) !bool {
     var set: Set = undefined;
     try set.init(found, beside);
     defer set.deinit();
+    errdefer set.printTimes();
     const before = try set.save();
     defer Set.free(&before);
     for (0..2) |_| {
