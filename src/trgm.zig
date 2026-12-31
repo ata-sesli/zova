@@ -1642,11 +1642,7 @@ fn expectNoRows(db: *sqlite.Database, comptime sql: [:0]const u8) Error!void {
 
 fn valueText(value: *c.sqlite3_value) Error![]const u8 {
     if (c.sqlite3_value_type(value) != c.SQLITE_TEXT) return error.TrgmInvalid;
-    const ptr = c.sqlite3_value_text(value) orelse return "";
-    const len = c.sqlite3_value_bytes(value);
-    if (len < 0) return error.TrgmInvalid;
-    const many: [*]const u8 = @ptrCast(ptr);
-    const slice = many[0..@intCast(len)];
+    const slice = try sqlite.valueText(value);
     if (!std.unicode.utf8ValidateSlice(slice)) return error.TrgmInvalid;
     return slice;
 }

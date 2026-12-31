@@ -953,6 +953,24 @@ rule zig/lost-part-unasked for zig {
   }
 }
 
+# #912: in a UTF-16 database, the text of a function's argument needs memory. When
+# it ran out, the function worked with an empty name.
+rule zig/argument-text-unasked for zig {
+  summary "A function's argument whose text is missing counts as empty"
+  find code(callee, args...) `callee(args)`
+  where text(callee) matches "(^|\\.)sqlite3_value_text$"
+  where group lacks any {
+    code(value) `c.sqlite3_value_type(value) == c.SQLITE_NULL`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "There is no text if memory runs out; use sqlite.valueText, which says so"
+    evidence "argument texts read without a look at the type"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1387,6 +1405,14 @@ test zig/lost-part-unasked "reports a step that looks only at the end state" {
   expect findings 1
 }
 test zig/lost-part-unasked "accepts one that asks for a lost part" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/argument-text-unasked "reports an argument whose missing text is empty" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/argument-text-unasked "accepts one that looks whether it is NULL" {
   input "fixtures/good.zig"
   expect findings 0
 }

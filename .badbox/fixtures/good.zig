@@ -355,3 +355,9 @@ fn stepLostPart(self: *Statement, handle: *c.sqlite3, before: Before, frame: *Ru
     if (before.gone(handle)) before.lost(handle);
     return result;
 }
+
+fn argumentText(value: ?*c.sqlite3_value) error{NoMemory}![]const u8 {
+    const text = c.sqlite3_value_text(value) orelse
+        return if (c.sqlite3_value_type(value) == c.SQLITE_NULL) "" else error.NoMemory;
+    return text[0..@intCast(c.sqlite3_value_bytes(value))];
+}

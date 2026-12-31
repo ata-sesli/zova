@@ -293,8 +293,7 @@ fn storeIdIn(db: ?*c.sqlite3, schema: []const u8) Error!?[32]u8 {
         c.SQLITE_DONE => return null,
         else => return if (damaged(db)) null else error.Sqlite,
     }
-    const text = columnText(statement, 0);
-    if (text.len == 0 and c.sqlite3_errcode(db) & 0xff == c.SQLITE_NOMEM) return error.Sqlite;
+    const text = columnText(statement, 0) catch return error.Sqlite;
     var id: [32]u8 = undefined;
     if (text.len != 2 * id.len) return null;
     _ = std.fmt.hexToBytes(&id, text) catch return null;
@@ -701,14 +700,14 @@ pub const Applier = struct {
             if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
             // A row names a member of the cut: an activation adds both.
             const member = self.applied.cut.find(slot) orelse return error.ProtocolViolation;
-            const kind = node_state.StoreKind.fromRole(columnText(statement, 1)) orelse return error.ProtocolViolation;
+            const kind = node_state.StoreKind.fromRole(try columnText(statement, 1)) orelse return error.ProtocolViolation;
             var store_id: [32]u8 = undefined;
             var bound_set_id: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&store_id, columnText(statement, 3)) catch return error.ProtocolViolation;
-            _ = std.fmt.hexToBytes(&bound_set_id, columnText(statement, 4)) catch return error.ProtocolViolation;
+            _ = std.fmt.hexToBytes(&store_id, try columnText(statement, 3)) catch return error.ProtocolViolation;
+            _ = std.fmt.hexToBytes(&bound_set_id, try columnText(statement, 4)) catch return error.ProtocolViolation;
             var path_buffer: [max_path_bytes]u8 = undefined;
             const relative = std.fmt.bufPrint(&path_buffer, "{s}" ++ promoted_dir_suffix ++ "/" ++ members_name ++ "/{d}-{d}.zova", .{ base, slot, member.incarnation }) catch return error.Io;
-            const o = node_state.Override.init(slot, kind, columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
+            const o = node_state.Override.init(slot, kind, try columnText(statement, 2), store_id, bound_set_id, member.incarnation, relative) catch return error.ProtocolViolation;
             node.putOverride(o);
             node.path_adoption_pending |= @as(u32, 1) << @intCast(slot);
         }
@@ -1088,15 +1087,20 @@ pub fn readerResolver(conn: *cwal.Conn, out: *cwal.Listing) cwal.Error!void {
         if (slot < 1 or slot >= sidecar_module.max_members) return error.ProtocolViolation;
         const incarnation = state[@intCast(slot)] orelse continue;
         var schema_buffer: [96]u8 = undefined;
-        const schema = cwal_set.memberSchemaName(&schema_buffer, columnText(statement, 1), columnText(statement, 2)) orelse return error.ProtocolViolation;
+        const role = columnText(statement, 1) catch return error.Sqlite;
+        const name = columnText(statement, 2) catch return error.Sqlite;
+        const schema = cwal_set.memberSchemaName(&schema_buffer, role, name) orelse return error.ProtocolViolation;
         var path_buffer: [max_path_bytes]u8 = undefined;
         const path = memberPath(&path_buffer, main_path, @intCast(slot), incarnation) catch return error.Io;
         try out.set(@intCast(slot), path, schema);
     }
 }
 
-fn columnText(statement: ?*c.sqlite3_stmt, index: c_int) []const u8 {
-    const text = c.sqlite3_column_text(statement, index) orelse return "";
+/// The text of a column, "" for null. An error if there was no memory for it:
+/// "" would be another role or name than the row has (#912).
+fn columnText(statement: ?*c.sqlite3_stmt, index: c_int) error{NoMemory}![]const u8 {
+    const text = c.sqlite3_column_text(statement, index) orelse
+        return if (c.sqlite3_errcode(c.sqlite3_db_handle(statement)) & 0xff == c.SQLITE_NOMEM) error.NoMemory else "";
     return std.mem.span(text);
 }
 

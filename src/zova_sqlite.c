@@ -1115,7 +1115,32 @@ int zova_prepare(sqlite3 *db, const char *zSql, int nByte, unsigned int flags, s
   return sqlite3_prepare_v3(db, zSql, nByte, flags, ppStmt, pzTail);
 }
 
-/* `sqlite3_step`, except that
+/* `sqlite3_step`, except that the texts of a row are UTF-8 when it returns
+** (#912). In a UTF-16 database SQLite converts a text when it is read, which
+** needs memory, and without memory there is no text: a reader cannot tell that
+** from an empty one. Now the step fails there, as if memory had run out while
+** SQLite made the row, and `sqlite3_step` ends the statement for it. S4 item
+** 39. */
+static int zovaStepRow(sqlite3_stmt *pStmt, int keep){
+  Vdbe *p = (Vdbe*)pStmt;
+  sqlite3 *db = p->db;
+  int rc = sqlite3_step(pStmt);
+  int i;
+  /* S2: sqlite3.enc; Vdbe.pResultRow, nResColumn, rc; Mem.flags, enc. */
+  if( rc!=SQLITE_ROW || ENC(db)==SQLITE_UTF8 || keep==3 ) return rc;
+  sqlite3_mutex_enter(db->mutex);
+  for(i=0; i<p->nResColumn; i++){
+    Mem *pMem = &p->pResultRow[i];
+    if( (pMem->flags & MEM_Str)==0 || pMem->enc==SQLITE_UTF8 || sqlite3_value_text(pMem) ) continue;
+    p->rc = sqlite3ApiExit(db, SQLITE_NOMEM);
+    rc = sqlite3_step(pStmt);
+    break;
+  }
+  sqlite3_mutex_leave(db->mutex);
+  return rc;
+}
+
+/* `zovaStepRow`, except that
 **
 ** - a write that fails at its first row or later takes the whole transaction
 **   with it (`zovaUndoReturned`, #841);
@@ -1130,7 +1155,7 @@ int zova_prepare(sqlite3 *db, const char *zSql, int nByte, unsigned int flags, s
 ** newest and closes first, whatever waits below it.
 ** `scripts/check-sqlite-internals.py` lists them, and fails for a new one.
 **
-** For tests, `keep` 1 leaves the first out, and 2 the second. */
+** For tests, `keep` 1 leaves the first out, 2 the second, and 3 `zovaStepRow`. */
 int zova_step(sqlite3_stmt *pStmt, int keep){
   Vdbe *p = (Vdbe*)pStmt;
   sqlite3 *db;
@@ -1140,7 +1165,7 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   if( p==0 || p->db==0 ) return sqlite3_step(pStmt);
   db = p->db;
   /* The next row of a query: nothing below concerns it. */
-  if( p->eVdbeState==VDBE_RUN_STATE && p->readOnly && db->nVdbeWrite==0 ) return sqlite3_step(pStmt);
+  if( p->eVdbeState==VDBE_RUN_STATE && p->readOnly && db->nVdbeWrite==0 ) return zovaStepRow(pStmt, keep);
   sqlite3_mutex_enter(db->mutex);
   /* `zovaWriteLost` set the code. Reading a column since then has cut it to
   ** SQLITE_ABORT, unless the connection has extended codes. */
@@ -1154,7 +1179,7 @@ int zova_step(sqlite3_stmt *pStmt, int keep){
   }
   zova_reset_schemas(db);
   writing = db->nVdbeWrite>0 && zova_is_writing(db);
-  rc = sqlite3_step(pStmt);
+  rc = zovaStepRow(pStmt, keep);
   /* S4 item 27: `cacheCtr` is 1 until the statement's first row. */
   if( keep!=1 ) zovaUndoReturned(db, p->changeCntOn && p->cacheCtr!=1 && p->eVdbeState!=VDBE_RUN_STATE, rc);
   primary = rc & 0xff;

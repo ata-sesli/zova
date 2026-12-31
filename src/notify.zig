@@ -752,9 +752,7 @@ fn zovaNotifyFunc(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_v
 
 fn valueText(value: *c.sqlite3_value) Error![]const u8 {
     if (c.sqlite3_value_type(value) == c.SQLITE_NULL) return error.InvalidArgument;
-    const len = c.sqlite3_value_bytes(value);
-    const ptr = c.sqlite3_value_text(value) orelse return error.InvalidArgument;
-    return ptr[0..@intCast(len)];
+    return sqlite.valueText(value);
 }
 
 fn resultError(ctx: *c.sqlite3_context, message: [:0]const u8) void {

@@ -309,3 +309,8 @@ fn stepEndStateOnly(self: *Statement, handle: *c.sqlite3, before: Before, frame:
     if (before.gone(handle)) before.lost(handle);
     return result;
 }
+
+fn argumentOrEmpty(value: ?*c.sqlite3_value) []const u8 {
+    const text = c.sqlite3_value_text(value) orelse return "";
+    return text[0..@intCast(c.sqlite3_value_bytes(value))];
+}

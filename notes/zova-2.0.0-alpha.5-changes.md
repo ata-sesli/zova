@@ -155,3 +155,16 @@ If `prepareTransaction` failed on a disk error, what the transaction had written
 to `TEMP` tables could stay, while everything else was undone. Now it is undone
 too. A prepare whose `TEMP` rows cannot be written, for example on a full disk,
 fails before it promises anything.
+
+## Databases that keep their text in UTF-16 (#912)
+
+Zova makes such a database only from an SQLite file of that kind
+(`convertSqliteToZova`). SQLite needs memory to read a text there.
+
+- With low memory, an open could call a healthy file `NotZovaDatabase`,
+  `UnsupportedZovaVersion` or `CommitSetNeedsRepair`. It now
+  fails with an error that says nothing about the file, usually `NoMemory`.
+- A query, or a write with `RETURNING`, that ran out of memory while a text was
+  read gave an empty text. Its step now fails with `NoMemory`.
+- Binding a store file to such a database, or splitting one off, is not possible.
+  The error now says so and names the encoding.

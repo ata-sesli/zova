@@ -485,6 +485,7 @@ fn searchFilter(
     const collection = loadCollection(&wrapper, prefix, collection_name) catch |err| return setCursorFailure(search_cursor, err);
 
     var query: VectorValuesOwned = undefined;
+    var source_id: ?[]const u8 = null;
     if (bits.query_vector) {
         const query_blob = valueBlob(argv[arg_index] orelse return setCursorError(search_cursor, "missing query_vector")) catch |err| return setCursorFailure(search_cursor, err);
         query = decodeQueryBlob(query_blob, collection) catch |err| return setCursorFailure(search_cursor, err);
@@ -492,6 +493,7 @@ fn searchFilter(
     } else {
         const source_vector_id = valueText(argv[arg_index] orelse return setCursorError(search_cursor, "missing source_vector_id")) catch |err| return setCursorFailure(search_cursor, err);
         query = loadVectorValues(&wrapper, prefix, collection_name, source_vector_id, collection) catch |err| return setCursorFailure(search_cursor, err);
+        source_id = source_vector_id;
         arg_index += 1;
     }
     defer query.deinit();
@@ -508,18 +510,12 @@ fn searchFilter(
         arg_index += 1;
     }
 
-    const rows = searchAll(&wrapper, prefix, collection_name, collection, query.asConst(), top_k, max_distance, if (bits.source_vector_id) querySourceId(argv, bits) else null) catch |err| {
+    const rows = searchAll(&wrapper, prefix, collection_name, collection, query.asConst(), top_k, max_distance, source_id) catch |err| {
         return setCursorFailure(search_cursor, err);
     };
     search_cursor.rows = rows.ptr;
     search_cursor.rows_len = rows.len;
     return c.SQLITE_OK;
-}
-
-fn querySourceId(argv: [*c]?*c.sqlite3_value, bits: ConstraintBits) ?[]const u8 {
-    if (!bits.source_vector_id) return null;
-    const index: usize = 1;
-    return valueText(argv[index] orelse return null) catch null;
 }
 
 fn searchNext(cursor: ?*c.sqlite3_vtab_cursor) callconv(.c) c_int {
@@ -992,11 +988,7 @@ fn within(distance: f64, max_distance: ?f64) bool {
 
 fn valueText(value: *c.sqlite3_value) Error![]const u8 {
     if (c.sqlite3_value_type(value) != c.SQLITE_TEXT) return error.InvalidArgument;
-    const ptr = c.sqlite3_value_text(value) orelse return "";
-    const len = c.sqlite3_value_bytes(value);
-    if (len < 0) return error.InvalidArgument;
-    const many: [*]const u8 = @ptrCast(ptr);
-    return many[0..@intCast(len)];
+    return sqlite.valueText(value);
 }
 
 fn valueBlob(value: *c.sqlite3_value) Error![]const u8 {

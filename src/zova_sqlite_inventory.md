@@ -127,6 +127,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `IsVirtual`; `struct VTable` fields `pMod`, `pVtab`; `struct Module` fields `pModule`; `fts5RollbackMethod` | 19727, 269384 | `zova_drop_index_terms` (#883): the terms that FTS5 holds in memory (S4 item 36) |
 | `struct sqlite3` fields `aModule`, `aVTrans`, `nStatement`, `nSavepoint`, `autoCommit`; `struct Module` field `pModule`; `struct Fts5FullTable` fields `p`, `pStorage`, `iSavepoint`; `struct Fts5Storage` fields `pIndex`, `bTotalsValid`; `struct Fts5Index` fields `rc`, `flushRc`, `bInSync`, `nPendingData`, `nContentlessDelete`, `iWriteRowid`, `bDelete`; `struct Fts5Config` fields `db`, `zDb`, `pzErrmsg` | 18976, 19534, 267334, 271197, 257634, 248698 | `zova_keep_index_terms` (#869): the terms survive a failed flush (S4 item 37) |
 | `struct Db` field `pBt` of TEMP; `struct sqlite3` field `nVdbeRead` | 18791, 18976 | `zova_temp_aside`, `zova_temp_settle` (#881, S4 item 38) |
+| `ENC`; `struct Vdbe` fields `pResultRow`, `nResColumn`, `rc`; `struct sqlite3_value` fields `flags`, `enc`; `MEM_Str` | 19128, 25217, 24991 | `zova_step` (#912): the texts of a row (S4 item 39) |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
@@ -456,6 +457,13 @@ S1 functions.
     `vdbeCommit` and `sqlite3RollbackAll` do for one database; `nVdbeRead` is
     raised around it because `btreeEndTransaction` keeps a read open only if
     another statement reads.
+39. In a UTF-16 database, `sqlite3_value_text` converts a register in place and
+    returns 0 if it has no memory, with no other sign for the reader (#912).
+    `zovaStepRow` converts the texts of `Vdbe.pResultRow` right after
+    `sqlite3_step`, as a caller that reads them would do. If that fails, it
+    sets `Vdbe.rc` as `OP_ResultRow` does when memory runs out, and the next
+    `sqlite3_step` ends the statement (`sqlite3VdbeExec` starts with the check
+    of `rc` for `SQLITE_NOMEM`).
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

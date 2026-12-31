@@ -195,6 +195,10 @@ ITEMS = [
     # TEMP in a prepare (#881).
     ("function", "sqlite3ExpirePreparedStatements", "S1, S4.38"),
     ("function", "sqlite3ResetAllSchemasOfConnection", "S1, S4.38"),
+    # The texts of a row in a UTF-16 database (#912).
+    ("macro", "ENC", "S2, S4.39"),
+    ("function", "sqlite3ApiExit", "S1, S4.39"),
+    ("struct", "sqlite3_value", "S2: flags, enc"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),
@@ -220,6 +224,7 @@ WHERE = {
 RAW_CALLS = {
     "src/zova_sqlite.c": {
         "zova_step": ("checked", "the step itself"),
+        "zovaStepRow": ("checked", "the step itself"),
         "zova_page_apply_register": ("own", "creates a virtual table, ends in the call; for a standby's applier and a resolution"),
     },
     "src/sqlite.zig": {

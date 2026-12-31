@@ -904,7 +904,7 @@ pub fn build(b: *std.Build) void {
         "test-sqlite-memory",
         "Run every kind of write with failing SQLite allocations (#837)",
         "src/test_sqlite_memory_root.zig",
-        &.{ "sqlite_memory_tests", "sqlite_memory_open_writes_tests", "sqlite_memory_release_tests", "sqlite_memory_fulltext_tests" },
+        &.{ "sqlite_memory_tests", "sqlite_memory_open_writes_tests", "sqlite_memory_release_tests", "sqlite_memory_fulltext_tests", "sqlite_memory_utf16_tests" },
         target,
         optimize,
         zova_build_options,

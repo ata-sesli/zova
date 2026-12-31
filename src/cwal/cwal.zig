@@ -355,7 +355,8 @@ pub const fault = struct {
     /// history take it).
     /// Memory that runs out: "memory-release-stays-open" (in memory, a release
     /// that lost the transaction leaves it open, #880), "index-terms-unprotected"
-    /// (FTS5 loses terms with a write that failed, #869).
+    /// (FTS5 loses terms with a write that failed, #869), "row-text-unready" (a
+    /// step returns a row whose texts still need memory, #912).
     /// TEMP in a prepare (#881): "prepare-commits-temp" (it is committed before
     /// the prepare file is safe), "prepare-temp-full" (its first phase fails as
     /// on a full disk).
@@ -6913,7 +6914,8 @@ pub const Conn = struct {
             if (hooks) std.debug.print("sqlite: {s}: {s}\n", .{ sql, c.sqlite3_errmsg(conn.db) });
             return error.Sqlite;
         }
-        const text = c.sqlite3_column_text(stmt, 0) orelse return false;
+        // No text: NULL, or no memory for it in a UTF-16 database (#912).
+        const text = c.sqlite3_column_text(stmt, 0) orelse return if (c.sqlite3_errcode(conn.db) == c.SQLITE_NOMEM) error.Sqlite else false;
         return std.ascii.eqlIgnoreCase(std.mem.span(text), want);
     }
 

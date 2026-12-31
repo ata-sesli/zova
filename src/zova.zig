@@ -4971,14 +4971,25 @@ pub const Database = struct {
         // is written, its owner file included (#359).
         if (self.cwal_conn == null) return self.refuseStoreFiles();
         try cwal_set.refuseProtectedBind(self.cwal_conn, path);
-        _ = try self.bindStoreCwal(kind, name, path, .bind);
+        _ = self.bindStoreCwal(kind, name, path, .bind) catch |err| return self.bindFailed(err);
     }
 
     /// Move the single-file storage of `kind` into a new bound store `name`.
     fn splitStore(self: *Database, comptime kind: StoreKind, name: []const u8, store_path: [:0]const u8) Error!StoreStorage(kind).SplitResult {
         if (!isValidStoreName(name)) return error.InvalidArgument;
         if (self.cwal_conn == null) return self.refuseStoreFiles();
-        return self.bindStoreCwal(kind, name, store_path, .split);
+        return self.bindStoreCwal(kind, name, store_path, .split) catch |err| self.bindFailed(err);
+    }
+
+    /// The error of a bind or split. SQLite attaches no UTF-8 file, as every
+    /// store is, to a UTF-16 database, and does not say so here (#912).
+    fn bindFailed(self: *Database, err: Error) Error {
+        if (err != error.SqliteError or sqlite.c.sqlite3_errcode(self.sqlite_db.handle) != sqlite.c.SQLITE_OK) return err;
+        var stmt = self.sqlite_db.prepare("pragma encoding") catch return err;
+        defer stmt.deinit();
+        if ((stmt.step() catch return err) != .row or std.mem.eql(u8, stmt.columnText(0), "UTF-8")) return err;
+        filesystem.setDetail(err, "the database keeps its text in {s}, and a store file can only be bound to a database that keeps it in UTF-8; nothing was changed", .{stmt.columnText(0)});
+        return err;
     }
 
     /// Remove the binding of the store `name` of `kind`. Never deletes or

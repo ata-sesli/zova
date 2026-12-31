@@ -310,11 +310,14 @@ pub fn register(db: *sqlite.Database, owner: []const u8, prefix: []const u8, ver
     transferred = true;
 }
 
-fn readValue(value: *c.sqlite3_value) api.Value {
+fn readValue(value: *c.sqlite3_value) error{NoMemory}!api.Value {
     return switch (c.sqlite3_value_type(value)) {
         c.SQLITE_INTEGER => .{ .kind = api.value_integer, .integer = c.sqlite3_value_int64(value) },
         c.SQLITE_FLOAT => .{ .kind = api.value_float, .real = c.sqlite3_value_double(value) },
-        c.SQLITE_TEXT => .{ .kind = api.value_text, .bytes = @ptrCast(c.sqlite3_value_text(value)), .bytes_len = @intCast(c.sqlite3_value_bytes(value)) },
+        c.SQLITE_TEXT => text: {
+            const text = try sqlite.valueText(value);
+            break :text .{ .kind = api.value_text, .bytes = text.ptr, .bytes_len = text.len };
+        },
         c.SQLITE_BLOB => .{ .kind = api.value_blob, .bytes = @ptrCast(c.sqlite3_value_blob(value)), .bytes_len = @intCast(c.sqlite3_value_bytes(value)) },
         else => .{},
     };
@@ -327,11 +330,11 @@ fn validValue(value: api.Value, column: api.OperationColumn) bool {
     if (value.kind == api.value_text) return std.unicode.utf8ValidateSlice(if (value.bytes) |ptr| ptr[0..@intCast(value.bytes_len)] else "");
     return value.kind == api.value_blob or (value.bytes == null and value.bytes_len == 0);
 }
-fn readArguments(d: api.Operation, argc: c_int, argv: [*c]?*c.sqlite3_value, out: []api.Value) bool {
+fn readArguments(d: api.Operation, argc: c_int, argv: [*c]?*c.sqlite3_value, out: []api.Value) error{NoMemory}!bool {
     if (argc != d.argument_count or argc < 0) return false;
     var bytes: u64 = @as(u64, @intCast(argc)) * @sizeOf(api.Value);
     for (out[0..@intCast(argc)], 0..) |*value, i| {
-        value.* = readValue(argv[i] orelse return false);
+        value.* = try readValue(argv[i] orelse return false);
         if (!validValue(value.*, d.arguments.?[i])) return false;
         bytes += value.bytes_len;
         if (bytes > 1024 * 1024) return false;
@@ -415,7 +418,7 @@ fn scalar(raw: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) ca
         return;
     }
     var args: [32]api.Value = undefined;
-    if (!readArguments(stored.descriptor, argc, argv, &args)) {
+    if (!(readArguments(stored.descriptor, argc, argv, &args) catch return c.sqlite3_result_error_nomem(ctx))) {
         c.sqlite3_result_error(ctx, "invalid plugin arguments", -1);
         return;
     }
@@ -648,6 +651,7 @@ fn tableError(cursor: *TableCursor, status: i32) c_int {
     cursor.clear();
     return statusCode(status);
 }
+// badbox-ignore zig/statement-prepare-inside-loop: one statement for each file, kept until the cursor closes
 fn tableFilter(raw: ?*c.sqlite3_vtab_cursor, _: c_int, _: [*c]const u8, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) c_int {
     const cursor: *TableCursor = @alignCast(@fieldParentPtr("base", raw.?));
     cursor.clear();
@@ -655,7 +659,7 @@ fn tableFilter(raw: ?*c.sqlite3_vtab_cursor, _: c_int, _: [*c]const u8, argc: c_
     const stored = slot.selected() orelse return c.SQLITE_ERROR;
     if (slot.registry.invoking) return c.SQLITE_ERROR;
     var args: [32]api.Value = undefined;
-    if (!readArguments(stored.descriptor, argc, argv, &args)) return c.SQLITE_ERROR;
+    if (!(readArguments(stored.descriptor, argc, argv, &args) catch return c.SQLITE_NOMEM)) return c.SQLITE_ERROR;
     cursor.args = cursor.args_arena.allocator().dupe(api.Value, args[0..@intCast(argc)]) catch return c.SQLITE_NOMEM;
     for (cursor.args) |*arg| {
         if (arg.bytes_len != 0) {

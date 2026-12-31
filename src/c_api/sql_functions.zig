@@ -232,7 +232,10 @@ fn sqlScalarTrampoline(
             sqlite.c.sqlite3_result_error(raw_context, "invalid zova sql callback argv", -1);
             return;
         };
-        value.* = sqlValueFromSqlite(sqlite_value);
+        value.* = sqlValueFromSqlite(sqlite_value) catch {
+            sqlite.c.sqlite3_result_error_nomem(raw_context);
+            return;
+        };
     }
 
     var call = zova_sql_function_call{
@@ -245,7 +248,7 @@ fn sqlScalarTrampoline(
     applySqlResult(raw_context, result);
 }
 
-fn sqlValueFromSqlite(value: *sqlite.c.sqlite3_value) zova_sql_value {
+fn sqlValueFromSqlite(value: *sqlite.c.sqlite3_value) error{NoMemory}!zova_sql_value {
     return switch (sqlite.c.sqlite3_value_type(value)) {
         sqlite.c.SQLITE_INTEGER => .{
             .value_type = .INTEGER,
@@ -255,21 +258,19 @@ fn sqlValueFromSqlite(value: *sqlite.c.sqlite3_value) zova_sql_value {
             .value_type = .FLOAT,
             .double_value = sqlite.c.sqlite3_value_double(value),
         },
-        sqlite.c.SQLITE_TEXT => textSqlValue(value),
+        sqlite.c.SQLITE_TEXT => try textSqlValue(value),
         sqlite.c.SQLITE_BLOB => blobSqlValue(value),
         sqlite.c.SQLITE_NULL => .{ .value_type = .NULL },
         else => .{ .value_type = .NULL },
     };
 }
 
-fn textSqlValue(value: *sqlite.c.sqlite3_value) zova_sql_value {
-    const len_raw = sqlite.c.sqlite3_value_bytes(value);
-    const len: usize = if (len_raw <= 0) 0 else @intCast(len_raw);
-    const ptr = sqlite.c.sqlite3_value_text(value);
+fn textSqlValue(value: *sqlite.c.sqlite3_value) error{NoMemory}!zova_sql_value {
+    const text = try sqlite.valueText(value);
     return .{
         .value_type = .TEXT,
-        .data = if (ptr == null) null else @ptrCast(ptr),
-        .data_len = len,
+        .data = @ptrCast(text.ptr),
+        .data_len = text.len,
     };
 }
 

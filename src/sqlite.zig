@@ -642,7 +642,7 @@ extern fn zova_drop_index_terms(db: *c.sqlite3) void;
 extern fn zova_end_reads(db: *c.sqlite3) void;
 
 fn stepMutation() c_int {
-    return if (mutated("open-write-fails-alone")) 1 else if (mutated("open-write-loss-unnoticed")) 2 else 0;
+    return if (mutated("open-write-fails-alone")) 1 else if (mutated("open-write-loss-unnoticed")) 2 else if (mutated("row-text-unready")) 3 else 0;
 }
 
 /// SQLite can leave a read open that nothing needs after a failure: a virtual
@@ -2736,6 +2736,14 @@ pub const Statement = struct {
         return c.sqlite3_bind_parameter_index(self.handle, name.ptr);
     }
 };
+
+/// The text of a function's argument, "" for NULL. In a UTF-16 database SQLite
+/// needs memory for it, and "" would be another name or id (#912).
+pub fn valueText(value: ?*c.sqlite3_value) error{NoMemory}![]const u8 {
+    const text = c.sqlite3_value_text(value) orelse
+        return if (c.sqlite3_value_type(value) == c.SQLITE_NULL) "" else error.NoMemory;
+    return text[0..@intCast(c.sqlite3_value_bytes(value))];
+}
 
 /// Set when a call of this thread fails because SQLite finds no database in a
 /// file, which `SqliteError` does not say. Only its readers clear it.

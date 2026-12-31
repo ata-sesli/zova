@@ -337,11 +337,11 @@ fn serialize(out: *std.ArrayList(u8), a: std.mem.Allocator, v: ?*c.sqlite3_value
             try out.appendSlice(a, std.mem.asBytes(&x));
         },
         c.SQLITE_TEXT, c.SQLITE_BLOB => |t| {
-            const p: ?[*]const u8 = if (t == c.SQLITE_TEXT) c.sqlite3_value_text(v) else @ptrCast(c.sqlite3_value_blob(v));
-            const n: u32 = @intCast(c.sqlite3_value_bytes(v));
+            const bytes = try valueBytes(v, t);
+            const n: u32 = @intCast(bytes.len);
             try out.append(a, if (t == c.SQLITE_TEXT) 3 else 4);
             try out.appendSlice(a, std.mem.asBytes(&n));
-            if (n != 0) try out.appendSlice(a, p.?[0..n]);
+            try out.appendSlice(a, bytes);
         },
         else => try out.append(a, 5),
     }
@@ -704,7 +704,7 @@ pub const Registry = struct {
                         // The row's key values are read outside SQLite.
                         const held = sqlite.ConnectionMutex.enter(groups);
                         defer held.leave();
-                        const own = self.ownKey(groups, acc.len);
+                        const own = try self.ownKey(groups, acc.len);
                         if (self.mutation != .alias_count and !own and !try self.firstAlias(acc, groups, &scan_keys, &rows_seen)) continue;
                         if (own) own_rows += 1;
                         for (0..acc.len) |i| try serialize(&moves, self.allocator, c.sqlite3_column_value(groups, @intCast(2 + i)));
@@ -877,10 +877,10 @@ pub const Registry = struct {
 
     /// Whether a `value_groups` row's key is the log row's stored key. The
     /// caller holds the connection's mutex.
-    fn ownKey(self: *Registry, row: *c.sqlite3_stmt, len: u8) bool {
+    fn ownKey(self: *Registry, row: *c.sqlite3_stmt, len: u8) error{OutOfMemory}!bool {
         _ = self;
         for (0..len) |i| {
-            if (!sameValue(c.sqlite3_column_value(row, @intCast(2 + i)), c.sqlite3_column_value(row, @intCast(2 + len + i)))) return false;
+            if (!try sameValue(c.sqlite3_column_value(row, @intCast(2 + i)), c.sqlite3_column_value(row, @intCast(2 + len + i)))) return false;
         }
         return true;
     }
@@ -994,20 +994,23 @@ fn writeSql(w: *std.Io.Writer, kind: Stmt, id: i64, len: u8) !void {
     }
 }
 
+/// The bytes of a text or blob, whose type is `t`.
+fn valueBytes(v: ?*c.sqlite3_value, t: c_int) error{OutOfMemory}![]const u8 {
+    if (t == c.SQLITE_TEXT) return sqlite.valueText(v) catch error.OutOfMemory;
+    const n: usize = @intCast(c.sqlite3_value_bytes(v));
+    if (n == 0) return "";
+    const p: [*]const u8 = @ptrCast(c.sqlite3_value_blob(v) orelse return error.OutOfMemory);
+    return p[0..n];
+}
+
 /// Equal values of one type, as `serialize` writes them.
-fn sameValue(a: ?*c.sqlite3_value, b: ?*c.sqlite3_value) bool {
+fn sameValue(a: ?*c.sqlite3_value, b: ?*c.sqlite3_value) error{OutOfMemory}!bool {
     const t = c.sqlite3_value_type(a);
     if (t != c.sqlite3_value_type(b)) return false;
     switch (t) {
         c.SQLITE_INTEGER => return c.sqlite3_value_int64(a) == c.sqlite3_value_int64(b),
         c.SQLITE_FLOAT => return @as(u64, @bitCast(c.sqlite3_value_double(a))) == @as(u64, @bitCast(c.sqlite3_value_double(b))),
-        c.SQLITE_TEXT, c.SQLITE_BLOB => {
-            const pa: ?[*]const u8 = if (t == c.SQLITE_TEXT) c.sqlite3_value_text(a) else @ptrCast(c.sqlite3_value_blob(a));
-            const pb: ?[*]const u8 = if (t == c.SQLITE_TEXT) c.sqlite3_value_text(b) else @ptrCast(c.sqlite3_value_blob(b));
-            const na: usize = @intCast(c.sqlite3_value_bytes(a));
-            if (na != @as(usize, @intCast(c.sqlite3_value_bytes(b)))) return false;
-            return na == 0 or std.mem.eql(u8, pa.?[0..na], pb.?[0..na]);
-        },
+        c.SQLITE_TEXT, c.SQLITE_BLOB => return std.mem.eql(u8, try valueBytes(a, t), try valueBytes(b, t)),
         else => return true,
     }
 }
@@ -1326,7 +1329,9 @@ fn enforceFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value)
 fn drainFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     if (argc != 3) return c.sqlite3_result_error(ctx, "change tracking: wrong arguments", -1);
     const reg, const acc = functionTarget(ctx, argv[0]) orelse return;
-    var taken = reg.capture.take(valueText(argv[1]), valueText(argv[2])) orelse
+    const schema = sqlite.valueText(argv[1]) catch return c.sqlite3_result_error_nomem(ctx);
+    const table = sqlite.valueText(argv[2]) catch return c.sqlite3_result_error_nomem(ctx);
+    var taken = reg.capture.take(schema, table) orelse
         return c.sqlite3_result_error(ctx, "table is not tracked on this connection", -1);
     defer taken.deinit();
     if (taken.rowid != acc.rowid or (!taken.rowid and taken.len != acc.len)) return c.sqlite3_result_error(ctx, "change tracking: wrong key columns", -1);
@@ -1335,11 +1340,6 @@ fn drainFn(ctx: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) c
         if (!functionKey(ctx, reg, acc, key)) return;
     }
     c.sqlite3_result_null(ctx);
-}
-
-fn valueText(v: ?*c.sqlite3_value) []const u8 {
-    const p = c.sqlite3_value_text(v) orelse return "";
-    return p[0..@intCast(c.sqlite3_value_bytes(v))];
 }
 
 fn begin(v: ?*c.sqlite3_vtab) callconv(.c) c_int {
