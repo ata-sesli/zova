@@ -3657,7 +3657,7 @@ test "cli salvage names a store that only an unfinished unbind took off the list
     const destination = try testingDbPath(&buffers[3], tmp.sub_path[0..], "salvaged.zova");
     // The last one records how Zova left the other files.
     const files = [_][]const u8{ "main.zova", "main.zova-wal", "vectors.zova", "objects.zova", "main.zova-cwal-snap" };
-    const copyAll = struct {
+    const files_of = struct {
         /// The copies keep their modification times.
         fn copyAll(dir: std.Io.Dir, names: []const []const u8, comptime from: []const u8, comptime to: []const u8) !void {
             for (names) |name| {
@@ -3666,10 +3666,18 @@ test "cli salvage names a store that only an unfinished unbind took off the list
                 const copy = try std.fmt.bufPrint(&buffer[1], to ++ "/{s}", .{name});
                 try dir.copyFile(source, dir, copy, defaultIo(), .{});
                 const stat = try dir.statFile(defaultIo(), source, .{});
-                try dir.setTimestamps(defaultIo(), copy, .{ .modify_timestamp = .{ .new = stat.mtime } });
+                try setModified(dir, copy, stat.mtime);
             }
         }
-    }.copyAll;
+
+        /// Windows has no call that takes a path.
+        fn setModified(dir: std.Io.Dir, name: []const u8, time: std.Io.Timestamp) !void {
+            const file = try dir.openFile(defaultIo(), name, .{ .mode = .read_write });
+            defer file.close(defaultIo());
+            try file.setTimestamps(defaultIo(), .{ .modify_timestamp = .{ .new = time } });
+        }
+    };
+    const copyAll = files_of.copyAll;
     try zova.createObjectStore(objects);
     try createCwalSet(main_path, vectors);
     {
@@ -3699,7 +3707,7 @@ test "cli salvage names a store that only an unfinished unbind took off the list
     try tmp.dir.createDir(io, "set", .default_dir);
     try copyAll(tmp.dir, &files, "killed", "set");
     // Something else wrote the object store's file again.
-    try tmp.dir.setTimestamps(io, "set/objects.zova", .{ .modify_timestamp = .{ .new = .fromNanoseconds(1_000_000_000) } });
+    try files_of.setModified(tmp.dir, "set/objects.zova", .fromNanoseconds(1_000_000_000));
     try std.testing.expectError(error.CommitSetNeedsRepair, zova.Database.open(main_path));
 
     var salvage = try runCli(&.{ "zova", "salvage", "--json", main_path, destination });
