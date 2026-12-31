@@ -779,6 +779,22 @@ rule zig/source-mode-written for zig {
   }
 }
 
+# #939: without bound stores, `compactTo` did not look whether main had changed
+# since `VACUUM INTO` read it, and kept rows of an undecided prepare.
+rule zig/copy-recheck-only-with-stores for zig {
+  summary "A copy looks whether main changed only if the set has stores"
+  find code(guard, changed) `guard and changed`
+  where text(guard) matches "(?i)stores\\b"
+  where text(changed) matches "\\bdataVersion\\("
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "`VACUUM INTO` also takes rows of a transaction that is only being prepared; compare main's version always"
+    evidence "checks that a set without stores skips"
+  }
+}
+
 # #871: SQLite kept a read open after a failed statement rolled back a write to
 # an R-Tree table, and the next query read old rows.
 rule zig/statement-end-keeps-read for zig {
@@ -1325,6 +1341,14 @@ test zig/source-mode-written "reports a source whose mode is written" {
   expect findings 1
 }
 test zig/source-mode-written "accepts a pragma that is prepared, or runs on the copy" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/copy-recheck-only-with-stores "reports a check that needs stores" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/copy-recheck-only-with-stores "accepts a check of every set" {
   input "fixtures/good.zig"
   expect findings 0
 }

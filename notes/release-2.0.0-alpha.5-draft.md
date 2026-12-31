@@ -70,3 +70,7 @@ lines. The final text goes to `.github/release-notes/`.
   error or without memory, an open write with `returning` could still end without an error if
   your program had read a column of its row in between. Nothing of that write was saved.
   Its next step now fails with `ZOVA_CONFLICT` (#935).
+- `compactTo` on a database without store files could copy the rows of a prepared
+  transaction that nobody had committed yet, if another process was preparing it or had
+  died while doing so. The original was not affected. Compact again if you made such a
+  copy (#939).

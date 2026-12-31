@@ -259,6 +259,11 @@ fn compactSource(self: *Db) Error!void {
     try self.sqlite_db.exec("pragma main.auto_vacuum = incremental");
 }
 
+fn mainChanged(self: *Db, version: u32, has_stores: bool) Error!bool {
+    if (has_stores and try self.dataVersion("main") != version) return true;
+    return false;
+}
+
 fn stepOnce(self: *Statement) c_int {
     return c.sqlite3_step(self.handle);
 }

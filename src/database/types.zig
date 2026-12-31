@@ -525,9 +525,10 @@ pub const Progress = struct {
 /// Optional progress observer for long-running copy operations.
 ///
 /// `report` runs synchronously on the calling thread, possibly once per
-/// copied page batch or verified item, so it should be cheap. Returning an
-/// error (conventionally `error.Interrupt`) cancels the operation through
-/// the same failure and cleanup path as any other error at that point.
+/// copied page batch or verified item, so it should be cheap. It must not call
+/// Zova functions on the same database handle. Returning an error
+/// (conventionally `error.Interrupt`) cancels the operation through the same
+/// failure and cleanup path as any other error at that point.
 pub const ProgressCallback = struct {
     context: ?*anyopaque = null,
     report: *const fn (context: ?*anyopaque, progress: Progress) zova_error.Error!void,

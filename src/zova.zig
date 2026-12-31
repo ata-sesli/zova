@@ -3820,9 +3820,11 @@ pub const Database = struct {
             defer self.endRead(read_scope);
             try self.syncStores();
             needs_files = self.copiesToFiles(options.store_files);
-            // A set without stores, then and now, is main as vacuumed.
-            const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
-            if (shares_read and has_stores and try self.dataVersion("main") != vacuumed_version) main_changed = true;
+            // Also without stores: `VACUUM INTO` takes what a transaction that
+            // is being prepared, or whose process died there, has in main's
+            // WAL (#939).
+            const checked = !cwal_set.mutated("compact-main-unchecked") or self.hasBoundStores() or self.stores_generation != vacuumed_stores;
+            if (shares_read and checked and try self.dataVersion("main") != vacuumed_version) main_changed = true;
             if (main_changed and !needs_files) {
                 files.restart();
                 try files.create();

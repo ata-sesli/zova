@@ -300,6 +300,11 @@ fn compactSource(self: *Db, copy: *sqlite.Database) Error!void {
     try copy.exec("pragma main.auto_vacuum = incremental");
 }
 
+fn mainChanged(self: *Db, version: u32) Error!bool {
+    if (try self.dataVersion("main") != version) return true;
+    return false;
+}
+
 fn stepOnce(self: *Statement) c_int {
     return stepRaw(self.handle);
 }
