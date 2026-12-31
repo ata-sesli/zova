@@ -9048,6 +9048,10 @@ pub const Conn = struct {
                 if (lacks_at == null and !cuts.has(conn.paths[i], n)) lacks_at = i;
             }
             if (lacking != 0) torn = true;
+            // This pass drops a later commit from one of its members, and has
+            // not read what that one has below it: a finished commit there can
+            // show that this one was finished too. The next pass decides.
+            if (torn and needed & dropped != 0 and !fault.mutated("dropped-same-pass")) break;
             // A dead or failed commit keeps its members until it is cut, and
             // each commit is synced in all of them before the next can begin
             // there. So a later one that stays, in any member, shows that this

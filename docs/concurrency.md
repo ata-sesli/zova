@@ -799,6 +799,9 @@ the file, and changes no commit in any file.
 - Or give up that store and all its data: move its file away, as the message
   says, and run `zova drop-lost-stores`. The other files keep all their commits.
 
+The damaged file itself can be damaged beyond the missing commits, also if the
+set opens: check it with `zova check`.
+
 A disk that loses data after it has reported it as saved can cause the same after
 a power loss.
 

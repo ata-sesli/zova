@@ -881,9 +881,10 @@ test "#895 mutation unlisted-counted: the marker of an unbound store names one t
 }
 
 test "#895 mutation unlisted-lacks: a commit is lost that only a store of a torn unbind seems to lack" {
-    // The rule of two interrupted commits (#937) would refuse the set first.
-    try found("unlisted-lacks,dropped-twice", error.LostInMain, &.{ "Q W C", "r W kunbind-gate/sync-m0 U" });
-    try found("unlisted-lacks,dropped-twice", error.LostInMain, &.{ "Q W C", "r W kunbind-gate/write-m1 X" });
+    // The rules of #937 would refuse the set first, or leave the commit to a
+    // pass that sees it in main.
+    try found("unlisted-lacks,dropped-twice,dropped-same-pass", error.LostInMain, &.{ "Q W C", "r W kunbind-gate/sync-m0 U" });
+    try found("unlisted-lacks,dropped-twice,dropped-same-pass", error.LostInMain, &.{ "Q W C", "r W kunbind-gate/write-m1 X" });
 }
 
 test "#895 mutation unlisted-attached: two stores of one name are attached" {

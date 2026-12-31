@@ -26,6 +26,9 @@ const c = 8;
 pub const all = m | a | b | c;
 /// The commit also makes each of its files larger, which writes its page 1.
 const grow = 16;
+/// After the commit, a checkpoint of `c` alone: the next commit starts its WAL
+/// again.
+const copy_c = 32;
 
 /// Commit `i`, from 1, writes the number `i` into each file of `masks[i - 1]`,
 /// a file per bit. A text, because a child process gets it as an argument.
@@ -44,6 +47,7 @@ fn write(db: *Database, mask: usize, value: usize) !void {
         if (mask & grow != 0) try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.y values (zeroblob(20000))", .{schema}, 0));
     }
     try db.exec("commit");
+    if (mask & copy_c != 0) _ = try cwal_set.checkpoint(db.cwal_conn.?, 3, .passive);
 }
 
 pub const Set = struct {
@@ -199,6 +203,8 @@ const refused = [_]Case{
     .{ .masks = &.{ all, all }, .file = 3, .how = .deleted },
     .{ .masks = &.{ all, all, all }, .file = 0, .how = .deleted },
     .{ .masks = &.{ all, m | c, b | c }, .file = 3, .how = .deleted },
+    // `c` has both of them, and `a` and `b` have the older one.
+    .{ .masks = &.{ all, m | c }, .file = 0, .how = .deleted },
 };
 
 /// Index in `refused` of the first case without a later commit.
@@ -217,6 +223,10 @@ const hidden = [_]Case{
     .{ .masks = &.{ all, all, m | a | b | grow }, .file = 3, .how = .deleted },
     .{ .masks = &.{ all, all, a | b | c | grow }, .file = 0, .how = .cut },
 };
+
+/// Index in `refused` of a case in which a file has both missing commits, and
+/// another one only the older.
+const both_in_one = 9;
 
 /// Index in `hidden` of the first case in which the files grow.
 const grown = 5;
@@ -358,6 +368,53 @@ test "#937 mutation listed-unasked: an open takes back a finished commit under a
     setMutation("listed-unasked");
     defer setMutation("");
     try set.expectCommits(case.masks[0..1]);
+}
+
+/// The last commit died before it reached `b`, and main lost commit 2, which
+/// `c` has in its file only: its WAL starts with commit 3.
+const copied = [_]u8{ all, m | a | c | copy_c, b | c, b | c };
+
+/// The WAL of main as it was. The caller frees it.
+fn damageCopied(set: *Set) ![]u8 {
+    gpa.free(try set.damage(2, .cut));
+    return set.damage(0, .cut);
+}
+
+test "#937: a finished commit over the one that a file lacks, and an interrupted one over both: refused" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("replicated {}\n", .{replicated});
+        var set: Set = undefined;
+        try set.init(&copied, replicated);
+        defer set.deinit();
+        const wal = try damageCopied(&set);
+        defer gpa.free(wal);
+        try expectRefused(&set, .{ .masks = &copied, .file = 0, .how = .cut });
+        try set.restore(0, wal);
+        try set.expectCommits(copied[0..3]);
+    }
+}
+
+test "#937 mutation dropped-same-pass: an open takes finished commits back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    {
+        const case = refused[both_in_one];
+        var set: Set = undefined;
+        try set.init(case.masks, false);
+        defer set.deinit();
+        gpa.free(try set.damage(case.file, case.how));
+        setMutation("dropped-same-pass");
+        defer setMutation("");
+        try set.expectCommits(&.{});
+    }
+    var set: Set = undefined;
+    try set.init(&copied, false);
+    defer set.deinit();
+    gpa.free(try damageCopied(&set));
+    setMutation("dropped-same-pass");
+    defer setMutation("");
+    // Half of commit 2.
+    try set.expectCommits(&.{ all, c, b | c });
 }
 
 /// Child: the interrupted commit of `under[0]`, killed at step `n` of it.
@@ -526,10 +583,10 @@ test "#937 mutation hidden-pending-judged: a dead bind makes a whole set refused
 }
 
 /// Child: `a` gets rows in a table that look like the marker of commit 5000 in
-/// every file, and then the marker table gets that table's page. If `copied`,
-/// a checkpoint copies the page 1 of that commit into the file, but a reader
-/// keeps the WAL.
-fn moveMarkerDie(main: [:0]const u8, copied: bool) !void {
+/// every file, and then the marker table gets that table's page. If
+/// `checkpointed`, a checkpoint copies the page 1 of that commit into the file,
+/// but a reader keeps the WAL.
+fn moveMarkerDie(main: [:0]const u8, checkpointed: bool) !void {
     var db = try membership.openWaiting(main);
     try db.exec("insert into vector_store.like_marker values (0, 5000, 15)");
     // One commit, so that the WAL has a single schema number.
@@ -537,16 +594,16 @@ fn moveMarkerDie(main: [:0]const u8, copied: bool) !void {
     // Main's marker is older than the other two.
     try write(&db, m | a | b, 1);
     var reader = try membership.openWaiting(main);
-    if (copied) {
+    if (checkpointed) {
         try reader.exec("begin");
         try expectIn(&reader, &.{m | a | b}, m | a | b);
     }
     try write(&db, a | b, 2);
-    if (copied) _ = try db.checkpoint(.passive);
+    if (checkpointed) _ = try db.checkpoint(.passive);
     test_child.exit(7);
 }
 
-fn movedMarker(copied: bool) !void {
+fn movedMarker(checkpointed: bool) !void {
     var set: Set = undefined;
     set.d = membership.Dir.init();
     defer set.d.deinit();
@@ -570,9 +627,9 @@ fn movedMarker(copied: bool) !void {
         try db.exec("create table x(v); create table vector_store_b.x(v)");
     }
     const before = try markerRoot(store);
-    var child = try test_child.spawn(moveMarkerDie, .{ set.main, copied }, .{});
+    var child = try test_child.spawn(moveMarkerDie, .{ set.main, checkpointed }, .{});
     try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
-    if (copied) {
+    if (checkpointed) {
         // The file has the page 1 that the WAL has too.
         const file = (try set.read(names[1])).?;
         defer gpa.free(file);
@@ -609,7 +666,7 @@ fn markerRoot(store: [:0]const u8) !i64 {
 
 test "#937: rows that look like a marker, on the page that the marker table has now, name no commit" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |copied| try movedMarker(copied);
+    for ([_]bool{ false, true }) |checkpointed| try movedMarker(checkpointed);
 }
 
 test "#937 mutation hidden-copied-schema: they do if a checkpoint copied page 1" {
