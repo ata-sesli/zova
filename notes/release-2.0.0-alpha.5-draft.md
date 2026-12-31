@@ -62,6 +62,11 @@ lines. The final text goes to `.github/release-notes/`.
 
 ### Fixed
 
+- If a store's file is damaged, empty, unreadable or another file, the error now names the
+  store and its file, and says what is wrong and what to do. Before, you often got only an
+  error code, or the advice to migrate the 1.x original again. The error codes are the
+  same. `zova salvage` tells you to move the damaged file away, and then copies what the
+  other files hold (#938).
 - After an insert into a full-text table that failed with a read error, the next insert
   could save wrong counters for the table, and every backup then failed with
   `ZOVA_CORRUPT`. To repair such a table, run `insert into ft(ft) values ('rebuild')`,

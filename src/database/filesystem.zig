@@ -224,6 +224,11 @@ pub fn clearDetail() void {
     detail = null;
 }
 
+/// Whether this thread's last refusal was `err` and has a detail.
+pub fn hasDetail(err: anyerror) bool {
+    return (detail orelse return false) == err;
+}
+
 /// The detail of this thread's last refusal, if it was `err`. Clears it.
 pub fn takeDetail(err: anyerror) ?[]const u8 {
     const recorded = detail orelse return null;

@@ -281,6 +281,26 @@ pub fn openErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: Outp
     return ExitCode.open;
 }
 
+/// `openErrorFormat` with a detail of `err` that was taken before.
+pub fn openErrorWithDetail(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, err: anyerror, detail: ?[]const u8) !u8 {
+    const text = detail orelse return openErrorFormat(stderr, command, format, err);
+    const message = std.mem.cutPrefix(u8, text, "zova: ") orelse text;
+    switch (format) {
+        .text => {
+            try stderr.print("{s} open failed: {s}", .{ command, @errorName(err) });
+            try writeErrorDetail(stderr, message);
+            try stderr.writeByte('\n');
+        },
+        .json => {
+            try writeJsonErrorHead(stderr, command, "error", @errorName(err));
+            try stderr.writeAll(",\n  \"message\": ");
+            try writeJsonStringFormat(stderr, "{f}", .{std.unicode.fmtUtf8(message)});
+            try stderr.writeAll("\n}\n");
+        },
+    }
+    return ExitCode.open;
+}
+
 pub fn checkErrorFormat(stderr: *std.Io.Writer, command: []const u8, format: OutputFormat, message: []const u8, err: anyerror) !u8 {
     switch (format) {
         .text => try writeErrorLine(stderr, "{s}", .{message}, err),

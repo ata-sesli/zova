@@ -62,7 +62,7 @@ pub const Set = struct {
     /// Replace main with a copy of itself, a new file: its stamp no longer
     /// matches the last clean close, so the next open reads the markers, as
     /// after a crash.
-    fn copyMain(set: *Set) !void {
+    pub fn copyMain(set: *Set) !void {
         try set.tmp.dir.copyFile("main.zova", set.tmp.dir, "copy", testing.io, .{});
         try set.tmp.dir.deleteFile(testing.io, "main.zova");
         try set.rename("copy", "main.zova");

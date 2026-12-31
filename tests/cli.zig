@@ -5866,6 +5866,79 @@ test "cli doctor reports existing bound store with unreadable metadata" {
     try std.testing.expectEqual(store_before, try fileSha256(store_path));
 }
 
+test "cli salvage, check and doctor name a damaged store and its damage" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Kind = enum { cut, zeroed, directory, wal };
+    for (std.enums.values(Kind)) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var main_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const main_path = try testingDbPath(&main_buffer, tmp.sub_path[0..], "damaged-main.zova");
+        var store_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const store_path = try testingDbPath(&store_buffer, tmp.sub_path[0..], "damaged-objects.zova");
+        var copy_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const copy_path = try testingDbPath(&copy_buffer, tmp.sub_path[0..], "damaged-copy.zova");
+        {
+            var db = try zova.Database.create(main_path);
+            defer db.deinit();
+            try db.exec("create table kept(x); insert into kept values (7)");
+            try zova.createObjectStore(store_path);
+            try db.bindObjectStore(store_path);
+        }
+        const io = std.testing.io;
+        // A new main file: the next open reads the store as after a crash.
+        try tmp.dir.copyFile("damaged-main.zova", tmp.dir, "copy", io, .{});
+        try tmp.dir.rename("copy", tmp.dir, "damaged-main.zova", io);
+        const bytes = try tmp.dir.readFileAlloc(io, "damaged-objects.zova", std.testing.allocator, .limited(1 << 24));
+        defer std.testing.allocator.free(bytes);
+        const reason = switch (kind) {
+            .cut => cut: {
+                try tmp.dir.writeFile(io, .{ .sub_path = "damaged-objects.zova", .data = bytes[0..5000] });
+                break :cut "is cut off: it has 5000 of ";
+            },
+            .zeroed => zeroed: {
+                @memset(bytes[0..4096], 0);
+                try tmp.dir.writeFile(io, .{ .sub_path = "damaged-objects.zova", .data = bytes });
+                break :zeroed "does not begin as a database file";
+            },
+            .directory => directory: {
+                try tmp.dir.deleteFile(io, "damaged-objects.zova");
+                try tmp.dir.createDir(io, "damaged-objects.zova", .default_dir);
+                break :directory "is a directory";
+            },
+            .wal => wal: {
+                if (std.c.geteuid() == 0) continue;
+                try tmp.dir.writeFile(io, .{ .sub_path = "damaged-objects.zova-wal", .data = "" });
+                try tmp.dir.setFilePermissions(io, "damaged-objects.zova-wal", @fromBackingInt(@intCast(0)), .{});
+                break :wal "-wal beside it cannot be read";
+            },
+        };
+        for ([_][]const []const u8{
+            &.{ "zova", "check", main_path },
+            &.{ "zova", "check", "--json", main_path },
+            &.{ "zova", "doctor", main_path },
+            &.{ "zova", "salvage", main_path, copy_path },
+            &.{ "zova", "salvage", "--json", main_path, copy_path },
+        }) |args| {
+            var result = try runCli(args);
+            defer result.deinit();
+            try expectCliCode(&result, 3);
+            var parsed: ?std.json.Parsed(std.json.Value) = if (std.mem.eql(u8, args[2], "--json")) try parseJson(result.stderr) else null;
+            defer if (parsed) |*json| json.deinit();
+            const text = if (parsed) |json| json.value.object.get("message").?.string else result.stderr;
+            for ([_][]const u8{ "the object_store \"default\" cannot be used: ", store_path, reason, "move this file away", "`zova salvage`" }) |part| try expectContains(text, part);
+        }
+        // As the message says.
+        for ([_][2][]const u8{ .{ "damaged-objects.zova", "away" }, .{ "damaged-objects.zova-wal", "away-wal" }, .{ "damaged-objects.zova-cwal-own", "away-own" } }) |names|
+            tmp.dir.rename(names[0], tmp.dir, names[1], io) catch |err| if (err != error.FileNotFound) return err;
+        var salvage = try runCli(&.{ "zova", "salvage", main_path, copy_path });
+        defer salvage.deinit();
+        var copy = try zova.Database.open(copy_path);
+        defer copy.deinit();
+        try std.testing.expectEqual(@as(i64, 7), try countRawRows(&copy.sqlite_db, "select x from kept"));
+    }
+}
+
 test "cli info reports bounded database summary" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

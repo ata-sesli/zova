@@ -366,6 +366,27 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     return members;
 }
 
+/// The stores of a standby, which has its own copy of each file.
+pub const StandbyCopies = struct {
+    members: Members,
+
+    pub fn pathOf(self: *const StandbyCopies, slot: u8) ?[]const u8 {
+        const index = std.mem.indexOfScalar(u8, self.members.slots[0..self.members.len], slot) orelse return null;
+        return self.members.paths[index];
+    }
+
+    pub fn deinit(self: *StandbyCopies) void {
+        self.members.deinit();
+    }
+};
+
+/// The copies of the standby at `main_path`; null if it is none.
+pub fn standbyCopies(main_path: [:0]const u8) Error!?StandbyCopies {
+    if (!available) unreachable;
+    if (!replication_sidecar.exists(main_path)) return null;
+    return .{ .members = try standbyMembers(main_path) };
+}
+
 /// Whether the standby's apply record is of another membership than
 /// `cut_generation`, the one a member list was read at.
 fn standbyListMoved(main_path: [:0]const u8, cut_generation: u64) bool {
@@ -1167,7 +1188,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         defer members.deinit();
         if (look.mode_unchecked and !is_standby) for (members.paths[1..members.len], members.slots[1..members.len]) |store, slot| {
             if (members.pending & @as(u32, 1) << @intCast(slot) != 0) continue;
-            if (try isOutOfWal(store, false)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+            if (try isOutOfWal(store, false)) return wal_mode.refuseFileOutOfWal(store);
         };
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
@@ -2895,7 +2916,8 @@ pub fn openForSalvage(path: [:0]const u8) Error!sqlite.Database {
 
 /// A read-only look at the file at `path` that sees the commits in its WAL
 /// and changes neither.
-fn openQuietly(path: [:0]const u8) Error!sqlite.Database {
+pub fn openQuietly(path: [:0]const u8) Error!sqlite.Database {
+    if (!available) unreachable;
     if (!(cwal.hasFrames(path) catch |err| return mapError(err))) return openImmutable(path);
     if (cwal.readAlone(path)) |handle| return .{ .handle = handle } else |err| if (err != error.Busy) return mapError(err);
     // Another connection has it open, so its wal-index is in use.
@@ -3945,7 +3967,7 @@ pub fn refuseStoreOutOfWal(main: []const u8, store: []const u8, look: *Look) Err
         look.mode_unchecked = !mutated("journal-unchecked-forgotten");
         return;
     };
-    if (refused) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+    if (refused) return wal_mode.refuseFileOutOfWal(store);
 }
 
 /// Whether the header of the store says that it is not in WAL mode. A
