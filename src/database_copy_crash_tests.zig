@@ -7,8 +7,10 @@
 const std = @import("std");
 const zova = @import("zova.zig");
 const cwal_set = @import("database/cwal_set.zig");
+const cwal = if (cwal_set.available) @import("cwal/cwal.zig") else struct {};
 const cwal_child = if (cwal_set.available) @import("cwal/child.zig") else struct {};
 const sqlite = @import("sqlite.zig");
+const test_child = @import("test_child.zig");
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 const testingMakePlain = @import("zova_test_support.zig").testingMakePlain;
 const testingSwitchToCwal = @import("zova_test_support.zig").testingSwitchToCwal;
@@ -410,4 +412,130 @@ test "a copy beside the WAL or journal of a deleted database fails before it wri
 fn countStep(context: ?*anyopaque, _: zova.Progress) zova.Error!void {
     const steps: *usize = @ptrCast(@alignCast(context.?));
     steps.* += 1;
+}
+
+/// A copy of a database without stores while another process prepares a
+/// transaction and dies or pauses there. The other process starts before the
+/// copy, or when the copy's `VACUUM INTO` starts.
+const PrepareBesideCopy = struct {
+    main: [:0]const u8,
+    dir: [:0]const u8,
+    /// `CWAL_CRASH_AT` or `CWAL_PAUSE`, and its value.
+    hook: [2][:0]const u8,
+    child: ?test_child.Child = null,
+    ended: ?cwal_child.Outcome = null,
+    failed: ?anyerror = null,
+
+    const xid: zova.PreparedXid = @splat(7);
+
+    fn prepare(main: [:0]const u8, hook: [:0]const u8, value: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        cwal_child.setHooks(&.{.{ hook, value }});
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into t values (1)");
+        _ = try db.prepareTransaction(xid);
+    }
+
+    /// Returns once the process has ended, or paused.
+    fn start(self: *PrepareBesideCopy) !void {
+        self.child = try cwal_child.spawn(prepare, .{ self.main, self.hook[0], self.hook[1] }, .{ .env = &.{ .{ "CWAL_PAUSE_DIR", self.dir }, .{ "CWAL_LABEL", "p" } } });
+        if (std.mem.eql(u8, self.hook[0], "CWAL_CRASH_AT")) {
+            self.ended = try cwal_child.outcome(&self.child.?);
+            return;
+        }
+        var buffer: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const reached = try std.fmt.bufPrintSentinel(&buffer, "{s}/p.{s}.reached", .{ self.dir, self.hook[1] }, 0);
+        for (0..15_000) |_| {
+            if (cwal.os.exists(reached)) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn deinit(self: *PrepareBesideCopy) void {
+        if (self.child) |*child| child.kill();
+    }
+
+    fn onStatement(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, sql: ?*anyopaque) callconv(.c) c_int {
+        const self: *PrepareBesideCopy = @ptrCast(@alignCast(context.?));
+        const text: [*:0]const u8 = @ptrCast(sql.?);
+        if (self.child == null and self.failed == null and std.mem.startsWith(u8, std.mem.span(text), "vacuum into")) self.start() catch |err| {
+            self.failed = err;
+        };
+        return 0;
+    }
+
+    fn rows(path: [:0]const u8) !i64 {
+        var db = try Database.openWithOptions(path, .{ .read_only = true });
+        defer db.deinit();
+        var stmt = try db.sqlite_db.prepare("select count(*) from t");
+        defer stmt.deinit();
+        try testing.expectEqual(sqlite.Step.row, try stmt.step());
+        return stmt.columnInt64(0);
+    }
+
+    /// Whether the copy holds the row, which nobody has committed, and how
+    /// the other process ended (null: it is paused).
+    fn run(copy: Copy, at_vacuum: bool, hook: [2][:0]const u8) !struct { bool, ?cwal_child.Outcome } {
+        errdefer std.debug.print("^ {t}, at vacuum {}, {s} {s}\n", .{ copy, at_vacuum, hook[0], hook[1] });
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffers: [3][std.fs.max_path_bytes]u8 = undefined;
+        const main = try testingDbPath(&buffers[0], tmp.sub_path[0..], "main.zova");
+        const out = try testingDbPath(&buffers[1], tmp.sub_path[0..], "copy.zova");
+        var db = try Database.create(main);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        var beside: PrepareBesideCopy = .{ .main = main, .dir = try testingDbPath(&buffers[2], tmp.sub_path[0..], "."), .hook = hook };
+        defer beside.deinit();
+        if (at_vacuum) {
+            _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, sqlite.c.SQLITE_TRACE_STMT, onStatement, &beside);
+        } else try beside.start();
+        const copied = copy.run(&db, out, null);
+        _ = sqlite.c.sqlite3_trace_v2(db.sqlite_db.handle, 0, null, null);
+        if (beside.failed) |err| return err;
+        try testing.expect(beside.child != null);
+        try copied;
+        return .{ try rows(out) != 0, beside.ended };
+    }
+
+    /// Make the copy once for each step of the prepare at which the other
+    /// process can die, and once after it has prepared, then once for each
+    /// named step at which it pauses. Returns how many copies hold the row.
+    fn sweep(copy: Copy, at_vacuum: bool) !usize {
+        var wrong: [2]usize = @splat(0);
+        var at: u64 = 1;
+        while (true) : (at += 1) {
+            var number: [24]u8 = undefined;
+            const has, const ended = try run(copy, at_vacuum, .{ "CWAL_CRASH_AT", try std.fmt.bufPrintSentinel(&number, "{d}", .{at}, 0) });
+            if (has) wrong[0] += 1;
+            switch (ended.?) {
+                .killed => {},
+                .failed => return error.TestUnexpectedResult,
+                .finished => break,
+            }
+        }
+        try testing.expect(at > 5);
+        for ([_][:0]const u8{ "prep-before-rename", "prep-renamed", "prep-sidecar-durable", "prep-before-rollback" }) |point| {
+            const has, _ = try run(copy, at_vacuum, .{ "CWAL_PAUSE", point });
+            if (has) wrong[1] += 1;
+        }
+        std.debug.print("{t}, at vacuum {}: {d} deaths, wrong copies: {d} beside a dead prepare, {d} beside a paused one\n", .{ copy, at_vacuum, at - 1, wrong[0], wrong[1] });
+        return wrong[0] + wrong[1];
+    }
+};
+
+test "a copy without stores holds nothing of a transaction that is only prepared (#939)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Copy{ .backup, .compact, .compact_files }) |copy| try testing.expectEqual(0, try PrepareBesideCopy.sweep(copy, false));
+    try testing.expectEqual(0, try PrepareBesideCopy.sweep(.compact, true));
+}
+
+test "mutation compact-main-unchecked: a compact copy holds rows that nobody has committed (#939)" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "compact-main-unchecked" }});
+    defer cwal_child.setHooks(&.{.{ "CWAL_MUTATE", "" }});
+    try testing.expect(try PrepareBesideCopy.sweep(.compact, false) != 0);
+    try testing.expect(try PrepareBesideCopy.sweep(.compact, true) != 0);
 }

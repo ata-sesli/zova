@@ -44,6 +44,7 @@ const isZovaPath = @import("common.zig").isZovaPath;
 const loadDatabaseSummary = @import("inspect.zig").loadDatabaseSummary;
 const openReportedDatabase = @import("common.zig").openReportedDatabase;
 const openErrorFormat = @import("render.zig").openErrorFormat;
+const openErrorWithDetail = @import("render.zig").openErrorWithDetail;
 const parseHex32 = @import("parse.zig").parseHex32;
 const parseSalvageCommandArgs = @import("parse.zig").parseSalvageCommandArgs;
 const quickCheck = @import("common.zig").quickCheck;
@@ -143,11 +144,18 @@ pub fn salvageCommand(
             // then what stops the salvage open is the reason to give.
             // `BoundStoreInvalid`: a store's file is not as main lists it.
             if (err == error.MemberOwned or err == error.BoundStoreInvalid or err == error.NotZovaDatabase or err == error.CantOpen) {
-                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err|
-                    return openErrorFormat(stderr, "salvage", parsed.format, if (err == error.MemberOwned or err == error.BoundStoreInvalid) err else salvage_err);
+                // The salvage open replaces the detail of the first one.
+                const detail = if (zova.takeErrorDetail(err)) |text| try allocator.dupe(u8, text) else null;
+                defer if (detail) |text| allocator.free(text);
+                var salvaged = zova.Database.openRefusedCwalSetForSalvageWithExtensions(source, ctx.registry) catch |salvage_err| {
+                    if (err == error.MemberOwned or err == error.BoundStoreInvalid) return openErrorWithDetail(stderr, "salvage", parsed.format, err, detail);
+                    const why = zova.takeErrorDetail(salvage_err) orelse if (salvage_err == err) detail else null;
+                    return openErrorWithDetail(stderr, "salvage", parsed.format, salvage_err, why);
+                };
                 const left_out = leftOutStores(&salvaged) catch 0;
                 if (left_out != 0) break :open_salvage_db salvaged;
                 salvaged.deinit();
+                return openErrorWithDetail(stderr, "salvage", parsed.format, err, detail);
             }
             return openErrorFormat(stderr, "salvage", parsed.format, err);
         };

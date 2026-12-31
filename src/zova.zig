@@ -846,6 +846,7 @@ pub const MigrationPlanExtension = @import("database/migration.zig").MigrationPl
 pub const MigrationPreflight = @import("database/migration.zig").MigrationPreflight;
 const planMigrationSet = @import("database/migration.zig").planMigrationSet;
 const migration_impl = @import("database/migration.zig");
+const damaged_store = @import("database/damaged_store.zig");
 pub const MigrationRefusal = migration_impl.MigrationRefusal;
 /// Why migrating `source_path` returned `NoMigrationPath`: already a Zova 2
 /// database, or a cwal-1 set with unrecovered transactions. Reads the source
@@ -1518,7 +1519,9 @@ pub const Database = struct {
             // holds nothing of the set now, so that the other can finish
             // (#791).
             if (look.again(path, err)) continue;
-            return look.gaveUp(err);
+            const refused = look.gaveUp(err);
+            damaged_store.name(refused, path, &.{});
+            return refused;
         };
     }
 
@@ -1664,7 +1667,7 @@ pub const Database = struct {
     /// CWAL set, all in WAL mode, protects one.
     /// `moves` are the new files of moved stores.
     fn refuseCwalMemberOutOfWal(path: [:0]const u8, moves: []const StoreMove, look: *cwal_set.Look) Error!void {
-        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseMemberOutOfWal(path, "rollback");
+        if (!try cwal_set.isProtected(path) and !try wal_mode.fileIsWal(path)) return wal_mode.refuseFileOutOfWal(path);
         var db = try cwal_set.openImmutable(path);
         defer db.deinit();
         if (moves.len > 0) try store_routing.attachMoves(&db, path, moves);
@@ -1694,7 +1697,10 @@ pub const Database = struct {
         // Nothing changes a set that no open accepts.
         var look: cwal_set.Look = .init(0);
         look.confirmed = true;
-        return @errorCast(openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look));
+        return openPlain(path, .{ .read_only = true }, registry, .inspect, .salvage, false, &look) catch |err| {
+            damaged_store.name(err, path, &.{});
+            return @errorCast(err);
+        };
     }
 
     /// Salvage does not read the main file of a replication-enabled set
@@ -1983,6 +1989,7 @@ pub const Database = struct {
     pub fn relocateStores(path: [:0]const u8, moves: []const StoreMove, options: RelocateOptions) Error!RelocateResult {
         return relocateStoresNow(path, moves, options) catch |err| {
             relocate.longPathDetail(err, path, moves);
+            damaged_store.name(err, path, moves);
             return err;
         };
     }
@@ -2075,6 +2082,7 @@ pub const Database = struct {
     pub fn dropLostStores(allocator: std.mem.Allocator, path: [:0]const u8, stores: []const LostStore, options: DropLostStoresOptions) Error!DropLostStoresResult {
         return dropLostStoresNow(allocator, path, stores, options) catch |err| {
             relocate.longPathDetail(err, path, options.moves);
+            damaged_store.name(err, path, options.moves);
             return err;
         };
     }
@@ -3820,9 +3828,11 @@ pub const Database = struct {
             defer self.endRead(read_scope);
             try self.syncStores();
             needs_files = self.copiesToFiles(options.store_files);
-            // A set without stores, then and now, is main as vacuumed.
-            const has_stores = self.hasBoundStores() or self.stores_generation != vacuumed_stores;
-            if (shares_read and has_stores and try self.dataVersion("main") != vacuumed_version) main_changed = true;
+            // Also without stores: `VACUUM INTO` takes what a transaction that
+            // is being prepared, or whose process died there, has in main's
+            // WAL (#939).
+            const checked = !cwal_set.mutated("compact-main-unchecked") or self.hasBoundStores() or self.stores_generation != vacuumed_stores;
+            if (shares_read and checked and try self.dataVersion("main") != vacuumed_version) main_changed = true;
             if (main_changed and !needs_files) {
                 files.restart();
                 try files.create();

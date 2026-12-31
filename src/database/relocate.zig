@@ -179,7 +179,7 @@ pub fn precheck(main_path: [:0]const u8, moves: []const StoreMove) Error!void {
         }
         // Reads the file, so it refuses a directory, which has several links on
         // most file systems, before the link count does.
-        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseMemberOutOfWal(move.path, "rollback");
+        if (!try cwal_set.isProtected(move.path) and !try wal_mode.fileIsWal(move.path)) return wal_mode.refuseFileOutOfWal(move.path);
         const file = cwal.fileId(move.path) orelse return error.CantOpen;
         if (file.links > 1) {
             filesystem.setDetail(error.MemberOwned, "{s} has more than one hard link", .{move.path});

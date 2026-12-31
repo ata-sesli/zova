@@ -19,6 +19,15 @@ lines. The final text goes to `.github/release-notes/`.
 
 ### Changed behavior
 
+**Read-only handles**
+
+- A read-only handle no longer changes a database file when it closes. If it closes last
+  while a `-wal` file still has commits, for example after a crash, that file now stays
+  until a read-write handle has opened and closed the database. Before, the read-only handle
+  copied it into the database file and deleted it. This also holds for `zova check`,
+  `info`, `stats`, `doctor` and `salvage`. Do not delete such a `-wal` file, and do not copy
+  the `.zova` file without it: the newest commits would be missing (#938).
+
 **Transactions**
 
 - If a write with `returning` fails after it has returned its first row, for example
@@ -62,6 +71,21 @@ lines. The final text goes to `.github/release-notes/`.
 
 ### Fixed
 
+- If the `-wal` file of one of a database's files was deleted, cut short or replaced by an
+  older copy after a crash, the next open could remove finished commits from the other files
+  too, or leave a part of a commit, without a message. If a later commit shows that the
+  missing one was finished, or if two commits are missing, the open now fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, changes
+  nothing, and names the file and what to do. Zova cannot notice every such loss: see "A
+  file that lost commits" in `docs/concurrency.md` (#937).
+- If `dropLostStores` was interrupted and you then put the lost store's file back, the
+  database could refuse to open with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. It needed two earlier
+  crashes, one while a store was being bound and one during a commit. The database now opens
+  with the store (#940).
+- If a store's file is damaged, empty, unreadable or another file, the error now names the
+  store and its file, and says what is wrong and what to do. Before, you often got only an
+  error code, or the advice to migrate the 1.x original again. The error codes are the
+  same. `zova salvage` tells you to move the damaged file away, and then copies what the
+  other files hold (#938).
 - After an insert into a full-text table that failed with a read error, the next insert
   could save wrong counters for the table, and every backup then failed with
   `ZOVA_CORRUPT`. To repair such a table, run `insert into ft(ft) values ('rebuild')`,
@@ -70,3 +94,7 @@ lines. The final text goes to `.github/release-notes/`.
   error or without memory, an open write with `returning` could still end without an error if
   your program had read a column of its row in between. Nothing of that write was saved.
   Its next step now fails with `ZOVA_CONFLICT` (#935).
+- `compactTo` on a database without store files could copy the rows of a prepared
+  transaction that nobody had committed yet, if another process was preparing it or had
+  died while doing so. The original was not affected. Compact again if you made such a
+  copy (#939).

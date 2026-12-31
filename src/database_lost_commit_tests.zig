@@ -1,0 +1,314 @@
+//! After a crash, a file of the set lost its WAL, or the end of it (#937).
+//! Recovery takes back only what the crash can have interrupted: if a later
+//! commit shows that the missing one was finished, the open is refused and
+//! every file stays as it is. Built with CWAL's test hooks (build.zig:
+//! test-cwal-membership).
+
+const std = @import("std");
+const zova = @import("zova.zig");
+const cwal = @import("cwal/cwal.zig");
+const cwal_set = @import("database/cwal_set.zig");
+const membership = @import("database_cwal_membership_tests.zig");
+const test_child = @import("test_child.zig");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+const io = testing.io;
+const Database = zova.Database;
+const setMutation = membership.setMutation;
+
+pub const names = [_][]const u8{ "m.zova", "a.zova", "b.zova", "c.zova" };
+const schemas = [_][]const u8{ "main", "vector_store", "vector_store_b", "vector_store_c" };
+const m = 1;
+const a = 2;
+const b = 4;
+const c = 8;
+pub const all = m | a | b | c;
+
+/// Commit `i`, from 1, writes the number `i` into each file of `masks[i - 1]`,
+/// a file per bit. A text, because a child process gets it as an argument.
+fn commitDie(main: [:0]const u8, masks: [:0]const u8) !void {
+    var db = try membership.openWaiting(main);
+    for (masks, 1..) |mask, i| try write(&db, mask - '0', i);
+    test_child.exit(7);
+}
+
+fn write(db: *Database, mask: usize, value: usize) !void {
+    try db.exec("begin");
+    for (schemas, 0..) |schema, i| {
+        if (mask & (@as(usize, 1) << @intCast(i)) == 0) continue;
+        var buf: [100]u8 = undefined;
+        try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.x values ({d})", .{ schema, value }, 0));
+    }
+    try db.exec("commit");
+}
+
+pub const Set = struct {
+    d: membership.Dir,
+    main: [:0]const u8,
+    replicated: bool,
+
+    pub fn init(set: *Set, masks: []const u8, replicated: bool) !void {
+        set.d = membership.Dir.init();
+        errdefer set.d.deinit();
+        set.main = try set.d.path(names[0]);
+        set.replicated = replicated;
+        try membership.createSet(set.main, try set.d.path(names[1]));
+        {
+            var db = try Database.open(set.main);
+            defer db.deinit();
+            for ([_][]const u8{ "b", "c" }, names[2..]) |store, name| {
+                const path = try set.d.path(name);
+                try zova.createVectorStore(path);
+                try db.bindNamedStore(.vector, store, path);
+            }
+            try db.exec("create table x(v); create table vector_store.x(v); create table vector_store_b.x(v); create table vector_store_c.x(v)");
+            if (replicated) try db.enableReplication(.{});
+        }
+        var text: [16]u8 = undefined;
+        for (masks, 0..) |mask, i| text[i] = '0' + mask;
+        text[masks.len] = 0;
+        var child = try test_child.spawn(commitDie, .{ set.main, text[0..masks.len :0] }, .{});
+        try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    }
+
+    pub fn deinit(set: *Set) void {
+        set.d.deinit();
+    }
+
+    pub fn walName(set: *const Set, buf: []u8, file: usize) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ names[file], if (set.replicated) "-zwal" else "-wal" });
+    }
+
+    pub fn read(set: *Set, name: []const u8) !?[]u8 {
+        return set.d.tmp.dir.readFileAlloc(io, name, gpa, .limited(16 << 20)) catch |err| if (err == error.FileNotFound) null else err;
+    }
+
+    /// The WAL of `file` as it was. The caller frees it.
+    fn damage(set: *Set, file: usize, how: Damage) ![]u8 {
+        var buf: [32]u8 = undefined;
+        const wal = try set.walName(&buf, file);
+        const bytes = (try set.read(wal)).?;
+        errdefer gpa.free(bytes);
+        switch (how) {
+            .deleted => try set.d.tmp.dir.deleteFile(io, wal),
+            .cut => try set.d.tmp.dir.writeFile(io, .{ .sub_path = wal, .data = bytes[0..endBeforeLast(bytes)] }),
+        }
+        return bytes;
+    }
+
+    fn restore(set: *Set, file: usize, bytes: []const u8) !void {
+        var buf: [32]u8 = undefined;
+        try set.d.tmp.dir.writeFile(io, .{ .sub_path = try set.walName(&buf, file), .data = bytes });
+    }
+
+    /// Every file that holds data. Free with `freeAll`.
+    pub fn readAll(set: *Set) ![2 * names.len]?[]u8 {
+        var files: [2 * names.len]?[]u8 = @splat(null);
+        errdefer freeAll(files);
+        for (names, 0..) |name, i| {
+            var buf: [32]u8 = undefined;
+            files[2 * i] = try set.read(name);
+            files[2 * i + 1] = try set.read(try set.walName(&buf, i));
+        }
+        return files;
+    }
+
+    /// The commits in each file, as in `commitDie`'s masks.
+    pub fn expectCommits(set: *Set, masks: []const u8) !void {
+        var db = try membership.openWaiting(set.main);
+        defer db.deinit();
+        try expectIn(&db, masks, all);
+        try membership.expectHealthy(&db);
+    }
+};
+
+pub fn freeAll(files: [2 * names.len]?[]u8) void {
+    for (files) |file| if (file) |bytes| gpa.free(bytes);
+}
+
+pub fn expectIn(db: *Database, masks: []const u8, files: usize) !void {
+    for (schemas, 0..) |schema, i| {
+        const bit = @as(usize, 1) << @intCast(i);
+        if (files & bit == 0) continue;
+        errdefer std.debug.print("in {s}\n", .{names[i]});
+        var buf: [100]u8 = undefined;
+        var stmt = try db.prepare(try std.fmt.bufPrintSentinel(&buf, "select v from {s}.x order by v", .{schema}, 0));
+        defer stmt.deinit();
+        for (masks, 1..) |mask, value| {
+            if (mask & bit == 0) continue;
+            try testing.expectEqual(.row, try stmt.step());
+            try testing.expectEqual(@as(i64, @intCast(value)), stmt.columnInt64(0));
+        }
+        try testing.expectEqual(.done, try stmt.step());
+    }
+}
+
+/// `cut`: the last commit is gone.
+const Damage = enum { deleted, cut };
+
+fn endBeforeLast(wal: []const u8) usize {
+    const frame = 24 + @as(usize, std.mem.readInt(u32, wal[8..12], .big));
+    var ends: [2]usize = .{ 32, 32 };
+    var at: usize = 32;
+    while (at + frame <= wal.len) : (at += frame) {
+        // A WAL that started again has older frames after its end.
+        if (!std.mem.eql(u8, wal[at + 8 ..][0..8], wal[16..24])) break;
+        if (std.mem.readInt(u32, wal[at + 4 ..][0..4], .big) != 0) ends = .{ ends[1], at + frame };
+    }
+    return ends[0];
+}
+
+const Case = struct {
+    masks: []const u8,
+    file: usize,
+    how: Damage,
+};
+
+/// The missing commit has a later one in another of its files, or a file has
+/// two commits that the damaged one lacks.
+const refused = [_]Case{
+    // The case of #937: 3 is in main and `b` only.
+    .{ .masks = &.{ all, a | b | c, m | b }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, a | b | c, m | b }, .file = 3, .how = .cut },
+    // Main lacks it.
+    .{ .masks = &.{ all, m | a | c, a | b }, .file = 0, .how = .deleted },
+    .{ .masks = &.{ all, m | a | c, a | b }, .file = 0, .how = .cut },
+    // The later one is in a single file, and outside a set's commit.
+    .{ .masks = &.{ all, all, b }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, all, b }, .file = 3, .how = .cut },
+    // Nothing is later than the missing ones, but they are two or more.
+    .{ .masks = &.{ all, all }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, all, all }, .file = 0, .how = .deleted },
+    .{ .masks = &.{ all, m | c, b | c }, .file = 3, .how = .deleted },
+};
+
+/// Index in `refused` of the first case without a later commit.
+const only_missing = 6;
+
+fn expectRefused(set: *Set, case: Case) !void {
+    const before = try set.readAll();
+    defer freeAll(before);
+    for ([_]bool{ false, true }) |read_only| {
+        try testing.expectError(error.CommitSetNeedsRepair, Database.openWithOptions(set.main, .{ .read_only = read_only }));
+        const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("{s}\n", .{detail});
+        var buf: [64]u8 = undefined;
+        var wal: [32]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&buf, "{s} lacks a commit", .{names[case.file]})) != null);
+        try testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&buf, "{s} was lost, cut short", .{try set.walName(&wal, case.file)})) != null);
+        try testing.expectEqual(!set.replicated, std.mem.indexOf(u8, detail, "zova salvage") != null);
+        try testing.expectEqual(case.file != 0, std.mem.indexOf(u8, detail, "zova drop-lost-stores") != null);
+        const after = try set.readAll();
+        defer freeAll(after);
+        // SQLite makes an empty WAL where there is none.
+        for (before, after) |x, y| try testing.expectEqualSlices(u8, x orelse "", y orelse "");
+    }
+}
+
+test "#937: a set whose file lacks a finished commit is refused, unchanged, and opens with the WAL back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (refused, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("case {d}, replicated {}\n", .{ i, replicated });
+        var set: Set = undefined;
+        try set.init(case.masks, replicated);
+        defer set.deinit();
+        const wal = try set.damage(case.file, case.how);
+        defer gpa.free(wal);
+        try expectRefused(&set, case);
+        try set.restore(case.file, wal);
+        try set.expectCommits(case.masks);
+    };
+}
+
+test "#937: what the refusal advises keeps every commit of the other files" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (refused, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("case {d}, replicated {}\n", .{ i, replicated });
+        var set: Set = undefined;
+        try set.init(case.masks, replicated);
+        defer set.deinit();
+        gpa.free(try set.damage(case.file, case.how));
+        const others = all & ~(@as(usize, 1) << @intCast(case.file));
+        if (!replicated) {
+            var db = try Database.openRefusedCwalSetForSalvageWithExtensions(set.main, zova.ExtensionRegistry.empty());
+            defer db.deinit();
+            try expectIn(&db, case.masks, others);
+        }
+        if (case.file == 0) continue;
+        for ([_][]const u8{ "", "-wal", "-zwal", "-cwal-own" }) |suffix| {
+            var from: [32]u8 = undefined;
+            var to: [32]u8 = undefined;
+            set.d.tmp.dir.rename(try std.fmt.bufPrint(&from, "{s}{s}", .{ names[case.file], suffix }), set.d.tmp.dir, try std.fmt.bufPrint(&to, "away{s}", .{suffix}), io) catch |err| if (err != error.FileNotFound) return err;
+        }
+        var result = try Database.dropLostStores(gpa, set.main, &.{.{ .kind = .vector, .name = "c" }}, .{ .confirm_data_loss = true });
+        result.deinit(gpa);
+        var db = try membership.openWaiting(set.main);
+        defer db.deinit();
+        try expectIn(&db, case.masks, others);
+    };
+}
+
+test "#937: a commit that a crash can have interrupted is taken back in every file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Kept = struct { case: Case, left: []const u8 };
+    for ([_]Kept{
+        // Only the newest commit is missing: as after a crash.
+        .{ .case = .{ .masks = &.{ all, all }, .file = 3, .how = .cut }, .left = &.{all} },
+        .{ .case = .{ .masks = &.{ all, all }, .file = 0, .how = .cut }, .left = &.{all} },
+        .{ .case = .{ .masks = &.{ all, a | b }, .file = 1, .how = .cut }, .left = &.{all} },
+        // The newest in its files, with a later commit in the others.
+        .{ .case = .{ .masks = &.{ all, m | a, b | c }, .file = 1, .how = .cut }, .left = &.{ all, 0, b | c } },
+        // A later commit without a file of the missing one proves nothing.
+        .{ .case = .{ .masks = &.{ all, a | c, m | b }, .file = 3, .how = .cut }, .left = &.{ all, 0, m | b } },
+    }, 0..) |kept, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var set: Set = undefined;
+        try set.init(kept.case.masks, false);
+        defer set.deinit();
+        gpa.free(try set.damage(kept.case.file, kept.case.how));
+        try set.expectCommits(kept.left);
+    }
+}
+
+test "#937 mutation finished-undone: an open takes finished commits from files that are whole" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = refused[0];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try set.damage(case.file, case.how));
+    setMutation("finished-undone,dropped-twice");
+    defer setMutation("");
+    var db = try membership.openWaiting(set.main);
+    defer db.deinit();
+    // Half of commit 2, and nothing says so.
+    try expectIn(&db, &.{ m | b, b, m | b }, m | b);
+    try testing.expect(std.meta.isError(expectIn(&db, case.masks, a)));
+}
+
+test "#937 mutation dropped-twice: an open takes back two finished commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = refused[only_missing];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try set.damage(case.file, case.how));
+    setMutation("dropped-twice");
+    defer setMutation("");
+    try set.expectCommits(&.{});
+}
+
+test "#937 mutation lacking-unnamed: the refusal does not name the file" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]Case{ refused[0], refused[4], refused[only_missing] }) |case| {
+        var set: Set = undefined;
+        try set.init(case.masks, false);
+        defer set.deinit();
+        gpa.free(try set.damage(case.file, case.how));
+        setMutation("lacking-unnamed");
+        defer setMutation("");
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+        try testing.expect(zova.takeErrorDetail(error.CommitSetNeedsRepair) == null);
+    }
+}

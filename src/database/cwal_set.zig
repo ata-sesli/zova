@@ -366,6 +366,27 @@ fn standbyMembers(main_path: [:0]const u8) Error!Members {
     return members;
 }
 
+/// The stores of a standby, which has its own copy of each file.
+pub const StandbyCopies = struct {
+    members: Members,
+
+    pub fn pathOf(self: *const StandbyCopies, slot: u8) ?[]const u8 {
+        const index = std.mem.indexOfScalar(u8, self.members.slots[0..self.members.len], slot) orelse return null;
+        return self.members.paths[index];
+    }
+
+    pub fn deinit(self: *StandbyCopies) void {
+        self.members.deinit();
+    }
+};
+
+/// The copies of the standby at `main_path`; null if it is none.
+pub fn standbyCopies(main_path: [:0]const u8) Error!?StandbyCopies {
+    if (!available) unreachable;
+    if (!replication_sidecar.exists(main_path)) return null;
+    return .{ .members = try standbyMembers(main_path) };
+}
+
 /// Whether the standby's apply record is of another membership than
 /// `cut_generation`, the one a member list was read at.
 fn standbyListMoved(main_path: [:0]const u8, cut_generation: u64) bool {
@@ -667,6 +688,7 @@ pub fn mapError(err: anyerror) Error {
         const accept = if (cwal.store_changed_standby) "create this standby again from a new export" else "if this file is the one to use, accept it with zova relocate-stores, giving its present path";
         filesystem.setDetail(error.CommitSetNeedsRepair, "{s} was changed or replaced outside Zova since this database last used it, and it may be an older copy that lacks commits; nothing was changed; put the store's own file back, or {s}", .{ path, accept });
     };
+    if (available and err == error.ProtocolViolation) if (cwal.lacks_commit.take()) |path| lacksCommitDetail(path);
     if (available and err == error.ProtocolViolation) if (cwal.relisted.take()) |schema| relistedDetail(schema);
     // Refused in the VFS: a member that no list before the open had.
     if (available and err == error.Sqlite) if (cwal.emptied.take()) |path| filesystem.refuseEmptied(path, error.CommitSetNeedsRepair) catch |refused| return refused;
@@ -693,6 +715,22 @@ pub fn mapError(err: anyerror) Error {
         error.UnsupportedZovaVersion => error.UnsupportedZovaVersion,
         else => error.SqliteError,
     };
+}
+
+/// The detail of an open refused because the member at `path` lacks a commit
+/// that another member has under newer ones (#937).
+fn lacksCommitDetail(path: []const u8) void {
+    const wal = cwal.lacks_commit_wal.take() orelse return;
+    const format = "{s} lacks a commit that another file of this database has with newer ones after it, as if {s} was lost, cut short or replaced by an older copy; nothing was changed; put that file back as it was, or restore a backup";
+    const drop = "to give up this store and all its data, move its file away, " ++ bound_stores.with_its_wal ++ ", and run `zova drop-lost-stores`";
+    // `zova salvage` does not read the files of a replication-enabled set.
+    const replicated = std.mem.endsWith(u8, wal, "-zwal");
+    const args = .{ path, wal };
+    if (cwal.lacks_commit_main) {
+        if (replicated) filesystem.setDetail(error.CommitSetNeedsRepair, format, args) else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; to copy what each file holds, run `zova salvage`", args);
+    } else {
+        if (replicated) filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; " ++ drop, args) else filesystem.setDetail(error.CommitSetNeedsRepair, format ++ "; to copy what each file holds, run `zova salvage`; " ++ drop, args);
+    }
 }
 
 /// The detail of an open refused because a relocation saved a new path of the
@@ -1167,7 +1205,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
         defer members.deinit();
         if (look.mode_unchecked and !is_standby) for (members.paths[1..members.len], members.slots[1..members.len]) |store, slot| {
             if (members.pending & @as(u32, 1) << @intCast(slot) != 0) continue;
-            if (try isOutOfWal(store, false)) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+            if (try isOutOfWal(store, false)) return wal_mode.refuseFileOutOfWal(store);
         };
         var unlocked: Unlocked = .{ .path = path, .is_standby = is_standby, .routing = routing, .members = &members, .look = look };
         // Test point: a standby reader has its member list, from the apply
@@ -1489,7 +1527,12 @@ fn reconcileHeld(conn: *Conn, held: HeldMain) Error!void {
             if (page.pending & bit != 0) change.activate |= bit;
         } else if (!key) change.remove |= bit;
     }
-    if (abandoned != 0 and conn.role == .writer) {
+    // A removal of lost stores leaves both to the next open. Each is a commit
+    // of main alone, which has no marker: over one that a crash interrupted it
+    // would look like a write from outside Zova, and recovery would refuse the
+    // set once a lost store is back (#940).
+    const later = conn.lost_pending and !mutated("lost-reconciled");
+    if (abandoned != 0 and conn.role == .writer and !later) {
         const slot: u8 = @intCast(@ctz(abandoned));
         const path = listing.paths[slot].?;
         if (try undoAbandoned(conn, slot, path)) {
@@ -1507,7 +1550,7 @@ fn reconcileHeld(conn: *Conn, held: HeldMain) Error!void {
     // had the plain layout again (#594). The store is not this set's any
     // more, so one that cannot be finished now does not keep the set from
     // opening (#730): the key stays for a later reconcile.
-    if (conn.role == .writer) finishPendingUnbind(conn) catch |err| {
+    if (conn.role == .writer and !later) finishPendingUnbind(conn) catch |err| {
         if (err != error.Busy) return err;
         filesystem.clearDetail();
     };
@@ -2895,7 +2938,8 @@ pub fn openForSalvage(path: [:0]const u8) Error!sqlite.Database {
 
 /// A read-only look at the file at `path` that sees the commits in its WAL
 /// and changes neither.
-fn openQuietly(path: [:0]const u8) Error!sqlite.Database {
+pub fn openQuietly(path: [:0]const u8) Error!sqlite.Database {
+    if (!available) unreachable;
     if (!(cwal.hasFrames(path) catch |err| return mapError(err))) return openImmutable(path);
     if (cwal.readAlone(path)) |handle| return .{ .handle = handle } else |err| if (err != error.Busy) return mapError(err);
     // Another connection has it open, so its wal-index is in use.
@@ -3945,7 +3989,7 @@ pub fn refuseStoreOutOfWal(main: []const u8, store: []const u8, look: *Look) Err
         look.mode_unchecked = !mutated("journal-unchecked-forgotten");
         return;
     };
-    if (refused) return wal_mode.refuseMemberOutOfWal(store, "rollback");
+    if (refused) return wal_mode.refuseFileOutOfWal(store);
 }
 
 /// Whether the header of the store says that it is not in WAL mode. A

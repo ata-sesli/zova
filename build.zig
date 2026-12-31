@@ -1125,7 +1125,7 @@ pub fn build(b: *std.Build) void {
             &.{"database_store_file_safety_tests"},
             // The other half of part 4, which reached the 60 minutes on
             // Windows as one part.
-            &.{ "database_failed_raw_call_tests", "database_store_leftover_tests", "database_open_wait_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests", "database_undone_commit_tests", "database_prepare_temp_tests", "database_failed_commit_fence_tests" },
+            &.{ "database_failed_raw_call_tests", "database_store_leftover_tests", "database_damaged_store_tests", "database_lost_commit_tests", "database_read_only_files_tests", "database_open_wait_tests", "database_cwal_open_writes_tests", "database_cwal_begin_beside_write_tests", "database_undone_commit_tests", "database_prepare_temp_tests", "database_failed_commit_fence_tests" },
         }, 1..) |filters, part| {
             const tests = addSpawningTest(b, .{
                 .name = b.fmt("test-cwal-membership-{d}", .{part}),
