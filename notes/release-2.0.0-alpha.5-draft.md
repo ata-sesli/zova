@@ -25,8 +25,21 @@ lines. The final text goes to `.github/release-notes/`.
   while a `-wal` file still has commits, for example after a crash, that file now stays
   until a read-write handle has opened and closed the database. Before, the read-only handle
   copied it into the database file and deleted it. This also holds for `zova check`,
-  `info`, `stats`, `doctor` and `salvage`. Do not delete such a `-wal` file, and do not copy
+  `info`, `stats` and `doctor`. Do not delete such a `-wal` file, and do not copy
   the `.zova` file without it: the newest commits would be missing (#938).
+
+**Salvage**
+
+- `zova salvage` no longer changes a file of the database that it reads, also not with
+  `--dry-run`, unless it is a replication standby. Before, it removed an interrupted commit
+  from the `-wal` files, as every open does. The salvaged copy has the same rows as before (#938).
+- While salvage reads a database that no other program has open, another program that opens
+  it waits for the end of salvage, and gets `Busy` after its busy timeout, at least 10
+  seconds. Run salvage while no program needs the database, or make a backup instead.
+  Programs that have it open already are not affected, and salvage then works as before.
+- Salvage needs some free space for the time that it runs: beside the destination, or in the
+  directory for temporary files with `--dry-run`, for copies of the `-wal` files. It deletes
+  them at the end. If you stop salvage, delete the directory `zova-salvage-…` yourself.
 
 **Transactions**
 

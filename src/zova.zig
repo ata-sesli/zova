@@ -144,6 +144,52 @@ pub fn isReplicationProtected(path: []const u8) Error!bool {
     return cwal_set.isProtected(path);
 }
 
+/// Experimental: opens a set for salvage without changing one of its files
+/// (#938). An open repairs the set first, and between `begin` and `end` this
+/// thread's opens do that in copies of the files beside the database files.
+/// Until `end` every other program gets `Busy` from an open of the set.
+pub const UnchangedSource = struct {
+    files: ?cwal_set.PrivateFiles = null,
+
+    /// Before the first open of the set of `path`. `copies` names a directory
+    /// that does not exist yet: `end` deletes it. Nothing happens for a set
+    /// of which another program has a file open: that program repaired it.
+    /// Nor for a replication standby: its open can apply what it received,
+    /// which changes the database files. `CantOpen`, with a detail, if the
+    /// files cannot be copied.
+    pub fn begin(self: *UnchangedSource, path: [:0]const u8, copies: []const u8) Error!void {
+        if (!cwal_set.available or cwal_set.mutated("salvage-in-place")) return;
+        if (try cwal_set.hasStandbyDir(path)) return;
+        self.files = @as(cwal_set.PrivateFiles, undefined);
+        self.files.?.init(path, copies, (OpenOptions{}).busy_timeout_ms) catch |err| {
+            const failed = err != error.Busy;
+            self.files = null;
+            if (failed) return refuseCopies(copies);
+        };
+    }
+
+    /// After the first open, successful or not: whether its result counts.
+    /// If not, another program has a file of the set open; close what the
+    /// open returned, call `end`, and open the set again.
+    pub fn opened(self: *UnchangedSource) Error!bool {
+        const files = if (self.files) |*files| files else return true;
+        if (files.copy_failed) return refuseCopies(files.dir);
+        files.opening = false;
+        return !files.given_up;
+    }
+
+    /// Every handle of the set is closed.
+    pub fn end(self: *UnchangedSource) void {
+        if (self.files) |*files| files.deinit();
+        self.files = null;
+    }
+
+    fn refuseCopies(copies: []const u8) Error {
+        filesystem.setDetail(error.CantOpen, "the files beside the database files, such as its -wal, cannot be copied to {s}, where salvage reads them so that the source stays unchanged; free some space there, or give the permission to write there and to read them", .{copies});
+        return error.CantOpen;
+    }
+};
+
 /// A prepared transaction's 128-bit id, chosen by its coordinator (#410).
 /// An id is never reused, not even after `Database.forgetPrepared`.
 pub const PreparedXid = [16]u8;

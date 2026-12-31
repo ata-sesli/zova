@@ -651,8 +651,14 @@ pub fn openReadOnly(path: [:0]const u8) Error!sqlite.Database {
     return openThroughVfs(path, sqlite.c.SQLITE_OPEN_READONLY);
 }
 
-fn openThroughVfs(name: [:0]const u8, flags: c_int) Error!sqlite.Database {
-    // Only a protected file comes here, and only a CWAL build protects one.
+/// Whether salvage reads the database at `path` through private files.
+pub fn readsPrivately(path: [:0]const u8) bool {
+    return if (available) cwal.private_files.reads(path) else false;
+}
+
+pub fn openThroughVfs(name: [:0]const u8, flags: c_int) Error!sqlite.Database {
+    // Only a protected file or one of `PrivateFiles` comes here, and only a
+    // CWAL build has them.
     if (!available) unreachable;
     ensureRegistered();
     var raw: ?*sqlite.c.sqlite3 = null;
@@ -2928,6 +2934,20 @@ pub fn takenStore(path: []const u8, binding: []const u8) Error!bool {
     defer allocator.free(found);
     return !std.mem.eql(u8, found, binding);
 }
+
+/// Reads a set nobody has open without changing its files: src/cwal/private_files.zig.
+pub const PrivateFiles = if (available) cwal.private_files.PrivateFiles else struct {
+    dir: [:0]u8,
+    given_up: bool,
+    copy_failed: bool,
+    opening: bool,
+
+    pub fn init(_: *PrivateFiles, _: []const u8, _: []const u8, _: u64) error{ Busy, Io }!void {
+        unreachable;
+    }
+
+    pub fn deinit(_: *PrivateFiles) void {}
+};
 
 /// Open the main file at `path` read-only through the CWAL VFS, which can
 /// attach a protected store: a dead bind of another set can leave one.

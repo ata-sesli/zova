@@ -366,3 +366,10 @@ fn argumentText(value: ?*c.sqlite3_value) error{NoMemory}![]const u8 {
         return if (c.sqlite3_value_type(value) == c.SQLITE_NULL) "" else error.NoMemory;
     return text[0..@intCast(c.sqlite3_value_bytes(value))];
 }
+
+// zig/panics-on-windows (#938)
+fn keepTime(cwd: std.Io.Dir, to: [:0]const u8, stat: std.Io.File.Stat) Error!void {
+    const copy = cwd.openFile(io(), to, .{ .mode = .read_write }) catch return error.Io;
+    defer copy.close(io());
+    copy.setTimestamps(io(), .{ .modify_timestamp = .{ .new = stat.mtime } }) catch return error.Io;
+}
