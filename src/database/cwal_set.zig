@@ -1527,7 +1527,12 @@ fn reconcileHeld(conn: *Conn, held: HeldMain) Error!void {
             if (page.pending & bit != 0) change.activate |= bit;
         } else if (!key) change.remove |= bit;
     }
-    if (abandoned != 0 and conn.role == .writer) {
+    // A removal of lost stores leaves both to the next open. Each is a commit
+    // of main alone, which has no marker: over one that a crash interrupted it
+    // would look like a write from outside Zova, and recovery would refuse the
+    // set once a lost store is back (#940).
+    const later = conn.lost_pending and !mutated("lost-reconciled");
+    if (abandoned != 0 and conn.role == .writer and !later) {
         const slot: u8 = @intCast(@ctz(abandoned));
         const path = listing.paths[slot].?;
         if (try undoAbandoned(conn, slot, path)) {
@@ -1545,7 +1550,7 @@ fn reconcileHeld(conn: *Conn, held: HeldMain) Error!void {
     // had the plain layout again (#594). The store is not this set's any
     // more, so one that cannot be finished now does not keep the set from
     // opening (#730): the key stays for a later reconcile.
-    if (conn.role == .writer) finishPendingUnbind(conn) catch |err| {
+    if (conn.role == .writer and !later) finishPendingUnbind(conn) catch |err| {
         if (err != error.Busy) return err;
         filesystem.clearDetail();
     };

@@ -832,6 +832,118 @@ test "#937: a dead removal that main lost does not prove that the commit under i
     }
 }
 
+/// A bind of `fresh`, or its unbind on a set with replication, that died
+/// while another process had the set open. That process then died in a commit
+/// of main and both stores, which `images` lacks.
+const DeadChange = enum {
+    bind,
+    unbind,
+
+    fn sibling(main: [:0]const u8, comptime name: []const u8) ![:0]const u8 {
+        // The child that asks ends soon.
+        return std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}." ++ name, .{main}, 0);
+    }
+
+    fn mark(path: [:0]const u8) !void {
+        const file = try std.Io.Dir.cwd().createFile(testing.io, path, .{});
+        file.close(testing.io);
+    }
+
+    fn waitFor(path: [:0]const u8) !void {
+        for (0..30_000) |_| {
+            if (cwal.os.exists(path)) return;
+            cwal.os.sleepUs(1000);
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    /// Child: opens the set before the bind or unbind, and commits after it.
+    fn commitAfter(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try mark(try sibling(main, "open"));
+        try waitFor(try sibling(main, "go"));
+        try db.begin();
+        try db.exec("insert into t values (3)");
+        _ = try db.putObject("late");
+        try (try (try db.storeView(.vector, "images")).vectors()).createVectorCollection("w", .{ .dimensions = 2, .metric = .l2 });
+        try db.commit();
+    }
+
+    fn unbindFresh(main: [:0]const u8) !void {
+        var db = try Database.open(main);
+        defer db.deinit();
+        try db.unbindNamedStore(.vector, "fresh");
+    }
+
+    fn make(change: DeadChange, set: *Set) !void {
+        const path = try set.path("fresh.zova");
+        try zova.createVectorStore(path);
+        if (change == .unbind) {
+            try bindFresh(set.main, path);
+            try replicate(set);
+        }
+        var writer = try test_child.spawn(commitAfter, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", "sync-m1" }} });
+        try waitFor(try sibling(set.main, "open"));
+        var other = switch (change) {
+            .bind => try test_child.spawn(bindFresh, .{ set.main, path }, .{ .env = &.{.{ "CWAL_KILL", "bind-attached" }} }),
+            .unbind => try test_child.spawn(unbindFresh, .{set.main}, .{ .env = &.{.{ "CWAL_KILL", "unbind-committed" }} }),
+        };
+        try testing.expectEqual(test_child.Result.killed, try other.wait());
+        try mark(try sibling(set.main, "go"));
+        try testing.expectEqual(test_child.Result.killed, try writer.wait());
+    }
+
+    /// The bind or unbind is finished: another database can bind `fresh`.
+    fn expectFree(set: *Set) !void {
+        var other = try Database.create(try set.path("other.zova"));
+        defer other.deinit();
+        try other.bindNamedStore(.vector, "fresh", try set.path("fresh.zova"));
+    }
+};
+
+test "#940: a killed removal over a dead bind or unbind and a dead commit: the set opens once the store is back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange{ .bind, .unbind }) |change| for ([_][]const u8{ "drop-interrupted", only_main }) |point| for ([_][]const u8{ "", "lost-reconciled" }) |mutation| {
+        // Finishing the unbind there would wait for its store in vain, and
+        // then write nothing.
+        if (change == .unbind and mutation.len != 0) continue;
+        errdefer std.debug.print("dead {t}, removal killed at {s}, mutation \"{s}\"\n", .{ change, point, mutation });
+        var set = try Set.init();
+        defer set.deinit();
+        try change.make(&set);
+        try moveImages(&set, true);
+        try killedAt(&set, point, mutation, dropImages);
+        try moveImages(&set, false);
+        if (mutation.len != 0) {
+            try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+            continue;
+        }
+        try drop_tests.expectLeft(&set, &.{ objects, images }, 1);
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expect(!try db.hasObject(zova.objectId("late")));
+        try DeadChange.expectFree(&set);
+    };
+}
+
+test "#940: a removal over a dead bind or unbind that ends leaves it to the next open" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]DeadChange{ .bind, .unbind }) |change| {
+        errdefer std.debug.print("dead {t}\n", .{change});
+        var set = try Set.init();
+        defer set.deinit();
+        try change.make(&set);
+        try moveImages(&set, true);
+        try dropImages(set.main);
+        try drop_tests.expectLeft(&set, &.{objects}, 2);
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try testing.expect(try db.hasObject(zova.objectId("late")));
+        try DeadChange.expectFree(&set);
+    }
+}
+
 test "a killed commit, then a removal that a power loss ends: whole or absent, also where a store keeps the removal and main loses it" {
     if (!cwal_set.available) return error.SkipZigTest;
     var rounds: cwal.PowerLossRounds = .init(true, "");

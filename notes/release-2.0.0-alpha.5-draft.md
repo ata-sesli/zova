@@ -77,6 +77,10 @@ lines. The final text goes to `.github/release-notes/`.
   missing one was finished, the open now fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, changes
   nothing, and names the file and what to do. Zova cannot notice every such loss: see "A
   file that lost commits" in `docs/concurrency.md` (#937).
+- If `dropLostStores` was interrupted and you then put the lost store's file back, the
+  database could refuse to open with `ZOVA_COMMIT_SET_NEEDS_REPAIR`. It needed two earlier
+  crashes, one while a store was being bound and one during a commit. The database now opens
+  with the store (#940).
 - If a store's file is damaged, empty, unreadable or another file, the error now names the
   store and its file, and says what is wrong and what to do. Before, you often got only an
   error code, or the advice to migrate the 1.x original again. The error codes are the
