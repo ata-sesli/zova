@@ -22,6 +22,12 @@ const Dir = membership.Dir;
 const openWaiting = membership.openWaiting;
 const setMutation = membership.setMutation;
 
+// Most tests here take the store's WAL away, so that recovery has several
+// commits to drop, one over the other. No crash leaves that, and an open
+// refuses it (#937, `dropped-twice` turns that off). What recovery has to keep
+// to while it drops them is the same for the ones that a crash does leave
+// (database_drop_lost_crash_tests.zig).
+
 /// Binds the store at `path`, commits three times over both files and dies.
 /// `beside`: another handle's query stays open all the time, which keeps the
 /// bind in the WAL as well.
@@ -222,6 +228,18 @@ test "#930: a wrong store file after a crash is refused, and the store's own fil
     for (wrong) |found| for ([_]bool{ false, true }) |beside| try testing.expect(try refusedKeeps(found, beside, false));
 }
 
+test "#937: a store that lost its WAL, and with it three commits, is refused, and nothing is dropped" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init(.own_without_wal, true);
+    defer set.deinit();
+    const before = try set.walSize();
+    try testing.expectError(error.CommitSetNeedsRepair, openWaiting(set.main));
+    const detail = zova.takeErrorDetail(error.CommitSetNeedsRepair) orelse return error.NoDetail;
+    try testing.expect(std.mem.indexOf(u8, detail, "s.zova lacks a commit") != null);
+    try testing.expectEqual(before, try set.walSize());
+}
+
 test "#930: an open that recovery refuses drops no commit, although nothing shows that the file was replaced" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     setMutation("live-unseen");
@@ -235,14 +253,14 @@ test "#930: an open that recovery refuses drops no commit, although nothing show
 
 test "#934 mutation dropped-bind-never-bound: an open drops a bind that was whole, and its commits" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("live-unseen,dropped-bind-never-bound");
+    setMutation("live-unseen,dropped-bind-never-bound,dropped-twice");
     defer setMutation("");
     try testing.expect(!try refusedKeeps(.new_store, true, true));
 }
 
 test "#930 mutation bind-unstamped: nothing shows that the file of a store was replaced after its bind" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("bind-unstamped");
+    setMutation("bind-unstamped,dropped-twice");
     defer setMutation("");
     var opened: usize = 0;
     for (wrong) |found| opened += @intFromBool(!(refusedKeeps(found, true, true) catch true));
@@ -308,7 +326,7 @@ test "#930 mutation live-accepted-unstamped: it is" {
 
 test "#930 mutation cut-each-pass: a refused open has dropped commits" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("live-unseen,cut-each-pass");
+    setMutation("live-unseen,cut-each-pass,dropped-twice");
     defer setMutation("");
     for (wrong) |found| {
         var set: Set = undefined;
@@ -322,7 +340,7 @@ test "#930 mutation cut-each-pass: a refused open has dropped commits" {
 
 test "#930 mutation cut-before-check: an open that finds another store has dropped commits" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("live-unseen,cut-before-check");
+    setMutation("live-unseen,cut-before-check,dropped-twice");
     defer setMutation("");
     for ([_]Found{ .new_store, .bound_elsewhere }) |found| {
         var set: Set = undefined;
@@ -388,18 +406,22 @@ fn failedReadsKeep() !bool {
 
 test "#930: a read that fails while recovery looks drops no commit" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("dropped-twice");
+    defer setMutation("");
     try testing.expect(try failedReadsKeep());
 }
 
 test "#930 mutation cut-each-pass: a failed read has dropped some of the commits" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("cut-each-pass");
+    setMutation("cut-each-pass,dropped-twice");
     defer setMutation("");
     try testing.expect(!try failedReadsKeep());
 }
 
 test "#930: after a death between two cuts, the next open makes the others" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("dropped-twice");
+    defer setMutation("");
     var set: Set = undefined;
     try set.init(.own_without_wal, true);
     defer set.deinit();
@@ -409,7 +431,7 @@ test "#930: after a death between two cuts, the next open makes the others" {
         for (1..20) |at| {
             errdefer std.debug.print("^ {s} {d}\n", .{ tag, at });
             var number: [8]u8 = undefined;
-            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_CRASH_TAG", tag }, .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&number, "{d}", .{at}) } } });
+            var child = try test_child.spawn(openOnly, .{set.main}, .{ .env = &.{ .{ "CWAL_MUTATE", cwal.fault.mutate }, .{ "CWAL_CRASH_TAG", tag }, .{ "CWAL_CRASH_AT", try std.fmt.bufPrint(&number, "{d}", .{at}) } } });
             const lived = switch (try child.wait()) {
                 .exited => |code| code == 0,
                 else => false,
@@ -458,12 +480,14 @@ fn outsideWriteKept() !bool {
 
 test "#930: a commit that another program makes while recovery looks is not dropped" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("dropped-twice");
+    defer setMutation("");
     try testing.expect(try outsideWriteKept());
 }
 
 test "#930 mutation cut-unchecked: it is dropped" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("cut-unchecked");
+    setMutation("cut-unchecked,dropped-twice");
     defer setMutation("");
     try testing.expect(!try outsideWriteKept());
 }
@@ -538,7 +562,7 @@ test "#930: an open that finds another store drops no commit from main or from t
 
 test "#930 mutation cut-before-check: it has dropped commits from both" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
-    setMutation("live-unseen,cut-before-check");
+    setMutation("live-unseen,cut-before-check,dropped-twice");
     defer setMutation("");
     try testing.expect(!try otherStoreKeeps());
 }

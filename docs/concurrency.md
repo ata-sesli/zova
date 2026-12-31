@@ -786,10 +786,11 @@ in any order.
 If the `-wal` file of one member is deleted, cut short or replaced by an older
 copy after a crash, that member lacks commits that the others have. (In a
 replication-enabled set the file is called `-zwal`.) Zova finishes each commit
-in all of its files before the next one can start in any of them. So when
-another file has a later commit, the missing one was not interrupted, it was
-lost. The open then fails with `CommitSetNeedsRepair`, names the file, and
-changes no commit in any file.
+in all of its files before the next one can start in any of them. So a crash
+interrupts at most one commit of a file, its newest one. When another file has a
+later commit, or has two commits that the member lacks, the missing one was not
+interrupted, it was lost. The open then fails with `CommitSetNeedsRepair`, names
+the file, and changes no commit in any file.
 
 - Put the lost `-wal` file back as it was, if you still have it. Every commit is
   there again.
@@ -804,11 +805,12 @@ a power loss.
 Zova cannot notice every such loss. It opens the set without a message in these
 cases:
 
-- **Nothing later shows that the missing commits were finished.** They are the
-  newest ones in every file that has them, so they look as if the crash had
-  interrupted them, and Zova removes them from the other files too.
-- **Every other file of the missing commit has a later one without the damaged
-  file.** The other files then keep their part of the missing commit.
+- **Only the newest commit is missing.** It is the newest one in every file that
+  has it, and that file has no other commit that the damaged one lacks. It looks
+  as if the crash had interrupted it, and Zova removes it from the other files
+  too.
+- **Every other file of the missing commits has a later one without the damaged
+  file.** The other files then keep their part of the missing commits.
 - **The missing commits had changed only the damaged file.** No other file knows
   about them.
 

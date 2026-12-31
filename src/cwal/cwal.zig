@@ -2003,6 +2003,9 @@ const Cuts = struct {
         wal: [:0]u8,
         fd: c_int,
         keep: i64,
+        /// The number of the dropped commit, and its members by slot.
+        txn: u64,
+        mask: u32,
         /// Both files as they were when the pass checked them.
         file_stamp: FileStamp,
         wal_stamp: FileStamp,
@@ -2017,7 +2020,7 @@ const Cuts = struct {
     };
 
     /// Takes `fd`, the WAL of the member at `path`, unless it fails.
-    fn add(cuts: *Cuts, path: []const u8, fd: c_int, keep: i64) Error!void {
+    fn add(cuts: *Cuts, path: []const u8, fd: c_int, keep: i64, marker: Marker) Error!void {
         const allocator = std.heap.c_allocator;
         var buf: [1100]u8 = undefined;
         const wal = allocator.dupeSentinel(u8, memberWalPath(&buf, path) catch return error.Io, 0) catch return error.Io;
@@ -2032,9 +2035,29 @@ const Cuts = struct {
             .wal = wal,
             .fd = fd,
             .keep = keep,
+            .txn = marker.txn,
+            .mask = marker.mask,
             .file_stamp = os.fileStamp(file.ptr) orelse return error.Io,
             .wal_stamp = os.fileStamp(wal.ptr) orelse return error.Io,
         }) catch return error.Io;
+    }
+
+    /// The members of the commit that a pass before dropped from the member at
+    /// `path`: the one over its newest commit now.
+    fn above(cuts: *const Cuts, path: []const u8) ?u32 {
+        var mask: ?u32 = null;
+        for (cuts.list.items) |cut| {
+            if (std.mem.eql(u8, cut.path, path)) mask = cut.mask;
+        }
+        return mask;
+    }
+
+    /// Whether a pass before dropped commit `txn` from the member at `path`.
+    fn has(cuts: *const Cuts, path: []const u8, txn: u64) bool {
+        for (cuts.list.items) |cut| {
+            if (cut.txn == txn and std.mem.eql(u8, cut.path, path)) return true;
+        }
+        return false;
     }
 
     /// Where the WAL named `path`, or the one of the database file `path`,
@@ -8857,10 +8880,15 @@ pub const Conn = struct {
             }
             var torn = taken != 0;
             var lacking: u32 = 0;
+            // One of those that lack it, and not because a pass before
+            // dropped it there.
+            var lacks_at: ?usize = null;
             for (0..max_members) |i| {
                 if (needed & slotBit(i) == 0) continue;
                 const lacks = if (fault.mutated("ne-rule")) markers[i].txn != n else markers[i].txn < n;
-                if (lacks) lacking |= slotBit(i);
+                if (!lacks) continue;
+                lacking |= slotBit(i);
+                if (lacks_at == null and !cuts.has(conn.paths[i], n)) lacks_at = i;
             }
             if (lacking != 0) torn = true;
             // A dead or failed commit keeps its members until it is cut, and
@@ -8871,7 +8899,18 @@ pub const Conn = struct {
             if (torn and cuts.finished == 0 and !fault.mutated("finished-undone")) for (0..max_members) |i| {
                 if (needed & ~(if (fault.mutated("dropped-proves")) 0 else dropped) & slotBit(i) == 0 or markers[i].txn <= n) continue;
                 cuts.finished = n;
-                if (lacking != 0) cuts.lacks.set(conn.paths[@ctz(lacking)]);
+                if (lacks_at) |at| cuts.lacks.set(conn.paths[at]);
+            };
+            // Neither does a crash leave two interrupted commits in one
+            // member, one over the other. Only a removal of lost stores can
+            // commit over one: it takes the store that lacks the commit out of
+            // main's list, and does not name it.
+            if (torn and cuts.finished == 0 and !fault.mutated("dropped-twice")) for (0..max_members) |i| {
+                if (holders & slotBit(i) == 0) continue;
+                const above = cuts.above(conn.paths[i]) orelse continue;
+                if (above & 1 != 0 and mask & ~holders & ~above != 0 and !fault.mutated("removal-proves")) continue;
+                cuts.finished = n;
+                if (lacks_at) |at| cuts.lacks.set(conn.paths[at]);
             };
             // An older copy of a moved store lacks a commit too.
             if (torn) if (conn.relocation) |r| if ((conn.lost == null and !r.unlisted or lacking & r.moved & ~r.unchanged != 0) and !fault.mutated("relocate-rolls-back")) {
@@ -8899,7 +8938,7 @@ pub const Conn = struct {
                     // delete the other. One that writes every page (VACUUM)
                     // writes the marker's root page too, with its number.
                     if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask)).marked != last.start) {
-                        if (lacking != 0) conn.nameLacking(conn.paths[@ctz(lacking)]);
+                        if (lacks_at) |at| conn.nameLacking(conn.paths[at]);
                         return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
                     }
                     // A torn commit is never checkpointed: its members are
@@ -8950,7 +8989,7 @@ pub const Conn = struct {
         const only_under_main = fds[0] < 0 and fault.mutated("recovered-under-main-only");
         for (&fds, 0..) |*fd, i| {
             if (fd.* < 0) continue;
-            try cuts.add(conn.paths[i], fd.*, keep[i]);
+            try cuts.add(conn.paths[i], fd.*, keep[i], markers[i]);
             fd.* = -1;
         }
         const next = again and !only_under_main and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");

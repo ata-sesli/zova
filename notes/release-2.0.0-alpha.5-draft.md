@@ -74,7 +74,7 @@ lines. The final text goes to `.github/release-notes/`.
 - If the `-wal` file of one of a database's files was deleted, cut short or replaced by an
   older copy after a crash, the next open could remove finished commits from the other files
   too, or leave a part of a commit, without a message. If a later commit shows that the
-  missing one was finished, the open now fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, changes
+  missing one was finished, or if two commits are missing, the open now fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`, changes
   nothing, and names the file and what to do. Zova cannot notice every such loss: see "A
   file that lost commits" in `docs/concurrency.md` (#937).
 - If `dropLostStores` was interrupted and you then put the lost store's file back, the

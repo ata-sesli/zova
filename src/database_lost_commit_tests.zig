@@ -165,7 +165,8 @@ const Case = struct {
     how: Damage,
 };
 
-/// The missing commit has a later one in another of its files.
+/// The missing commit has a later one in another of its files, or a file has
+/// two commits that the damaged one lacks.
 const refused = [_]Case{
     // The case of #937: 3 is in main and `b` only.
     .{ .masks = &.{ all, a | b | c, m | b }, .file = 3, .how = .deleted },
@@ -176,7 +177,14 @@ const refused = [_]Case{
     // The later one is in a single file, and outside a set's commit.
     .{ .masks = &.{ all, all, b }, .file = 3, .how = .deleted },
     .{ .masks = &.{ all, all, b }, .file = 3, .how = .cut },
+    // Nothing is later than the missing ones, but they are two or more.
+    .{ .masks = &.{ all, all }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, all, all }, .file = 0, .how = .deleted },
+    .{ .masks = &.{ all, m | c, b | c }, .file = 3, .how = .deleted },
 };
+
+/// Index in `refused` of the first case without a later commit.
+const only_missing = 6;
 
 fn expectRefused(set: *Set, case: Case) !void {
     const before = try set.readAll();
@@ -270,7 +278,7 @@ test "#937 mutation finished-undone: an open takes finished commits from files t
     try set.init(case.masks, false);
     defer set.deinit();
     gpa.free(try set.damage(case.file, case.how));
-    setMutation("finished-undone");
+    setMutation("finished-undone,dropped-twice");
     defer setMutation("");
     var db = try membership.openWaiting(set.main);
     defer db.deinit();
@@ -279,9 +287,21 @@ test "#937 mutation finished-undone: an open takes finished commits from files t
     try testing.expect(std.meta.isError(expectIn(&db, case.masks, a)));
 }
 
+test "#937 mutation dropped-twice: an open takes back two finished commits" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = refused[only_missing];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try set.damage(case.file, case.how));
+    setMutation("dropped-twice");
+    defer setMutation("");
+    try set.expectCommits(&.{});
+}
+
 test "#937 mutation lacking-unnamed: the refusal does not name the file" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for ([_]Case{ refused[0], refused[4] }) |case| {
+    for ([_]Case{ refused[0], refused[4], refused[only_missing] }) |case| {
         var set: Set = undefined;
         try set.init(case.masks, false);
         defer set.deinit();

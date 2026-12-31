@@ -802,8 +802,8 @@ fn markerOf(path: [:0]const u8) !i64 {
 
 test "#937: a dead removal that main lost does not prove that the commit under it was finished" {
     if (!cwal_set.available) return error.SkipZigTest;
-    // The mutation takes the removal, which recovery drops too, as the proof.
-    for ([_][]const u8{ "", "dropped-proves" }) |mutation| {
+    // The mutations take the removal, which recovery drops too, as the proof.
+    for ([_][]const u8{ "", "dropped-proves", "removal-proves" }) |mutation| {
         errdefer std.debug.print("mutation \"{s}\"\n", .{mutation});
         var set = try Set.init();
         defer set.deinit();
