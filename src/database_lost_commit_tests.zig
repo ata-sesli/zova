@@ -24,6 +24,8 @@ const a = 2;
 const b = 4;
 const c = 8;
 pub const all = m | a | b | c;
+/// The commit also makes each of its files larger, which writes its page 1.
+const grow = 16;
 
 /// Commit `i`, from 1, writes the number `i` into each file of `masks[i - 1]`,
 /// a file per bit. A text, because a child process gets it as an argument.
@@ -39,6 +41,7 @@ fn write(db: *Database, mask: usize, value: usize) !void {
         if (mask & (@as(usize, 1) << @intCast(i)) == 0) continue;
         var buf: [100]u8 = undefined;
         try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.x values ({d})", .{ schema, value }, 0));
+        if (mask & grow != 0) try db.exec(try std.fmt.bufPrintSentinel(&buf, "insert into {s}.y values (zeroblob(20000))", .{schema}, 0));
     }
     try db.exec("commit");
 }
@@ -68,6 +71,7 @@ pub const Set = struct {
                 try db.bindNamedStore(.vector, store, path);
             }
             try db.exec("create table x(v); create table vector_store.x(v); create table vector_store_b.x(v); create table vector_store_c.x(v)");
+            try db.exec("create table y(v); create table vector_store.y(v); create table vector_store_b.y(v); create table vector_store_c.y(v)");
             if (replicated) try db.enableReplication(.{});
         }
         var text: [16]u8 = undefined;
@@ -209,7 +213,13 @@ const hidden = [_]Case{
     .{ .masks = &.{ all, all, a | b | c }, .file = 0, .how = .cut },
     // Only one WAL still names it, under several later commits.
     .{ .masks = &.{ all, b | c, a | b, m | a, m | b }, .file = 3, .how = .cut },
+    // The first page 1 in the WALs comes after the commits that show it.
+    .{ .masks = &.{ all, all, m | a | b | grow }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, all, a | b | c | grow }, .file = 0, .how = .cut },
 };
+
+/// Index in `hidden` of the first case in which the files grow.
+const grown = 5;
 
 fn expectRefused(set: *Set, case: Case) !void {
     const before = try set.readAll();
@@ -434,6 +444,21 @@ test "#937 mutation hidden-lack: a later commit hides that a file lost one" {
     try testing.expect(std.meta.isError(expectIn(&db, case.masks, c)));
 }
 
+test "#937 mutation hidden-by-growth: a later commit hides it if it makes the files larger" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = hidden[grown];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try set.damage(case.file, case.how));
+    setMutation("hidden-by-growth");
+    defer setMutation("");
+    var db = try membership.openWaiting(set.main);
+    defer db.deinit();
+    try expectIn(&db, case.masks, m | a | b);
+    try testing.expect(std.meta.isError(expectIn(&db, case.masks, c)));
+}
+
 test "#937 mutation dropped-twice: an open takes back two finished commits" {
     if (!cwal_set.available) return error.SkipZigTest;
     const case = refused[only_missing];
@@ -501,19 +526,27 @@ test "#937 mutation hidden-pending-judged: a dead bind makes a whole set refused
 }
 
 /// Child: `a` gets rows in a table that look like the marker of commit 5000 in
-/// every file, and then the marker table gets that table's page.
-fn moveMarkerDie(main: [:0]const u8) !void {
+/// every file, and then the marker table gets that table's page. If `copied`,
+/// a checkpoint copies the page 1 of that commit into the file, but a reader
+/// keeps the WAL.
+fn moveMarkerDie(main: [:0]const u8, copied: bool) !void {
     var db = try membership.openWaiting(main);
     try db.exec("insert into vector_store.like_marker values (0, 5000, 15)");
-    try db.exec("drop table vector_store.like_outcome");
-    try db.exec("drop table vector_store.like_marker");
+    // One commit, so that the WAL has a single schema number.
+    try db.exec("begin; drop table vector_store.like_outcome; drop table vector_store.like_marker; commit");
     // Main's marker is older than the other two.
     try write(&db, m | a | b, 1);
+    var reader = try membership.openWaiting(main);
+    if (copied) {
+        try reader.exec("begin");
+        try expectIn(&reader, &.{m | a | b}, m | a | b);
+    }
     try write(&db, a | b, 2);
+    if (copied) _ = try db.checkpoint(.passive);
     test_child.exit(7);
 }
 
-fn movedMarker() !void {
+fn movedMarker(copied: bool) !void {
     var set: Set = undefined;
     set.d = membership.Dir.init();
     defer set.d.deinit();
@@ -537,14 +570,32 @@ fn movedMarker() !void {
         try db.exec("create table x(v); create table vector_store_b.x(v)");
     }
     const before = try markerRoot(store);
-    var child = try test_child.spawn(moveMarkerDie, .{set.main}, .{});
+    var child = try test_child.spawn(moveMarkerDie, .{ set.main, copied }, .{});
     try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    if (copied) {
+        // The file has the page 1 that the WAL has too.
+        const file = (try set.read(names[1])).?;
+        defer gpa.free(file);
+        const wal = (try set.read(names[1] ++ "-wal")).?;
+        defer gpa.free(wal);
+        try testing.expectEqualSlices(u8, file[24..44], pageOne(wal).?[24..44]);
+    }
     {
         var db = try membership.openWaiting(set.main);
         defer db.deinit();
         try expectIn(&db, &.{ m | a | b, a | b }, m | a | b);
     }
     try testing.expect(try markerRoot(store) < before);
+}
+
+/// The first page 1 in `wal`.
+fn pageOne(wal: []const u8) ?[]const u8 {
+    const size: usize = std.mem.readInt(u32, wal[8..12], .big);
+    var at: usize = 32;
+    while (at + 24 + size <= wal.len) : (at += 24 + size) {
+        if (std.mem.readInt(u32, wal[at..][0..4], .big) == 1) return wal[at + 24 ..][0..size];
+    }
+    return null;
 }
 
 fn markerRoot(store: [:0]const u8) !i64 {
@@ -558,12 +609,19 @@ fn markerRoot(store: [:0]const u8) !i64 {
 
 test "#937: rows that look like a marker, on the page that the marker table has now, name no commit" {
     if (!cwal_set.available) return error.SkipZigTest;
-    try movedMarker();
+    for ([_]bool{ false, true }) |copied| try movedMarker(copied);
+}
+
+test "#937 mutation hidden-copied-schema: they do if a checkpoint copied page 1" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("hidden-copied-schema");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, movedMarker(true));
 }
 
 test "#937 mutation hidden-moved-root: they do" {
     if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
     setMutation("hidden-moved-root");
     defer setMutation("");
-    try testing.expectError(error.CommitSetNeedsRepair, movedMarker());
+    try testing.expectError(error.CommitSetNeedsRepair, movedMarker(false));
 }

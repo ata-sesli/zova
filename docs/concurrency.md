@@ -812,7 +812,10 @@ cases:
 - **Every other file of the missing commits has a later one without the damaged
   file, and the missing commits are no longer in a `-wal` file,** because they
   were copied into the database files. The other files then keep their part of
-  the missing commits.
+  the missing commits. The same can happen while the commits are still in a
+  `-wal` file, if its database was unbound since, if its schema changed since (a
+  table, index, view or trigger created, altered or dropped, or `VACUUM`), or if
+  one handle made it larger both before and after the last checkpoint.
 - **The missing commits had changed only the damaged file.** No other file knows
   about them.
 - **After a power loss: a later, interrupted commit without the damaged file had

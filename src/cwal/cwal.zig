@@ -457,7 +457,10 @@ pub const fault = struct {
     /// A commit that a member lacks under a later one without it (#937):
     /// "hidden-lack" (nothing looks for it), "hidden-pending-judged" (a store
     /// whose bind is not finished is judged by commits of the one that had its
-    /// slot), "hidden-moved-root" (another table's rows count as markers).
+    /// slot), "hidden-moved-root" (another table's rows count as markers),
+    /// "hidden-by-growth" (a commit that makes the file larger hides it),
+    /// "hidden-copied-schema" (the schema's number is taken from the file even
+    /// if a checkpoint copied a later page 1 into it).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -3505,23 +3508,44 @@ const OlderMarkers = struct {
     root: u32,
     txn: [max_members]u64 = @splat(0),
     schema: ?u32 = null,
+    /// Page 1 of the database file.
+    file: ?PageOne = null,
     /// Of the commit that is being read.
     marker: ?Marker = null,
     moved: bool = false,
 
+    const PageOne = struct {
+        /// No later version of the page has a lower one.
+        change: u32,
+        /// The schema's number, which only grows.
+        schema: u32,
+
+        const size = 44;
+
+        fn of(page: *const [size]u8) PageOne {
+            return .{ .change = std.mem.readInt(u32, page[24..28], .big), .schema = std.mem.readInt(u32, page[40..44], .big) };
+        }
+    };
+
     fn frame(older: *OlderMarkers, number: u32, page: []const u8) void {
         if (number == older.root) older.marker = pageMarker(page);
         if (number != 1) return;
-        const schema = std.mem.readInt(u32, page[40..44], .big);
-        if (older.schema != schema) older.moved = true;
-        older.schema = schema;
+        const one: PageOne = .of(page[0..PageOne.size]);
+        // The first page 1 in the WAL, which a commit also writes to make the
+        // file larger. Unless a checkpoint copied this version or a later one
+        // into the file, the file has the version before it.
+        if (older.schema == null and !fault.mutated("hidden-by-growth")) if (older.file) |file| {
+            if (file.change < one.change or fault.mutated("hidden-copied-schema")) older.schema = file.schema;
+        };
+        if (older.schema != one.schema) older.moved = true;
+        older.schema = one.schema;
     }
 
     fn commit(older: *OlderMarkers) void {
         // Dropping a table or VACUUM can move the marker table to a page that
         // had another table's rows, which can look like a marker. Both change
         // the schema's number. What it was before the first page 1 in the WAL
-        // is not known.
+        // is not known if a checkpoint copied that page (`frame`).
         if (older.moved and !fault.mutated("hidden-moved-root")) older.txn = @splat(0);
         if (older.marker) |marker| for (&older.txn, 0..) |*txn, i| {
             if (marker.mask & slotBit(i) != 0) txn.* = @max(txn.*, marker.txn);
@@ -9186,6 +9210,8 @@ pub const Conn = struct {
             const fd = os.open(wal, .{}) catch |err| if (err == error.NotFound) continue else return error.Io;
             defer os.close(fd);
             var older: OlderMarkers = .{ .root = markers[i].root };
+            var page: [OlderMarkers.PageOne.size]u8 = undefined;
+            if (try protect.readDatabaseFile(conn.paths[i], &page, 0) == .full) older.file = .of(&page);
             _ = try walTail(fd, Cuts.end(wal), null, 0, 0, &older);
             for (markers, older.txn, 0..) |marker, txn, j| {
                 if (judged & slotBit(j) == 0 or marker.txn >= txn) continue;
