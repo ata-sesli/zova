@@ -660,6 +660,41 @@ fn salvageElsewhere(main: [:0]const u8, copies: [:0]const u8, mutation: [:0]cons
     test_child.exit(0);
 }
 
+/// Salvage with a relative name for the copies. The current directory is
+/// another one when they are deleted. The set's stores have relative names
+/// too, so it stays the same until the set is closed.
+fn salvageThenMove(main: [:0]const u8, copies: [:0]const u8, elsewhere: [:0]const u8) !void {
+    var unchanged: zova.UnchangedSource = .{};
+    try unchanged.begin(main, copies);
+    try testing.expect(unchanged.files != null);
+    var db = try Database.openWithOptions(main, .{ .read_only = true });
+    try testing.expect(try unchanged.opened());
+    try testing.expectEqual(names.len, try walCount(copies));
+    try lost_commit.expectIn(&db, commits[0 .. commits.len - 1], all);
+    db.deinit();
+    try std.process.setCurrentPath(testing.io, elsewhere);
+    unchanged.end();
+    test_child.exit(7);
+}
+
+test "#938: salvage with a relative name for the copies" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var set: Set = undefined;
+    try set.init(&commits, false);
+    defer set.deinit();
+    // The usual open takes the last commit back.
+    testing.allocator.free(try set.damage(2, .cut));
+    try set.d.tmp.dir.createDirPath(testing.io, "elsewhere");
+    var before = try Snapshot.take(&set);
+    defer before.deinit();
+    const copies = try set.d.path("copies");
+    try testing.expect(!std.fs.path.isAbsolute(copies));
+    var child = try test_child.spawn(salvageThenMove, .{ set.main, copies, try copiesOf(&set, "elsewhere") }, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    try testing.expectError(error.FileNotFound, set.d.tmp.dir.access(testing.io, "copies", .{}));
+    try before.expectNow(&set);
+}
+
 /// Without the files that say who has the set open.
 fn removeLockFiles(set: *Set) !void {
     for ([_][]const u8{ "-cwal-gate", "-cwal-alive", "-cwal-lock", "-cwal-snap" }) |suffix| {

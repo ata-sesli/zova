@@ -154,7 +154,7 @@ fn beside(path: []const u8) ?Beside {
 }
 
 pub const PrivateFiles = struct {
-    /// The private directory.
+    /// The private directory. SQLite opens files in it: an absolute name.
     dir: [:0]u8,
     members: std.ArrayList(Member) = .empty,
     /// The private files that are only a name: the set's own file is read.
@@ -190,7 +190,7 @@ pub const PrivateFiles = struct {
     /// it on this thread until `deinit`. Its stores follow as the open names
     /// them. `dir` must not exist yet. `Busy` with `given_up` or `held`.
     pub fn init(files: *PrivateFiles, main: []const u8, dir: []const u8, busy_timeout_ms: u64) Error!void {
-        files.* = .{ .dir = allocator.dupeSentinel(u8, dir, 0) catch return error.Io, .patience = .init(busy_timeout_ms) };
+        files.* = .{ .dir = cwal.fullPath(dir) catch return error.Io, .patience = .init(busy_timeout_ms) };
         errdefer allocator.free(files.dir);
         try os.mkdirPrivate(files.dir);
         errdefer files.release();
