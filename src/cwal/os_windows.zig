@@ -394,6 +394,8 @@ fn whileBusy(comptime change: anytype, args: anytype) Error!void {
 /// directory (5.3 of notes/cwal-windows.md).
 pub fn rename(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     if (private_files.isDatabase(from) or private_files.isDatabase(to)) return error.Io;
+    try private_files.own(from);
+    try private_files.own(to);
     return whileBusy(renameOnce, .{ from, to });
 }
 
@@ -446,6 +448,7 @@ fn unlinkOnce(path: [*:0]const u8) Error!void {
 /// Give the file at `from` the second name `to`.
 pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
     if (private_files.isDatabase(from) or private_files.isDatabase(to)) return error.Io;
+    try private_files.own(from);
     var wide_from: WidePath = undefined;
     var wide_to: WidePath = undefined;
     return check(k32.CreateHardLinkW(try wide_to.set(to), try wide_from.set(from), null));
@@ -454,6 +457,11 @@ pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
 pub fn mkdir(path: [*:0]const u8) Error!void {
     var wide: WidePath = undefined;
     return check(k32.CreateDirectoryW(try wide.set(path), null));
+}
+
+/// Who can read the files in the new directory follows from the one it is in.
+pub fn mkdirPrivate(path: [*:0]const u8) Error!void {
+    return mkdir(path);
 }
 
 pub fn rmdir(path: [*:0]const u8) Error!void {

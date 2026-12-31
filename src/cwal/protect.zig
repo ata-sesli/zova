@@ -157,13 +157,14 @@ const DbFile = struct {
 pub const LockedFile = struct {
     file: DbFile,
 
-    /// `Busy` if a connection has it open.
-    pub fn open(path: []const u8) Error!LockedFile {
+    /// `InUse` if a connection has it open; `Busy` if one lets no other in, as
+    /// this does.
+    pub fn open(path: []const u8) (Error || error{InUse})!LockedFile {
         const file = try DbFile.open(path, true) orelse return error.Io;
         errdefer file.close();
-        for ([_]c_int{ c.SQLITE_LOCK_SHARED, c.SQLITE_LOCK_EXCLUSIVE }) |level| {
-            if (file.file().pMethods.*.xLock.?(file.file(), level) != c.SQLITE_OK) return error.Busy;
-        }
+        const lock = file.file().pMethods.*.xLock.?;
+        if (lock(file.file(), c.SQLITE_LOCK_SHARED) != c.SQLITE_OK) return error.Busy;
+        if (lock(file.file(), c.SQLITE_LOCK_EXCLUSIVE) != c.SQLITE_OK) return error.InUse;
         return .{ .file = file };
     }
 

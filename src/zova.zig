@@ -154,6 +154,8 @@ pub const UnchangedSource = struct {
     /// Before the first open of the set of `path`. `copies` names a directory
     /// that does not exist yet: `end` deletes it. Nothing happens for a set
     /// of which another program has a file open: that program repaired it.
+    /// If that one salvages the set too, or still repairs it, this waits for
+    /// it as an open does, and returns `Busy` if it takes too long.
     /// Nor for a replication standby: its open can apply what it received,
     /// which changes the database files. `CantOpen`, with a detail, if the
     /// files cannot be copied.
@@ -162,9 +164,10 @@ pub const UnchangedSource = struct {
         if (try cwal_set.hasStandbyDir(path)) return;
         self.files = @as(cwal_set.PrivateFiles, undefined);
         self.files.?.init(path, copies, (OpenOptions{}).busy_timeout_ms) catch |err| {
-            const failed = err != error.Busy;
+            const held = self.files.?.held;
             self.files = null;
-            if (failed) return refuseCopies(copies);
+            if (err != error.Busy) return refuseCopies(copies);
+            if (held) return error.Busy;
         };
     }
 
@@ -174,6 +177,7 @@ pub const UnchangedSource = struct {
     pub fn opened(self: *UnchangedSource) Error!bool {
         const files = if (self.files) |*files| files else return true;
         if (files.copy_failed) return refuseCopies(files.dir);
+        if (files.held) return error.Busy;
         files.opening = false;
         return !files.given_up;
     }

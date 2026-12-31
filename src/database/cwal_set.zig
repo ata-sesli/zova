@@ -2939,6 +2939,7 @@ pub fn takenStore(path: []const u8, binding: []const u8) Error!bool {
 pub const PrivateFiles = if (available) cwal.private_files.PrivateFiles else struct {
     dir: [:0]u8,
     given_up: bool,
+    held: bool,
     copy_failed: bool,
     opening: bool,
 
