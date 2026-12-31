@@ -1443,9 +1443,14 @@ const Wrong = struct {
         }.wrong;
     }
 
+    /// While a slow machine lets the others commit only seldom, all changes
+    /// can get through without the rule too: try again until one does not.
     fn starved() !bool {
-        const done, const busy = try besideOthers();
-        return done < 10 or busy != 0;
+        for (0..5) |_| {
+            const done, const busy = try besideOthers();
+            if (done < 10 or busy != 0) return true;
+        }
+        return false;
     }
 
     /// How many commits get through depends on the machine. With the rule there
