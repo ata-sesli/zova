@@ -3501,12 +3501,14 @@ test "#631 mutation live-leaving-passed: a torn unbind hides the older copy unti
     if (!cwal_set.available) return error.SkipZigTest;
     // Each of three rules is enough alone: the pass that ends after the torn
     // unbind, that a store which main no longer lists is no member (#895), and
-    // that nothing is cut before the whole set is checked (#930).
+    // that nothing is cut before the whole set is checked (#930). The copy also
+    // lacks a commit that others have, which the rule of #937 would refuse it
+    // for (`hidden-lack`).
     const three = [_][]const u8{ "live-leaving-passed", "unlisted-counted", "cut-each-pass" };
     inline for (0..three.len) |rule| {
-        _ = try olderAfterUnbind(false, three[(rule + 1) % 3] ++ "," ++ three[(rule + 2) % 3]);
+        _ = try olderAfterUnbind(false, three[(rule + 1) % 3] ++ "," ++ three[(rule + 2) % 3] ++ ",hidden-lack");
     }
-    if (olderAfterUnbind(false, three[0] ++ "," ++ three[1] ++ "," ++ three[2])) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
+    if (olderAfterUnbind(false, three[0] ++ "," ++ three[1] ++ "," ++ three[2] ++ ",hidden-lack")) |_| return error.NothingLost else |err| std.debug.print("#631 live-leaving-passed: {t}\n", .{err});
 }
 
 /// The older copy is accepted after an open without the store.

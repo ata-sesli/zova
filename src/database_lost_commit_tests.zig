@@ -186,6 +186,17 @@ const refused = [_]Case{
 /// Index in `refused` of the first case without a later commit.
 const only_missing = 6;
 
+/// Every file that has the missing commit has a later one, and none of those
+/// names the damaged file: only the older commits in the WALs show it.
+const hidden = [_]Case{
+    .{ .masks = &.{ all, all, m | a | b }, .file = 3, .how = .deleted },
+    .{ .masks = &.{ all, all, m | a | b }, .file = 3, .how = .cut },
+    .{ .masks = &.{ all, all, a | b | c }, .file = 0, .how = .deleted },
+    .{ .masks = &.{ all, all, a | b | c }, .file = 0, .how = .cut },
+    // Only one WAL still names it, under several later commits.
+    .{ .masks = &.{ all, b | c, a | b, m | a, m | b }, .file = 3, .how = .cut },
+};
+
 fn expectRefused(set: *Set, case: Case) !void {
     const before = try set.readAll();
     defer freeAll(before);
@@ -208,7 +219,7 @@ fn expectRefused(set: *Set, case: Case) !void {
 
 test "#937: a set whose file lacks a finished commit is refused, unchanged, and opens with the WAL back" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for (refused, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
+    for (refused ++ hidden, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
         errdefer std.debug.print("case {d}, replicated {}\n", .{ i, replicated });
         var set: Set = undefined;
         try set.init(case.masks, replicated);
@@ -223,7 +234,7 @@ test "#937: a set whose file lacks a finished commit is refused, unchanged, and 
 
 test "#937: what the refusal advises keeps every commit of the other files" {
     if (!cwal_set.available) return error.SkipZigTest;
-    for (refused, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
+    for (refused ++ hidden, 0..) |case, i| for ([_]bool{ false, true }) |replicated| {
         errdefer std.debug.print("case {d}, replicated {}\n", .{ i, replicated });
         var set: Set = undefined;
         try set.init(case.masks, replicated);
@@ -278,13 +289,28 @@ test "#937 mutation finished-undone: an open takes finished commits from files t
     try set.init(case.masks, false);
     defer set.deinit();
     gpa.free(try set.damage(case.file, case.how));
-    setMutation("finished-undone,dropped-twice");
+    setMutation("finished-undone,dropped-twice,hidden-lack");
     defer setMutation("");
     var db = try membership.openWaiting(set.main);
     defer db.deinit();
     // Half of commit 2, and nothing says so.
     try expectIn(&db, &.{ m | b, b, m | b }, m | b);
     try testing.expect(std.meta.isError(expectIn(&db, case.masks, a)));
+}
+
+test "#937 mutation hidden-lack: a later commit hides that a file lost one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = hidden[0];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try set.damage(case.file, case.how));
+    setMutation("hidden-lack");
+    defer setMutation("");
+    var db = try membership.openWaiting(set.main);
+    defer db.deinit();
+    try expectIn(&db, case.masks, m | a | b);
+    try testing.expect(std.meta.isError(expectIn(&db, case.masks, c)));
 }
 
 test "#937 mutation dropped-twice: an open takes back two finished commits" {
@@ -311,4 +337,112 @@ test "#937 mutation lacking-unnamed: the refusal does not name the file" {
         try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
         try testing.expect(zova.takeErrorDetail(error.CommitSetNeedsRepair) == null);
     }
+}
+
+/// Child: a store is unbound and bound again at once, so that it gets the slot
+/// of a store that a commit in another one's WAL still names. It dies when
+/// main has the note of the bind, or once the bind is whole.
+fn rebindDie(main: [:0]const u8, store: [:0]const u8, whole: bool) !void {
+    var db = try membership.openWaiting(main);
+    try write(&db, all, 1);
+    try db.unbindNamedStore(.vector, "c");
+    if (!whole) cwal.test_delay.point_hook = dieAtNote;
+    try db.bindNamedStore(.vector, "c", store);
+    test_child.exit(8);
+}
+
+fn dieAtNote(point: []const u8) void {
+    if (std.mem.eql(u8, point, "bind-pending")) test_child.exit(7);
+}
+
+fn rebound(whole: bool) !void {
+    var set: Set = undefined;
+    try set.init("", false);
+    defer set.deinit();
+    const store = try set.d.path(names[3]);
+    var child = try test_child.spawn(rebindDie, .{ set.main, store, whole }, .{});
+    try testing.expectEqual(test_child.Result{ .exited = if (whole) 8 else 7 }, try child.wait());
+    var db = try membership.openWaiting(set.main);
+    defer db.deinit();
+    try expectIn(&db, &.{all}, if (whole) all else m | a | b);
+}
+
+test "#937: a store that is bound in the slot of another one lacks none of that one's commits" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |whole| try rebound(whole);
+}
+
+test "#937 mutation hidden-pending-judged: a dead bind makes a whole set refused" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("hidden-pending-judged");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, rebound(false));
+}
+
+/// Child: `a` gets rows in a table that look like the marker of commit 5000 in
+/// every file, and then the marker table gets that table's page.
+fn moveMarkerDie(main: [:0]const u8) !void {
+    var db = try membership.openWaiting(main);
+    try db.exec("insert into vector_store.like_marker values (0, 5000, 15)");
+    try db.exec("drop table vector_store.like_outcome");
+    try db.exec("drop table vector_store.like_marker");
+    // Main's marker is older than the other two.
+    try write(&db, m | a | b, 1);
+    try write(&db, a | b, 2);
+    test_child.exit(7);
+}
+
+fn movedMarker() !void {
+    var set: Set = undefined;
+    set.d = membership.Dir.init();
+    defer set.d.deinit();
+    set.main = try set.d.path(names[0]);
+    set.replicated = false;
+    const store = try set.d.path(names[1]);
+    try zova.createVectorStore(store);
+    {
+        // Before the bind, which makes the marker table.
+        var plain = try @import("sqlite.zig").Database.open(store);
+        defer plain.deinit();
+        try plain.exec("create table x(v); create table like_marker(k integer primary key, a, b); create table like_outcome(v)");
+    }
+    {
+        var db = try Database.create(set.main);
+        defer db.deinit();
+        try db.bindVectorStore(store);
+        const other = try set.d.path(names[2]);
+        try zova.createVectorStore(other);
+        try db.bindNamedStore(.vector, "b", other);
+        try db.exec("create table x(v); create table vector_store_b.x(v)");
+    }
+    const before = try markerRoot(store);
+    var child = try test_child.spawn(moveMarkerDie, .{set.main}, .{});
+    try testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+    {
+        var db = try membership.openWaiting(set.main);
+        defer db.deinit();
+        try expectIn(&db, &.{ m | a | b, a | b }, m | a | b);
+    }
+    try testing.expect(try markerRoot(store) < before);
+}
+
+fn markerRoot(store: [:0]const u8) !i64 {
+    var db = try @import("sqlite.zig").Database.open(store);
+    defer db.deinit();
+    var stmt = try db.prepare("select rootpage from sqlite_schema where name = '" ++ cwal.marker_table ++ "'");
+    defer stmt.deinit();
+    try testing.expectEqual(.row, try stmt.step());
+    return stmt.columnInt64(0);
+}
+
+test "#937: rows that look like a marker, on the page that the marker table has now, name no commit" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try movedMarker();
+}
+
+test "#937 mutation hidden-moved-root: they do" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("hidden-moved-root");
+    defer setMutation("");
+    try testing.expectError(error.CommitSetNeedsRepair, movedMarker());
 }

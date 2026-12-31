@@ -453,6 +453,10 @@ pub const fault = struct {
     /// "lost-accepted-early" (a refused one has ended the history for a store
     /// that it accepts as changed),
     /// "lost-released-early" (one gets in between a refusal and the close).
+    /// A commit that a member lacks under a later one without it (#937):
+    /// "hidden-lack" (nothing looks for it), "hidden-pending-judged" (a store
+    /// whose bind is not finished is judged by commits of the one that had its
+    /// slot), "hidden-moved-root" (another table's rows count as markers).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -3352,8 +3356,8 @@ const WalTail = struct {
 /// The valid commits of the WAL behind `fd` past the header `saved` that a
 /// dead commit's window saved, or all of them without one. If the WAL was
 /// restarted since `saved`, they start at its first frame. `limit`: as for
-/// `walScan`.
-fn walTail(fd: c_int, limit: i64, saved: ?*const [48]u8, num: u64, mask: u32) Error!WalTail {
+/// `walScan`. Adds the marker of each of them to `older`.
+fn walTail(fd: c_int, limit: i64, saved: ?*const [48]u8, num: u64, mask: u32, older: ?*OlderMarkers) Error!WalTail {
     var tail: WalTail = .{};
     var header: [wal_header_size]u8 = undefined;
     const got = os.pread(fd, &header, header.len, 0);
@@ -3393,8 +3397,13 @@ fn walTail(fd: c_int, limit: i64, saved: ?*const [48]u8, num: u64, mask: u32) Er
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
-        if (markerPage(frame[wal_frame_header_size..], num, mask)) marked = true;
+        const page = frame[wal_frame_header_size..];
+        if (pageMarker(page)) |marker| {
+            if (marker.txn == num and marker.mask == mask) marked = true;
+        }
+        if (older) |o| o.frame(std.mem.readInt(u32, frame[0..4], .big), page);
         if (std.mem.readInt(u32, frame[4..8], .big) == 0) continue;
+        if (older) |o| o.commit();
         if (marked) {
             if (tail.commits == 0) tail.own = true;
             if (tail.marked == null) tail.marked = start;
@@ -3406,27 +3415,59 @@ fn walTail(fd: c_int, limit: i64, saved: ?*const [48]u8, num: u64, mask: u32) Er
     return tail;
 }
 
-/// Whether `page` is the marker table with commit `num` of the members
-/// `mask` in its row k = 0. Main's has a second row, k = 1
-/// (`Conn.createMarkers` in cwal_set.zig), so the table is always one leaf.
-/// Read from the image, not through the schema: a connection outside the
-/// protocol may have changed that, and dropping a table can move another
-/// one's root page (auto_vacuum).
-fn markerPage(page: []const u8, num: u64, mask: u32) bool {
+/// The newest commit in a WAL that names each member, from the markers of all
+/// its commits.
+const OlderMarkers = struct {
+    /// The marker table's root page now.
+    root: u32,
+    txn: [max_members]u64 = @splat(0),
+    schema: ?u32 = null,
+    /// Of the commit that is being read.
+    marker: ?Marker = null,
+    moved: bool = false,
+
+    fn frame(older: *OlderMarkers, number: u32, page: []const u8) void {
+        if (number == older.root) older.marker = pageMarker(page);
+        if (number != 1) return;
+        const schema = std.mem.readInt(u32, page[40..44], .big);
+        if (older.schema != schema) older.moved = true;
+        older.schema = schema;
+    }
+
+    fn commit(older: *OlderMarkers) void {
+        // Dropping a table or VACUUM can move the marker table to a page that
+        // had another table's rows, which can look like a marker. Both change
+        // the schema's number. What it was before the first page 1 in the WAL
+        // is not known.
+        if (older.moved and !fault.mutated("hidden-moved-root")) older.txn = @splat(0);
+        if (older.marker) |marker| for (&older.txn, 0..) |*txn, i| {
+            if (marker.mask & slotBit(i) != 0) txn.* = @max(txn.*, marker.txn);
+        };
+        older.marker = null;
+        older.moved = false;
+    }
+};
+
+/// The row k = 0 of the marker table, if `page` is that table. Main's has a
+/// second row, k = 1 (`Conn.createMarkers` in cwal_set.zig), so the table is
+/// always one leaf. Read from the image, not through the schema: a connection
+/// outside the protocol may have changed that, and dropping a table can move
+/// another one's root page (auto_vacuum).
+fn pageMarker(page: []const u8) ?Marker {
     const cells = std.mem.readInt(u16, page[3..5], .big);
-    if (page[0] != 0x0d or cells == 0 or cells > 2) return false;
+    if (page[0] != 0x0d or cells == 0 or cells > 2) return null;
     // The cells are in key order.
     const at: usize = std.mem.readInt(u16, page[8..10], .big);
     // Payload size, rowid 0, then a record header of 4 bytes: k is the
     // rowid, stored as NULL, and the types of txn and mask.
-    if (at < 10 or at + 6 > page.len) return false;
+    if (at < 10 or at + 6 > page.len) return null;
     const cell = page[at..];
-    if (cell[0] < 4 or cell[0] > 4 + 16 or cell[1] != 0 or cell[2] != 4 or cell[3] != 0) return false;
-    if (2 + @as(usize, cell[0]) > cell.len) return false;
+    if (cell[0] < 4 or cell[0] > 4 + 16 or cell[1] != 0 or cell[2] != 4 or cell[3] != 0) return null;
+    if (2 + @as(usize, cell[0]) > cell.len) return null;
     var body = cell[6 .. 2 + @as(usize, cell[0])];
-    const txn = recordInt(cell[4], &body) orelse return false;
-    const members = recordInt(cell[5], &body) orelse return false;
-    return @as(u64, @bitCast(txn)) == num and members == mask;
+    const txn = recordInt(cell[4], &body) orelse return null;
+    const members = recordInt(cell[5], &body) orelse return null;
+    return .{ .txn = @bitCast(txn), .mask = std.math.cast(u32, members) orelse return null };
 }
 
 /// The integer of SQLite serial type `kind` at the start of `body`, which
@@ -5891,7 +5932,7 @@ pub const Conn = struct {
         const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
         const fd = os.open(wal, .{}) catch |err| return if (err == error.NotFound) .{} else error.Io;
         defer os.close(fd);
-        return walTail(fd, whole_wal, saved, num, mask);
+        return walTail(fd, whole_wal, saved, num, mask, null);
     }
 
     fn releaseGate(conn: *Conn) void {
@@ -8897,8 +8938,8 @@ pub const Conn = struct {
             // A dead or failed commit keeps its members until it is cut, and
             // each commit is synced in all of them before the next can begin
             // there. So a later one that stays, in any member, shows that this
-            // one was finished: the member that lacks it lost it (#937). Not
-            // seen: a commit that is no member's newest one.
+            // one was finished: the member that lacks it lost it (#937). A
+            // commit that is no member's newest one: `requireOlder`.
             if (torn and cuts.finished == 0 and !fault.mutated("finished-undone")) for (0..max_members) |i| {
                 if (needed & ~(if (fault.mutated("dropped-proves")) 0 else dropped) & slotBit(i) == 0 or markers[i].txn <= n) continue;
                 cuts.finished = n;
@@ -8940,7 +8981,7 @@ pub const Conn = struct {
                     // one: that one is not the last, and dropping it would
                     // delete the other. One that writes every page (VACUUM)
                     // writes the marker's root page too, with its number.
-                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask)).marked != last.start) {
+                    if (!fault.mutated("foreign-closed-ok") and (try walTail(fds[i], Cuts.end(wal), null, n, mask, null)).marked != last.start) {
                         if (lacks_at) |at| conn.nameLacking(conn.paths[at]);
                         return conn.refuseRecovery("a commit from outside the protocol follows the torn one", n);
                     }
@@ -9006,6 +9047,7 @@ pub const Conn = struct {
             if (cuts.lacks.take()) |path| conn.nameLacking(path);
             return conn.refuseRecovery("a member lacks a finished commit", cuts.finished);
         }
+        if (!next) try conn.requireOlder(members, lost, &markers, &owners);
         try conn.cutAll(cuts, if (owning) &owners else null);
         return next;
     }
@@ -9029,6 +9071,44 @@ pub const Conn = struct {
         const current = conn.current orelse return;
         const check = current.stores orelse return;
         if (!check(current.context, conn, owners)) return error.Io;
+    }
+
+    /// Refuse a set in which a member lacks a commit that is no member's
+    /// newest one: each member that has it also has a later one without the
+    /// member that lacks it (#937). The numbers in a file only grow, and a
+    /// commit under another one was finished, so its members had it or a later
+    /// one. Only the WALs still have the older commits: once they are copied
+    /// into the database files, nothing shows the loss.
+    ///
+    /// Not judged: a store whose bind is not finished, because its slot may
+    /// have been another store's; one that another set took or that is being
+    /// removed; one that main does not list; and a standby, whose markers are
+    /// the source's.
+    fn requireOlder(conn: *Conn, members: u32, lost: u32, markers: *const [max_members]Marker, owners: *const [max_members]?*c.sqlite3) Error!void {
+        if (conn.replica or fault.mutated("hidden-lack")) return;
+        const unfinished = if (fault.mutated("hidden-pending-judged")) 0 else conn.pending;
+        const judged = members & ~unfinished & ~conn.taken & ~lost;
+        for (0..max_members) |i| {
+            if (members & slotBit(i) == 0) continue;
+            // No commit in it is newer than its marker.
+            const behind = for (markers, 0..) |marker, j| {
+                if (judged & slotBit(j) != 0 and marker.txn < markers[i].txn) break true;
+            } else false;
+            if (!behind) continue;
+            var buf: [1100]u8 = undefined;
+            const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
+            const fd = os.open(wal, .{}) catch |err| if (err == error.NotFound) continue else return error.Io;
+            defer os.close(fd);
+            var older: OlderMarkers = .{ .root = markers[i].root };
+            _ = try walTail(fd, Cuts.end(wal), null, 0, 0, &older);
+            for (markers, older.txn, 0..) |marker, txn, j| {
+                if (judged & slotBit(j) == 0 or marker.txn >= txn) continue;
+                // Refuses a file that is not the bound store, which knows more.
+                try conn.requireBound(members, markers, owners);
+                conn.nameLacking(conn.paths[j]);
+                return conn.refuseRecovery("a member lacks an older commit", txn);
+            }
+        }
     }
 
     /// Drop the commits of `cuts`, in the order in which they were found, so

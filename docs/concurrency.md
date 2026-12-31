@@ -810,7 +810,9 @@ cases:
   as if the crash had interrupted it, and Zova removes it from the other files
   too.
 - **Every other file of the missing commits has a later one without the damaged
-  file.** The other files then keep their part of the missing commits.
+  file, and the missing commits are no longer in a `-wal` file,** because they
+  were copied into the database files. The other files then keep their part of
+  the missing commits.
 - **The missing commits had changed only the damaged file.** No other file knows
   about them.
 
