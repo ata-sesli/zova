@@ -813,6 +813,9 @@ cases:
   file.** The other files then keep their part of the missing commits.
 - **The missing commits had changed only the damaged file.** No other file knows
   about them.
+- **After a power loss: a later, interrupted commit without the damaged file had
+  reached another file, but not the main one.** Zova then removes the missing
+  commit from the other files too.
 
 So keep the `-wal` files together with their databases, and do not delete or
 replace one by hand.

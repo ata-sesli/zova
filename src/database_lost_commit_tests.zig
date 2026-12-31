@@ -102,6 +102,15 @@ pub const Set = struct {
         try set.d.tmp.dir.writeFile(io, .{ .sub_path = try set.walName(&buf, file), .data = bytes });
     }
 
+    /// The file and what belongs to it, as the refusal advises.
+    fn moveAway(set: *Set, file: usize) !void {
+        for ([_][]const u8{ "", "-wal", "-zwal", "-cwal-own" }) |suffix| {
+            var from: [32]u8 = undefined;
+            var to: [32]u8 = undefined;
+            set.d.tmp.dir.rename(try std.fmt.bufPrint(&from, "{s}{s}", .{ names[file], suffix }), set.d.tmp.dir, try std.fmt.bufPrint(&to, "away{s}", .{suffix}), io) catch |err| if (err != error.FileNotFound) return err;
+        }
+    }
+
     /// Every file that holds data. Free with `freeAll`.
     pub fn readAll(set: *Set) ![2 * names.len]?[]u8 {
         var files: [2 * names.len]?[]u8 = @splat(null);
@@ -236,11 +245,7 @@ test "#937: what the refusal advises keeps every commit of the other files" {
             try expectIn(&db, case.masks, others);
         }
         if (case.file == 0) continue;
-        for ([_][]const u8{ "", "-wal", "-zwal", "-cwal-own" }) |suffix| {
-            var from: [32]u8 = undefined;
-            var to: [32]u8 = undefined;
-            set.d.tmp.dir.rename(try std.fmt.bufPrint(&from, "{s}{s}", .{ names[case.file], suffix }), set.d.tmp.dir, try std.fmt.bufPrint(&to, "away{s}", .{suffix}), io) catch |err| if (err != error.FileNotFound) return err;
-        }
+        try set.moveAway(case.file);
         var result = try Database.dropLostStores(gpa, set.main, &.{.{ .kind = .vector, .name = "c" }}, .{ .confirm_data_loss = true });
         result.deinit(gpa);
         var db = try membership.openWaiting(set.main);
@@ -269,6 +274,117 @@ test "#937: a commit that a crash can have interrupted is taken back in every fi
         gpa.free(try set.damage(kept.case.file, kept.case.how));
         try set.expectCommits(kept.left);
     }
+}
+
+/// The last commit of `masks` died after it reached main, and before it
+/// reached `behind`. It does not name `file`, which then lost the one before.
+const Under = struct {
+    masks: []const u8,
+    behind: []const usize,
+    file: usize,
+
+    fn damage(case: Under, set: *Set, how: Damage) ![]u8 {
+        for (case.behind) |file| gpa.free(try set.damage(file, .cut));
+        return set.damage(case.file, how);
+    }
+};
+
+const under = [_]Under{
+    .{ .masks = &.{ all, m | a, m | b }, .behind = &.{2}, .file = 1 },
+    .{ .masks = &.{ all, m | a | b, m | b }, .behind = &.{2}, .file = 1 },
+    .{ .masks = &.{ all, all, m | b | c }, .behind = &.{3}, .file = 1 },
+    .{ .masks = &.{ all, all, m | b | c }, .behind = &.{ 2, 3 }, .file = 1 },
+};
+
+test "#937: an interrupted commit over a finished one that a file lacks: refused, and only the interrupted one is taken back" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (under, 0..) |case, i| for ([_]Damage{ .deleted, .cut }) |how| for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("case {d}, {t}, replicated {}\n", .{ i, how, replicated });
+        const left = [_]u8{ case.masks[0], case.masks[1] };
+        var set: Set = undefined;
+        try set.init(case.masks, replicated);
+        defer set.deinit();
+        const wal = try case.damage(&set, how);
+        defer gpa.free(wal);
+        try expectRefused(&set, .{ .masks = case.masks, .file = case.file, .how = how });
+        if (how == .cut) {
+            try set.restore(case.file, wal);
+            try set.expectCommits(&left);
+            continue;
+        }
+        // Without the file, the finished commit stays in the others.
+        try set.moveAway(case.file);
+        var result = try Database.dropLostStores(gpa, set.main, &.{.{ .kind = .vector }}, .{ .confirm_data_loss = true });
+        result.deinit(gpa);
+        var db = try membership.openWaiting(set.main);
+        defer db.deinit();
+        try expectIn(&db, &left, all & ~(@as(usize, 1) << @intCast(case.file)));
+    };
+}
+
+test "#937 mutation listed-unasked: an open takes back a finished commit under an interrupted one" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const case = under[0];
+    var set: Set = undefined;
+    try set.init(case.masks, false);
+    defer set.deinit();
+    gpa.free(try case.damage(&set, .cut));
+    setMutation("listed-unasked");
+    defer setMutation("");
+    try set.expectCommits(case.masks[0..1]);
+}
+
+/// Child: the interrupted commit of `under[0]`, killed at step `n` of it.
+fn dieInLast(main: [:0]const u8, n: u32) !void {
+    var db = try membership.openWaiting(main);
+    try write(&db, all, 1);
+    try write(&db, m | a, 2);
+    steps_left = n;
+    cwal.test_delay.point_hook = dieAtStep;
+    try write(&db, m | b, 3);
+    cwal.test_delay.point_hook = null;
+    test_child.exit(7);
+}
+
+var steps_left: u32 = 0;
+
+fn dieAtStep(_: []const u8) void {
+    steps_left -|= 1;
+    if (steps_left == 0) test_child.exit(9);
+}
+
+fn hasLast(set: *Set, file: usize) !bool {
+    var db = try zova.openSqliteReadOnly(try set.d.path(names[file]));
+    defer db.deinit();
+    var stmt = try db.prepare("select count(*) from x where v = 3");
+    defer stmt.deinit();
+    try testing.expectEqual(.row, try stmt.step());
+    return stmt.columnInt64(0) == 1;
+}
+
+test "#937: a finished commit under one that was killed at any step, and a file without its WAL" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var half: u32 = 0;
+    for (1..200) |n| {
+        errdefer std.debug.print("killed at step {d}\n", .{n});
+        var set: Set = undefined;
+        try set.init(&.{}, false);
+        defer set.deinit();
+        var child = try test_child.spawn(dieInLast, .{ set.main, @as(u32, @intCast(n)) }, .{});
+        const end = try child.wait();
+        if (std.meta.eql(end, .{ .exited = 7 })) break;
+        try testing.expectEqual(test_child.Result{ .exited = 9 }, end);
+        const in_main = try hasLast(&set, 0);
+        const in_b = try hasLast(&set, 2);
+        const wal = try set.damage(1, .cut);
+        defer gpa.free(wal);
+        if (!in_main or in_b) continue;
+        half += 1;
+        try testing.expectError(error.CommitSetNeedsRepair, Database.open(set.main));
+        try set.restore(1, wal);
+        try set.expectCommits(&.{ all, m | a });
+    } else return error.TestUnexpectedResult;
+    try testing.expect(half > 0);
 }
 
 test "#937 mutation finished-undone: an open takes finished commits from files that are whole" {

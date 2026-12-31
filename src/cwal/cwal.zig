@@ -2007,6 +2007,8 @@ const Cuts = struct {
         /// The number of the dropped commit, and its members by slot.
         txn: u64,
         mask: u32,
+        /// The members of the set in the pass that dropped it.
+        listed: u32,
         /// Both files as they were when the pass checked them.
         file_stamp: FileStamp,
         wal_stamp: FileStamp,
@@ -2021,7 +2023,7 @@ const Cuts = struct {
     };
 
     /// Takes `fd`, the WAL of the member at `path`, unless it fails.
-    fn add(cuts: *Cuts, path: []const u8, fd: c_int, keep: i64, marker: Marker) Error!void {
+    fn add(cuts: *Cuts, path: []const u8, fd: c_int, keep: i64, marker: Marker, listed: u32) Error!void {
         const allocator = std.heap.c_allocator;
         var buf: [1100]u8 = undefined;
         const wal = allocator.dupeSentinel(u8, memberWalPath(&buf, path) catch return error.Io, 0) catch return error.Io;
@@ -2038,19 +2040,20 @@ const Cuts = struct {
             .keep = keep,
             .txn = marker.txn,
             .mask = marker.mask,
+            .listed = listed,
             .file_stamp = os.fileStamp(file.ptr) orelse return error.Io,
             .wal_stamp = os.fileStamp(wal.ptr) orelse return error.Io,
         }) catch return error.Io;
     }
 
-    /// The members of the commit that a pass before dropped from the member at
-    /// `path`: the one over its newest commit now.
-    fn above(cuts: *const Cuts, path: []const u8) ?u32 {
-        var mask: ?u32 = null;
-        for (cuts.list.items) |cut| {
-            if (std.mem.eql(u8, cut.path, path)) mask = cut.mask;
+    /// The commit that a pass before dropped from the member at `path`: the
+    /// one over its newest commit now.
+    fn above(cuts: *const Cuts, path: []const u8) ?*const Cut {
+        var last: ?*const Cut = null;
+        for (cuts.list.items) |*cut| {
+            if (std.mem.eql(u8, cut.path, path)) last = cut;
         }
-        return mask;
+        return last;
     }
 
     /// Whether a pass before dropped commit `txn` from the member at `path`.
@@ -8984,11 +8987,14 @@ pub const Conn = struct {
             // Neither does a crash leave two interrupted commits in one
             // member, one over the other. Only a removal of lost stores can
             // commit over one: it takes the store that lacks the commit out of
-            // main's list, and does not name it.
+            // main's list, and does not name it. If main had the upper one and
+            // still listed that store, it was no removal. If main lost it,
+            // nothing tells.
             if (torn and cuts.finished == 0 and !fault.mutated("dropped-twice")) for (0..max_members) |i| {
                 if (holders & slotBit(i) == 0) continue;
                 const above = cuts.above(conn.paths[i]) orelse continue;
-                if (above & 1 != 0 and mask & ~holders & ~above != 0 and !fault.mutated("removal-proves")) continue;
+                const stays = if (cuts.has(conn.paths[0], above.txn) and !fault.mutated("listed-unasked")) above.listed else 0;
+                if (above.mask & 1 != 0 and mask & ~holders & ~above.mask & ~stays != 0 and !fault.mutated("removal-proves")) continue;
                 cuts.finished = n;
                 if (lacks_at) |at| cuts.lacks.set(conn.paths[at]);
             };
@@ -9069,7 +9075,7 @@ pub const Conn = struct {
         const only_under_main = fds[0] < 0 and fault.mutated("recovered-under-main-only");
         for (&fds, 0..) |*fd, i| {
             if (fd.* < 0) continue;
-            try cuts.add(conn.paths[i], fd.*, keep[i], markers[i]);
+            try cuts.add(conn.paths[i], fd.*, keep[i], markers[i], members);
             fd.* = -1;
         }
         const next = again and !only_under_main and !fault.mutated("recovered-once") and !fault.mutated("single-newest-recovery");
