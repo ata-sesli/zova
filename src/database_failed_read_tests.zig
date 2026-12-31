@@ -55,6 +55,19 @@ pub fn install() !void {
     installed = true;
 }
 
+/// SQLite's allocation number `at` from now on fails, and no other.
+pub fn failAllocation(at: usize) void {
+    mem_seen = 0;
+    mem_at = at;
+    mem_on = true;
+}
+
+/// Ends that. Returns how many allocations there were.
+pub fn endFailure() usize {
+    mem_on = false;
+    return mem_seen;
+}
+
 /// Child: commits a row in main and in the store, and dies with the set open.
 fn commitAndDie(main: [:0]const u8) !void {
     var db = try Database.open(main);

@@ -1303,6 +1303,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
     // SQLite calls `destroyCoordinator` if this fails, too.
     try db.setCoordinator(coordinator, destroyCoordinator);
     conn.on_rollback = sqlite.rolledBackInStep;
+    conn.lost_part = sqlite.lostPartInStep;
     try reconcileOpen(conn);
     return conn;
 }

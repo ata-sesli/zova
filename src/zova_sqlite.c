@@ -923,6 +923,39 @@ int zova_failed_keeping(sqlite3_stmt *pStmt){
       && p->errorAction==OE_Fail;
 }
 
+/* 1 if `pStmt`, which is being stepped, has an error of its own. SQLite sets
+** that before it rolls back for the statement: for its error, for ON CONFLICT
+** ROLLBACK and RAISE(ROLLBACK), and for a refused commit. S2: Vdbe.rc. */
+int zova_has_failed(sqlite3_stmt *pStmt){
+  return ((Vdbe*)pStmt)->rc!=SQLITE_OK;
+}
+
+/* A write went on after everything was rolled back under it (#883). What it
+** then gave to an FTS5 table is in the table's memory: FTS5 was told of the
+** rollback before, and SQLite does not tell it again. The next insert of this
+** connection would save the terms of rows that are not there. S4 item 36. */
+void zova_drop_index_terms(sqlite3 *db){
+#ifdef SQLITE_ENABLE_FTS5
+  int i;
+  sqlite3_mutex_enter(db->mutex);
+  sqlite3BtreeEnterAll(db);
+  for(i=0; i<db->nDb; i++){
+    HashElem *k;
+    /* S2: sqlite3.aDb, nDb; Schema.tblHash; struct Hash, VTable, Module. */
+    if( db->aDb[i].pSchema==0 ) continue;
+    for(k=sqliteHashFirst(&db->aDb[i].pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = (Table*)sqliteHashData(k);
+      VTable *pVtab = IsVirtual(pTab) ? sqlite3GetVTable(db, pTab) : 0;
+      if( pVtab && pVtab->pMod->pModule->xRollback==fts5RollbackMethod ) fts5RollbackMethod(pVtab->pVtab);
+    }
+  }
+  sqlite3BtreeLeaveAll(db);
+  sqlite3_mutex_leave(db->mutex);
+#else
+  (void)db;
+#endif
+}
+
 /* Everything was rolled back while a write waits for a function that it calls
 ** (#859). None of its rows may be saved then, also none that it would still
 ** write, so it is stopped: it fails where it next opens a table or uses a

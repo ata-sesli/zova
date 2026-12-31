@@ -827,6 +827,12 @@ begins and keeps it until the transaction ends:
     row. If it fails from then on, for example because memory or disk space
     runs out, it can't be undone alone: the whole transaction goes, also one
     that a `BEGIN` started while the write was open.
+  - A read that fails inside a write, as in an `INSERT` into an R*Tree table,
+    can take the transaction with it while the write itself goes on. None of the
+    write's rows are saved then. It fails with `Conflict`, or with an error of
+    its own if it has one, such as `Constraint`; either way everything after it
+    fails with `Conflict` until you roll back. Outside a transaction only that
+    write is lost, and each write that is open beside it.
   - `rollback()` works even while an interrupt is pending, and when it reports
     success no transaction is open. Called by an SQL function while the
     statement that calls it is running, it fails with `Misuse`.

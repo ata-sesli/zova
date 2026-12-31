@@ -112,6 +112,10 @@ test "database_prepared_schema_tests suite" {
     _ = @import("database_prepared_schema_tests.zig");
 }
 
+test "database_lost_part_tests suite" {
+    _ = @import("database_lost_part_tests.zig");
+}
+
 test "database_prepare_open_query_tests suite" {
     _ = @import("database_prepare_open_query_tests.zig");
 }

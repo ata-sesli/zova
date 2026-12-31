@@ -578,6 +578,8 @@ extern fn zova_writes_lost(db: *c.sqlite3) void;
 extern fn zova_stop_writes(db: *c.sqlite3) void;
 extern fn zova_is_writing(db: *c.sqlite3) c_int;
 extern fn zova_failed_keeping(statement: *c.sqlite3_stmt) c_int;
+extern fn zova_has_failed(statement: *c.sqlite3_stmt) c_int;
+extern fn zova_drop_index_terms(db: *c.sqlite3) void;
 
 /// Ends a read that no statement or transaction needs (`zova_sqlite.c`).
 extern fn zova_end_reads(db: *c.sqlite3) void;
@@ -907,18 +909,24 @@ const Running = struct {
     /// A release that began to commit the caller's transaction failed, and
     /// what was written is gone.
     release_failed: bool = false,
-    /// How often SQLite had prepared the statement again when it last rolled
-    /// back inside this step, or -1 (`rolledBackInStep`).
+    /// How often SQLite had prepared the statement again when everything was
+    /// last rolled back under it in this step, or -1 (`rolledBackInStep`).
     rolled_back: c_int = -1,
     /// The error of one of Zova's functions that the statement called
     /// (`functionFailed`), and its text.
     failed: ?struct { err: Error, message: []const u8 } = null,
 
-    /// Whether a rollback inside this step took what the statement had written
-    /// so far. SQLite starts a statement that it prepares again from the
+    /// Whether a rollback under this statement took what it had written so
+    /// far. SQLite starts a statement that it prepares again from the
     /// beginning, after a rollback.
     fn lostPart(self: *const Running) bool {
-        return self.rolled_back != -1 and self.rolled_back == reprepares(self.statement.?) and !mutated("lost-write-is-done");
+        return self.lostBefore() and self.rolled_back == reprepares(self.statement.?);
+    }
+
+    /// Whether a rollback under this statement took what was written before
+    /// it, whatever the statement did since.
+    fn lostBefore(self: *const Running) bool {
+        return self.rolled_back != -1 and !mutated("lost-write-is-done");
     }
 };
 
@@ -956,15 +964,26 @@ fn reprepares(statement: *c.sqlite3_stmt) c_int {
     return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_REPREPARE, 0);
 }
 
-/// Everything on `handle` is rolled back. Each write that is being stepped
-/// notes it, so that it cannot report success for rows that are gone: the
-/// rollback may come from a statement inside it whose error it is not told,
-/// such as a read of an R-Tree's.
+/// Everything on `handle` is rolled back. Each write that is being stepped and
+/// goes on notes it, so that it neither saves the rest of its rows nor reports
+/// success (#883): the rollback comes from a statement inside it whose error
+/// it is not told, such as a read of an R-Tree's. A write that has failed
+/// caused the rollback itself: its own error says what happened.
 pub fn rolledBackInStep(handle: *c.sqlite3) void {
     var at = running;
     while (at) |r| : (at = r.outer) {
-        if (r.handle == handle and r.writes) r.rolled_back = reprepares(r.statement.?);
+        if (r.handle != handle or !r.writes) continue;
+        if (zova_has_failed(r.statement.?) == 0 or mutated("own-rollback-noted")) r.rolled_back = reprepares(r.statement.?);
     }
+}
+
+/// Whether a write that is being stepped on `handle` goes on without what it
+/// wrote before a rollback: nothing may commit what it has written since.
+pub fn lostPartInStep(handle: *c.sqlite3) bool {
+    if (mutated("lost-write-commits")) return false;
+    var at = running;
+    while (at) |r| : (at = r.outer) if (r.handle == handle and r.writes and r.lostPart()) return true;
+    return false;
 }
 
 threadlocal var running: ?*Running = null;
@@ -2252,14 +2271,20 @@ pub const Statement = struct {
         noteDepth(handle);
         const has_rows = if (result) |step_result| step_result == .row else |_| false;
         if (starts == has_rows) if (co) |coord| noteOpen(coord, self.handle, has_rows);
-        // In the caller's transaction, nobody hears of it yet (#883).
-        const lost_part = if (result) |_| !before.callers and frame.lostPart() else |_| false;
-        if (lost_part) {
-            // It went on, and what it wrote since is saved. With rows left to
-            // return, it says so when it ends.
+        // It went on after a rollback under it (#883). What it wrote since
+        // goes too, and so does what is open beside it, or the caller's
+        // transaction: that had lost its part already. One that SQLite started
+        // again from the beginning has lost nothing of its own.
+        const lost_part = frame.lostPart() or (frame.lostBefore() and (before.callers or before.writing));
+        if (lost_part and !(mutated("lost-part-by-success-only") and std.meta.isError(result))) {
             others.* = .undone;
-            before.lost(handle);
-            if (!has_rows) result = partLost(handle);
+            loseAll(handle, if (before.callers) .caller else .own);
+            if (!mutated("index-terms-kept")) zova_drop_index_terms(handle);
+            // With rows left to return, it says so when it ends. An error of
+            // its own stays.
+            if (result) |_| {
+                if (!has_rows) result = partLost(handle);
+            } else |_| {}
         } else if (before.gone(handle)) {
             if (result) |_| asked = true else |_| {}
             if (!asked and !frame.ended) {
@@ -2345,9 +2370,13 @@ pub const Statement = struct {
             };
             if (co) |coord| coord.depth -= 1;
             if (owedBy(connection_handle) != null) {
+                // Everything goes when that rollback runs, below.
+                frame.rolled_back = -1;
                 abandoned = true;
                 break step_rc;
             }
+            // What was open before it is gone too: it does not run again.
+            if (frame.lostBefore()) break step_rc;
             // So does one whose commit the protocol refused, which SQLite has
             // rolled back whole. A COMMIT that it refused inside a transaction
             // has ended the transaction, and does not run again.
@@ -2449,7 +2478,7 @@ pub const Statement = struct {
             };
             if (!joins) self.observeTransaction(savepoint, rc == c.SQLITE_DONE);
             // The R-Tree goes on after a read error that rolled back
-            // everything, and the write says that it is done (#883).
+            // everything (#883).
             if (!ends and rc == c.SQLITE_DONE and c.sqlite3_get_autocommit(connection_handle) != 0) endKeptRead(connection_handle);
         }
         return result;

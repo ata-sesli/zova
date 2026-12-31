@@ -234,9 +234,10 @@ test "#871: a write to an R-Tree table that fails at any point keeps no read" {
             try testing.expect(!readKept(&pair.a));
             try pair.b.exec("insert into t select 100 + count(*) from t");
             try testing.expectEqual(try rowsOf(&pair.b), try rowsOf(&pair.a));
-            // After a read error, a part of the write can be saved (#883).
+            // All of the write is saved, or nothing (#883).
             const saved = try test_support.testingCount(&pair.b, "select count(*) from r where id < 200");
-            try pair.a.exec(if (saved == 0 or saved == 81) "delete from r where id < 200" else "drop table r; " ++ fill);
+            try testing.expect(saved == 0 or saved == 81);
+            try pair.a.exec("delete from r where id < 200");
             if (at > seen) break;
         }
         errdefer std.debug.print("^ {t} in a transaction {any} beside an open write {any}: no failure\n", .{ fault, transaction, open });

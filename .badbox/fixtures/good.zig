@@ -348,3 +348,10 @@ fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
     var statement: ?*c.sqlite3_stmt = null;
     return sqlite.zova_prepare(db, sql, -1, 0, &statement, null) == c.SQLITE_OK;
 }
+
+fn stepLostPart(self: *Statement, handle: *c.sqlite3, before: Before, frame: *Running) Error!Step {
+    const result = self.stepChecked(frame);
+    if (frame.lostPart()) return partLost(handle);
+    if (before.gone(handle)) before.lost(handle);
+    return result;
+}

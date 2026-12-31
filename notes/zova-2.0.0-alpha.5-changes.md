@@ -93,3 +93,14 @@ was stopped, the open waited forever. It now fails with `Busy` after its busy
 timeout, but not before 10 seconds, and says why. The same holds for a bind and for
 switching replication. A recovery by another process that takes longer also ends
 so: an application that has to wait longer sets a longer busy timeout (#918).
+
+## A write that lost its transaction in the middle (#883)
+
+An `INSERT` into an R*Tree table, or one whose trigger writes such a table,
+could go on after a disk error, or a lack of memory, had rolled back everything
+under it. The rows it wrote after that were saved without the ones before, a
+full-text table could be damaged by the next insert, and in a transaction the
+earlier changes were gone while the write reported success or an ordinary
+constraint error. Now none of its rows are saved, and it fails: usually with
+`Conflict`, or with its own error. In a transaction, everything after it fails
+with `Conflict` until `rollback()`.

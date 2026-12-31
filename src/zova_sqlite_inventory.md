@@ -120,7 +120,8 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct Vdbe` fields `eVdbeState`, `rc`, `pc`, `zErrMsg`; `VDBE_HALT_STATE` | 25217, 25298 | `zova_refused` (#688): whether a statement was refused before it did anything (S4 item 33) |
 | `struct sqlite3` fields `autoCommit`, `pVdbe`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `pResultRow`, `readOnly`, `expired`, `aOp`, `nOp`, `pFrame`, `pProgram`; `struct VdbeFrame` fields `pParent`, `aOp`, `nOp`; `struct SubProgram` fields `aOp`, `nOp`, `pNext`; `struct VdbeOp` field `opcode` | 18976, 25217, 24954 | `zova_stop_writes` (#859): the writes that wait for a function, and their programs (S4 item 29) |
 | `struct sqlite3` fields `nDb`, `aDb`, `nStatement`, `nSavepoint`, `nDeferredCons`, `nDeferredImmCons`; `struct Vdbe` fields `iStatement`, `usesStmtJournal`, `nStmtDefCons`, `nStmtDefImmCons` | 18976, 25217 | `zova_savepoint_writes` (#844, #857): a savepoint for what a trigram function changes (S4 item 30) |
-| `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 25217 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28). Reading a column cuts `rc` to its low byte on a connection without extended codes, so `zova_step` compares that byte (#935). `zova_failed_keeping` (#860) reads `rc` and `errorAction`: whether a failed statement kept its rows |
+| `struct Vdbe` fields `rc`, `errorAction`, `nChange`, `changeCntOn`; `OE_Fail` | 25217 | `zova_writes_lost` (#841): make an open write fail when it goes on or ends (S4 item 28). Reading a column cuts `rc` to its low byte on a connection without extended codes, so `zova_step` compares that byte (#935). `zova_failed_keeping` (#860) reads `rc` and `errorAction`: whether a failed statement kept its rows. `zova_has_failed` (#883) reads `rc` inside a rollback: whether the statement caused it (S4 item 36) |
+| `IsVirtual`; `struct VTable` fields `pMod`, `pVtab`; `struct Module` fields `pModule`; `fts5RollbackMethod` | 19727, 269384 | `zova_drop_index_terms` (#883): the terms that FTS5 holds in memory (S4 item 36) |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
@@ -414,6 +415,16 @@ S1 functions.
     pre-update hook). An upgrade that adds a use of the parsed schema to a
     running statement has to be looked at here. `tests/sqlite_rollback.c`,
     group "schemas", notices it under the address sanitizer.
+36. A statement inside a write, as of an R-tree or FTS5 table, can roll back
+    everything for an error that the write is not told (#883): `nodeAcquire`
+    goes on after a failed read, for one. The write's own `Vdbe.rc` is 0 then.
+    `sqlite3VdbeHalt` and `OP_AutoCommit` roll back for a statement's own
+    error, `ON CONFLICT ROLLBACK`, `RAISE(ROLLBACK)` and a refused commit only
+    after they have set it. `sqlite3RollbackAll` calls each module's
+    `xRollback` once; what the write gives to FTS5 afterwards stays in memory
+    (`sqlite3Fts5IndexRollback` drops it) and would be saved by the next
+    insert. `fts5RollbackMethod` may be called again: it only drops memory,
+    ends the cursors' reads of the index and forgets the page size.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint

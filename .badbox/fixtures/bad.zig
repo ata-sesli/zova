@@ -303,3 +303,9 @@ fn readsBesideAnOpenStatement(db: *c.sqlite3, sql: [*:0]const u8) bool {
     var statement: ?*c.sqlite3_stmt = null;
     return c.sqlite3_prepare_v2(db, sql, -1, &statement, null) == c.SQLITE_OK;
 }
+
+fn stepEndStateOnly(self: *Statement, handle: *c.sqlite3, before: Before, frame: *Running) Error!Step {
+    const result = self.stepChecked(frame);
+    if (before.gone(handle)) before.lost(handle);
+    return result;
+}

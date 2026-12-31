@@ -114,7 +114,7 @@ ITEMS = [
     # Commit markers (#659): the change counts.
     ("function", "sqlite3VdbeSetChanges", "S4.20"),
     # Cleanup rollbacks (#837): what ROLLBACK does.
-    ("function", "sqlite3RollbackAll", "S1, S4.25, S4.28, S4.29"),
+    ("function", "sqlite3RollbackAll", "S1, S4.25, S4.28, S4.29, S4.36"),
     ("function", "sqlite3VdbeHalt", "S1, S4.25, S4.28, S4.29"),
     ("function", "sqlite3CloseSavepoints", "S1, S4.25"),
     ("function", "sqlite3OomClear", "S1"),
@@ -174,6 +174,9 @@ ITEMS = [
     ("function", "sqlite3VdbeDisplayP4", "S4.35"),
     ("struct", "Incrblob", "S4.35: pTab"),
     ("macro", "DB_ResetWanted", "S2, S4.35"),
+    # A write that goes on after a rollback under it (#883).
+    ("function", "fts5RollbackMethod", "S1, S4.36"),
+    ("function", "sqlite3Fts5IndexRollback", "S4.36"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

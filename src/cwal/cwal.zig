@@ -329,6 +329,11 @@ pub const fault = struct {
     /// (`truncateDurably`, #370): "recover-truncate-unsynced",
     /// "fence-truncate-unsynced", "discard-truncate-unsynced" and
     /// "rollback-truncate-unsynced".
+    /// A write that lost its transaction (#883, sqlite.zig): "own-rollback-noted"
+    /// (also one that asked for the rollback), "lost-write-is-done" (it reports
+    /// success), "lost-write-commits" (what it writes afterwards is saved),
+    /// "lost-part-by-success-only" (its own error hides the loss),
+    /// "index-terms-kept" (FTS5 keeps the terms that it was given afterwards).
     /// A member file's stamp while the set is open (`LiveStamp`, #631):
     /// "live-unseen" (a change that a stamp shows after a death is ignored),
     /// "live-with-main" (it counts although main changed too), "live-kept" (a
@@ -5186,6 +5191,9 @@ pub const Conn = struct {
     held_later: u32 = 0,
     /// Called when SQLite has rolled back, whoever asked for it.
     on_rollback: ?*const fn (db: *c.sqlite3) void = null,
+    /// Whether a write that is running has lost a part of what it wrote, so
+    /// that nothing may commit until it ends (#883, sqlite.zig).
+    lost_part: ?*const fn (db: *c.sqlite3) bool = null,
     /// The caller's hooks (`setTrackingHooks`, #404).
     tracking: ?*const TrackingHooks = null,
 
@@ -12714,6 +12722,13 @@ pub const Conn = struct {
 
     /// 0, or 1 to refuse the commit.
     fn mayCommit(conn: *Conn) c_int {
+        // Before anything counts this commit as begun, and also if only TEMP
+        // tables are left.
+        if (conn.lost_part) |lost| if (lost(conn.db.?)) {
+            conn.log("commit hook: a running write lost a part of its rows", .{});
+            conn.refused = .conflict;
+            return 1;
+        };
         // The caller's veto comes before any work of this module's: a
         // refused commit published nothing, and `failedCommit` has nothing
         // to undo (#404).

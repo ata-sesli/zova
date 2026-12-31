@@ -933,6 +933,26 @@ rule zig/raw-prepare for zig {
   }
 }
 
+# #883: a statement inside a write failed and rolled everything back, SQLite went
+# on with the write, and the rest of its rows was saved as if it were whole.
+rule zig/lost-part-unasked for zig {
+  summary "A step looks only at whether the transaction is gone afterwards"
+  find code(before, handle) `before.gone(handle)`
+  where group has any {
+    code(statement, args...) `statement.stepChecked(args)`
+  }
+  where group lacks any {
+    code(frame) `frame.lostPart()`
+  }
+  group by nearest callable
+  when count > 0
+  report {
+    severity warning
+    message "A write can go on after a rollback under it; ask its frame with `lostPart`, and undo the rest"
+    evidence "steps that ask only for the end state"
+  }
+}
+
 test zig/swallowed-commit-error "reports commits whose error is dropped" {
   input "fixtures/bad.zig"
   expect {
@@ -1359,6 +1379,14 @@ test zig/raw-prepare "reports a statement that SQLite itself prepares" {
   expect findings 1
 }
 test zig/raw-prepare "accepts zova_prepare" {
+  input "fixtures/good.zig"
+  expect findings 0
+}
+test zig/lost-part-unasked "reports a step that looks only at the end state" {
+  input "fixtures/bad.zig"
+  expect findings 1
+}
+test zig/lost-part-unasked "accepts one that asks for a lost part" {
   input "fixtures/good.zig"
   expect findings 0
 }

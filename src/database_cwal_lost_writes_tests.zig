@@ -799,10 +799,10 @@ test "withSavepoint leaves the caller's savepoint of the same name alone" {
 const Part = enum { insert, returning, trigger, beside_open_write };
 
 /// A read of an R-Tree's inside the write fails and rolls everything back, and
-/// the write is not told: the rows from before it are gone, the ones after it
-/// are saved.
+/// SQLite does not stop the write: the rows from before it are gone. None of
+/// the write is saved then, and it fails with `Conflict` (#883).
 fn partIsLost(part: Part) !void {
-    var partly: usize = 0;
+    var lost: usize = 0;
     for ([_][:0]const u8{ "read-db", "read-wal" }) |tag| {
         var at: usize = 4;
         while (true) : (at += 5) {
@@ -850,10 +850,11 @@ fn partIsLost(part: Part) !void {
             defer other.deinit();
             var seen: [40]u8 = undefined;
             const saved = try std.fmt.parseInt(usize, try textOf(&other, "select count(*) from r where id < 200", &seen), 10);
-            if (saved != 81) try testing.expect(std.meta.isError(result));
-            if (saved != 0 and saved != 81) {
-                partly += 1;
-                try expectResult(error.Conflict, result);
+            try testing.expect(saved == 0 or saved == 81);
+            if (saved == 0) try testing.expect(std.meta.isError(result));
+            if (result) |_| {} else |err| if (err == error.Conflict) {
+                try testing.expectEqual(0, saved);
+                lost += 1;
             }
             if (open != null) {
                 const kept = std.mem.eql(u8, try textOf(&other, "select count(*) from log", &seen), "2");
@@ -865,18 +866,18 @@ fn partIsLost(part: Part) !void {
             try testing.expectEqualStrings("1", try textOf(&other, "select count(*) from log where x = 'next'", &seen));
         }
     }
-    try testing.expect(partly > 0);
+    try testing.expect(lost > 0);
 }
 
-test "an insert that lost its first rows to a failed read of R-Tree's says so" {
+test "an insert that lost its first rows to a failed read of R-Tree's saves nothing and says so" {
     try partIsLost(.insert);
 }
 
-test "an insert with RETURNING that lost its first rows to a failed read of R-Tree's says so" {
+test "an insert with RETURNING that lost its first rows to a failed read of R-Tree's saves nothing and says so" {
     try partIsLost(.returning);
 }
 
-test "an insert whose trigger lost its first rows to a failed read of R-Tree's says so" {
+test "an insert whose trigger lost its first rows to a failed read of R-Tree's saves nothing and says so" {
     try partIsLost(.trigger);
 }
 
