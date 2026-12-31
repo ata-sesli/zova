@@ -173,6 +173,7 @@ test "a disk error leaves an earlier full-text insert whole or nothing of it (#8
 }
 
 test "the test of #869 notices terms that are lost" {
+    if (!cwal.hooks) return error.SkipZigTest;
     try helper.memory.install();
     cwal.fault.mutate = "index-terms-unprotected";
     defer cwal.fault.mutate = "";

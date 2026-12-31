@@ -348,6 +348,7 @@ test "a refused split names the encoding of a UTF-16 database (#912)" {
 }
 
 test "the tests of #912 notice an empty text" {
+    if (!cwal.hooks) return error.SkipZigTest;
     try helper.memory.install();
     var files: Files = undefined;
     try files.init("UTF-16le");

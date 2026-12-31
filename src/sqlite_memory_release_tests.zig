@@ -100,6 +100,7 @@ test "in memory, no transaction stays open after a release that lost its rows (#
 }
 
 test "the test of #880 notices a transaction that stays open" {
+    if (!cwal.hooks) return error.SkipZigTest;
     try helper.memory.install();
     cwal.fault.mutate = "memory-release-stays-open";
     defer cwal.fault.mutate = "";

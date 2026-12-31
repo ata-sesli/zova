@@ -2737,11 +2737,13 @@ pub const Statement = struct {
     }
 };
 
-/// The text of a function's argument, "" for NULL. In a UTF-16 database SQLite
-/// needs memory for it, and "" would be another name or id (#912).
+/// The text of a function's argument, "" for NULL. SQLite needs memory for a
+/// number, and for any text of a UTF-16 database, and "" would be another name
+/// or id (#912). A number without memory is NULL from then on: the type is
+/// asked first.
 pub fn valueText(value: ?*c.sqlite3_value) error{NoMemory}![]const u8 {
-    const text = c.sqlite3_value_text(value) orelse
-        return if (c.sqlite3_value_type(value) == c.SQLITE_NULL) "" else error.NoMemory;
+    if (c.sqlite3_value_type(value) == c.SQLITE_NULL) return "";
+    const text = c.sqlite3_value_text(value) orelse return error.NoMemory;
     return text[0..@intCast(c.sqlite3_value_bytes(value))];
 }
 
