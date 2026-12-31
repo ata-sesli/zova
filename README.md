@@ -1333,7 +1333,10 @@ end. Other users cannot read that directory; on Windows it has the permissions
 of the directory that it is in. It is beside the destination, and with
 `--dry-run` in `TMPDIR` (`TEMP` on Windows) or `/var/tmp`. If it cannot be
 written, salvage stops with `CantOpen`. If salvage is killed, delete the
-directory. A good backup is still preferred when one exists. `check`, `doctor`,
+directory. If one of the files beside the databases cannot be opened, because of
+a disk error or too many open files, salvage goes on, but opens the source as
+any other program does: that repairs it after a crash, which changes its files.
+A good backup is still preferred when one exists. `check`, `doctor`,
 `info`, `stats`, and `salvage` cover every bound store, and an issue in a store
 names it (`store=NAME`, or `"store"` in JSON). Like `backup`, salvage writes a
 set whose stores are all named `default` into one file, and any other set as a

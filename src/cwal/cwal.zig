@@ -2766,6 +2766,8 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             f.path = open_name;
         }
     }
+    // By the set's own name: `os.exists` looks for the private file itself.
+    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     if (open_name != null and !f.private and private_files.active != null) {
         var buf: os.PathBuf = undefined;
         const used = private_files.at(open_name, &buf) catch return c.SQLITE_CANTOPEN;
@@ -2780,7 +2782,6 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
             open_name = copy;
         }
     }
-    const creating = open_name != null and flags & c.SQLITE_OPEN_CREATE != 0 and !os.exists(open_name);
     const rc = unix_vfs.*.xOpen.?(unix_vfs, open_name, f.real, flags, out_flags);
     if (rc != c.SQLITE_OK) {
         if (f.real.*.pMethods != null) _ = f.real.*.pMethods.*.xClose.?(f.real);

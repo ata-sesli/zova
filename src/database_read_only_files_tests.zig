@@ -513,6 +513,20 @@ fn walCount(dir: []const u8) !usize {
     return count;
 }
 
+test "#938: salvage copies each file once" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |replicated| {
+        errdefer std.debug.print("replicated {}\n", .{replicated});
+        var set: Set = undefined;
+        try set.init(&commits, replicated);
+        defer set.deinit();
+        var salvage: Salvage = undefined;
+        try salvage.open(&set);
+        defer salvage.close();
+        try testing.expectEqual(names.len, try walCount(salvage.unchanged.files.?.dir));
+    }
+}
+
 // On Windows the delete of a file that is open waits for more than a second.
 test "#938: a second connection of salvage leaves the WAL that the first one has open" {
     if (!cwal_set.available) return error.SkipZigTest;
