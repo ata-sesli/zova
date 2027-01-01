@@ -1057,7 +1057,12 @@ for the new standby before a later cut starts a new segment.
 ### Apply and redo
 
 `src/replication_standby.zig` applies stored envelopes in `k` order, each
-atomically (feasibility B8):
+atomically (feasibility B8). It reads one envelope at a time, and only those
+it applies: the cost does not grow with the envelopes before them in the segment. Each
+is checked again in full (length, CRC, structure, `k` and `history_id`), and
+the segment's header with it. A damaged one fails the apply with
+`ReplicationNeedsBootstrap`. Damage in envelopes already applied is found at
+the next open, which checks every stored segment in full.
 
 1. Each bootstrap entry is written as a new file
    `members/<slot>-<incarnation>.zova` (any earlier file of that name and its
