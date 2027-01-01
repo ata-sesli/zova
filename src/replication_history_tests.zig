@@ -1214,3 +1214,412 @@ test "A3: writer processes and a producer process: every cut is an atomic state 
     try images.expectMatches(0, set.main);
     try images.expectMatches(1, set.store);
 }
+
+// ---------------------------------------------------------------------
+// The place of the envelope read last (#948)
+// ---------------------------------------------------------------------
+
+const repl_history = if (cwal_set.available) @import("cwal/repl_history.zig") else struct {};
+
+/// Envelope `k` as the set's segment files hold it.
+fn storedEnvelope(main: []const u8, k: u64) ![]u8 {
+    var first_k = k;
+    const bytes = while (first_k > 0) : (first_k -= 1) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        break readFile(try segmentPath(&buf, main, first_k)) catch |err| if (err == error.FileNotFound) continue else return err;
+    } else return error.FileNotFound;
+    defer testing.allocator.free(bytes);
+    var reader = try format.SegmentReader.init(bytes);
+    while (true) switch (try reader.next()) {
+        .envelope => |view| if (view.k == k) return testing.allocator.dupe(u8, view.bytes),
+        .end, .torn => return error.FileNotFound,
+    };
+}
+
+/// The durable bytes of the segment that holds envelope `k`: up to its end.
+const Durable = struct {
+    first_k: u64,
+    bytes: []u8,
+
+    fn read(main: []const u8, k: u64) !Durable {
+        var first_k = k;
+        while (first_k > 0) : (first_k -= 1) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const all = readFile(try segmentPath(&buf, main, first_k)) catch |err| if (err == error.FileNotFound) continue else return err;
+            defer testing.allocator.free(all);
+            var reader = try format.SegmentReader.init(all);
+            while (reader.next_k <= k) switch (try reader.next()) {
+                .envelope => {},
+                .end, .torn => return error.FileNotFound,
+            };
+            return .{ .first_k = first_k, .bytes = try testing.allocator.dupe(u8, all[0..reader.off]) };
+        }
+        return error.FileNotFound;
+    }
+
+    /// The segment still starts with them. Retention can remove it whole.
+    fn expectKept(durable: *const Durable, main: []const u8) !void {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const now = readFile(try segmentPath(&buf, main, durable.first_k)) catch |err| return if (err == error.FileNotFound) {} else err;
+        defer testing.allocator.free(now);
+        if (!std.mem.startsWith(u8, now, durable.bytes)) return error.DurableBytesLost;
+    }
+};
+
+fn dieAtAppended(name: []const u8) void {
+    if (std.mem.eql(u8, name, "repl-cut-appended")) cwal.test_delay.exitAt(name);
+}
+
+/// A child's body: exit code 0 once envelope k + 1 is appended to the segment
+/// and not counted.
+fn cutAndDie(main: [:0]const u8, rows: u32) !void {
+    var db = try open(main);
+    try insertRows(&db, rows);
+    cwal.test_delay.point_hook = dieAtAppended;
+    _ = try cut(&db);
+    return error.PointNotReached;
+}
+
+fn insertRows(db: *Database, rows: u32) !void {
+    var buf: [200]u8 = undefined;
+    try db.exec(try std.fmt.bufPrintSentinel(&buf, "with recursive s(v) as (select 1 union all select v + 1 from s where v < {d}) insert into t select v, randomblob(300) from s", .{rows}, 0));
+}
+
+/// Two handles that cut and read one history, in a random order of steps.
+const PlaceModel = struct {
+    set: *Set,
+    dbs: [2]Database,
+    is_open: [2]bool = @splat(false),
+    /// The envelope each handle read last in this history; 0: none.
+    last: [2]u64 = @splat(0),
+    /// The last envelope each handle cut in this history; 0: none.
+    cut_k: [2]u64 = @splat(0),
+    history_id: replication.HistoryId = undefined,
+    /// The last cut, and what "s" has acknowledged.
+    k: u64 = 0,
+    acked: u64 = 0,
+
+    fn openHandle(model: *PlaceModel, i: usize, rotate: u64) !void {
+        model.dbs[i] = try open(model.set.main);
+        model.is_open[i] = true;
+        model.last[i] = 0;
+        model.cut_k[i] = 0;
+        model.dbs[i].cwal_conn.?.repl.?.rotate_bytes = rotate;
+    }
+
+    fn closeHandle(model: *PlaceModel, i: usize) void {
+        if (model.is_open[i]) model.dbs[i].deinit();
+        model.is_open[i] = false;
+    }
+
+    /// The new history, with every envelope kept from its start.
+    fn begin(model: *PlaceModel) !void {
+        model.history_id = (try model.dbs[0].historyPosition()).history_id;
+        model.k = 0;
+        model.acked = 0;
+        model.last = @splat(0);
+        model.cut_k = @splat(0);
+        try model.ack(0);
+    }
+
+    fn ack(model: *PlaceModel, k: u64) !void {
+        const at: replication.Position = .{ .history_id = model.history_id, .k = k };
+        try model.dbs[0].acknowledge("s", at, at);
+        model.acked = k;
+    }
+
+    fn cutBy(model: *PlaceModel, i: usize, rows: u32) !void {
+        try insertRows(&model.dbs[i], rows);
+        const durable: ?Durable = if (model.k == 0) null else try .read(model.set.main, model.k);
+        defer if (durable) |d| testing.allocator.free(d.bytes);
+        const before = if (cwal.hooks) repl_history.test_seeks else {};
+        try testing.expectEqual(model.k + 1, try cut(&model.dbs[i]));
+        if (durable) |*d| try d.expectKept(model.set.main);
+        if (cwal.hooks) {
+            // It walks over what the other handle cut, not over its own.
+            if (model.cut_k[i] != 0) try testing.expect(repl_history.test_seeks.passed - before.passed <= model.k - model.cut_k[i]);
+            try testing.expectEqual(before.again, repl_history.test_seeks.again);
+        }
+        model.k += 1;
+        model.cut_k[i] = model.k;
+    }
+
+    /// A cut whose state store fails: before its write the envelope does not
+    /// count, after it the envelope does.
+    fn failCut(model: *PlaceModel, i: usize, rows: u32, written: bool) !void {
+        try insertRows(&model.dbs[i], rows);
+        const durable: ?Durable = if (model.k == 0) null else try .read(model.set.main, model.k);
+        defer if (durable) |d| testing.allocator.free(d.bytes);
+        const file = &model.dbs[i].cwal_conn.?.repl.?.file;
+        if (written) file.fail_after = .state_written else file.fail_before_write = true;
+        const got = cut(&model.dbs[i]);
+        file.fail_after = null;
+        file.fail_before_write = false;
+        if (got) |_| return error.TestExpectedError else |_| {}
+        if (durable) |*d| try d.expectKept(model.set.main);
+        model.k = (try model.dbs[i].replicationStatus(testing.allocator)).last_k;
+    }
+
+    fn read(model: *PlaceModel, i: usize, k: u64) !void {
+        const before = if (cwal.hooks) repl_history.test_seeks else {};
+        const got = try model.dbs[i].readEnvelope(testing.allocator, model.history_id, k);
+        defer testing.allocator.free(got);
+        const want = try storedEnvelope(model.set.main, k);
+        defer testing.allocator.free(want);
+        try testing.expectEqualSlices(u8, want, got);
+        if (cwal.hooks) {
+            const in_order = model.last[i] != 0 and (k == model.last[i] or k == model.last[i] + 1);
+            if (in_order) try testing.expectEqual(before.passed, repl_history.test_seeks.passed);
+            try testing.expectEqual(before.again, repl_history.test_seeks.again);
+        }
+        model.last[i] = k;
+    }
+
+    fn run(model: *PlaceModel, seed: u64, step: *usize) !void {
+        var random_state: std.Random.DefaultPrng = .init(seed);
+        const random = random_state.random();
+        const rotate = ([_]u64{ 1, 20_000, 64 << 20 })[seed % 3];
+        for (0..2) |i| try model.openHandle(i, rotate);
+        try model.begin();
+        while (step.* < 90) : (step.* += 1) {
+            const i = random.uintLessThan(usize, 2);
+            switch (random.uintLessThan(u8, 34)) {
+                0...8 => try model.cutBy(i, random.intRangeAtMost(u32, 1, 30)),
+                // In order.
+                9...22 => if (model.last[i] < model.k and model.last[i] >= model.acked) try model.read(i, model.last[i] + 1),
+                // Forward, backward or again.
+                23...26 => if (model.acked < model.k) try model.read(i, random.intRangeAtMost(u64, model.acked + 1, model.k)),
+                27 => try model.ack(random.intRangeAtMost(u64, model.acked, model.k)),
+                28, 29 => if (cwal.hooks) {
+                    // The commit stays for the next cut, the envelope not.
+                    var child = try cwal_child.spawn(cutAndDie, .{ model.set.main, random.intRangeAtMost(u32, 1, 30) }, .{});
+                    try child.finish();
+                    try testing.expectError(error.ReplicationEnvelopeNotReady, model.dbs[i].readEnvelope(testing.allocator, model.history_id, model.k + 1));
+                },
+                30, 31 => try model.failCut(i, random.intRangeAtMost(u32, 1, 30), random.boolean()),
+                32 => {
+                    model.closeHandle(i);
+                    try model.openHandle(i, rotate);
+                },
+                else => {
+                    // A new history starts at envelope 1 again, in a
+                    // segment of the same name.
+                    const old = model.history_id;
+                    const cuts = model.k;
+                    model.closeHandle(1);
+                    try model.dbs[0].remintHistory();
+                    try model.openHandle(1, rotate);
+                    try model.begin();
+                    try testing.expect(!std.mem.eql(u8, &old, &model.history_id));
+                    try testing.expectError(error.ReplicationHistoryMismatch, model.dbs[0].readEnvelope(testing.allocator, old, 1));
+                    // As many cuts as the old one had, so that the other
+                    // handle's place in it has the same segment and k.
+                    if (random.boolean()) for (0..@intCast(@min(cuts, 12))) |_| try model.cutBy(random.uintLessThan(usize, 2), 3);
+                },
+            }
+        }
+    }
+};
+
+fn randomPlaces(seed: u64, step: *usize) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    var model: PlaceModel = .{ .set = &set, .dbs = undefined };
+    defer for (0..2) |i| model.closeHandle(i);
+    try model.run(seed, step);
+}
+
+test "#948 reading envelopes in order walks past none, with cuts, retention, killed cuts, re-mints and opens by two handles between them" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (0..9) |seed| {
+        var step: usize = 0;
+        errdefer std.debug.print("#948 seed {d}, step {d}\n", .{ seed, step });
+        try randomPlaces(seed, &step);
+    }
+}
+
+test "#948 a cut walks over the envelopes of the other handle only, also after many of its own" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_]u64{ 64 << 20, 20_000, 1 }) |rotate| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var set: Set = .{};
+        try set.create(&tmp, false);
+        var model: PlaceModel = .{ .set = &set, .dbs = undefined };
+        defer for (0..2) |i| model.closeHandle(i);
+        for (0..2) |i| try model.openHandle(i, rotate);
+        try model.begin();
+        // A read does not move the place of the last cut. `cutBy` checks.
+        for ([_]usize{ 1, 1, 12, 1, 2, 9 }, 0..) |cuts, turn| {
+            for (0..cuts) |_| try model.cutBy(turn % 2, 3);
+            for (0..2) |i| try model.read(i, 1);
+        }
+        for (1..model.k + 1) |k| try model.read(0, k);
+    }
+}
+
+/// Handle 0 cuts, handle 1 cuts after it, and handle 0's next cut goes on
+/// from its place. `again`: whether it has to start over.
+fn cutFromPlace(case: enum { same_segment, new_segment, new_history }, again: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: Set = .{};
+    try set.create(&tmp, false);
+    var model: PlaceModel = .{ .set = &set, .dbs = undefined };
+    defer for (0..2) |i| model.closeHandle(i);
+    try model.openHandle(0, 64 << 20);
+    try model.begin();
+    for (0..2) |_| try model.cutBy(0, 9);
+    if (case == .new_history) {
+        try model.dbs[0].remintHistory();
+        try model.begin();
+    }
+    try model.openHandle(1, if (case == .new_segment) 1 else 64 << 20);
+    for (0..4) |_| try model.cutBy(1, 2);
+    const durable: Durable = try .read(set.main, model.k);
+    defer testing.allocator.free(durable.bytes);
+
+    try insertRows(&model.dbs[0], 5);
+    const before = repl_history.test_seeks;
+    const got = cut(&model.dbs[0]);
+    try durable.expectKept(set.main);
+    try testing.expectEqual(model.k + 1, try got);
+    try testing.expectEqual(before.again + @intFromBool(again), repl_history.test_seeks.again);
+    const mutate = cwal.fault.mutate;
+    defer cwal.fault.mutate = mutate;
+    cwal.fault.mutate = "";
+    for (1..model.k + 2) |k| {
+        const bytes = try model.dbs[0].readEnvelope(testing.allocator, model.history_id, k);
+        testing.allocator.free(bytes);
+    }
+}
+
+test "#948 a cut after another handle's cuts keeps every durable byte, also from a wrong place" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "", "seek-cut-unchecked" }) |mutate| {
+        cwal.fault.mutate = mutate;
+        try cutFromPlace(.same_segment, false);
+        try cutFromPlace(.new_segment, false);
+        try cutFromPlace(.new_history, false);
+    }
+    cwal.fault.mutate = "seek-place-kept";
+    try cutFromPlace(.same_segment, true);
+    cwal.fault.mutate = "seek-place-other-segment";
+    try cutFromPlace(.new_segment, true);
+    cwal.fault.mutate = "seek-place-other-history";
+    try cutFromPlace(.new_history, true);
+    // The headers pass at the place before the right one. The check of the
+    // whole envelope finds it; without it, the cut loses the last one.
+    cwal.fault.mutate = "seek-place-kept,seek-place-unchecked";
+    try cutFromPlace(.same_segment, true);
+    cwal.fault.mutate = "seek-place-kept,seek-place-unchecked,seek-cut-unchecked";
+    try testing.expectError(error.DurableBytesLost, cutFromPlace(.same_segment, true));
+}
+
+/// A handle that read envelope 4 of a segment of six finds envelope 5
+/// changed. 5 and 6 have the same length.
+fn changedEnvelopes() !void {
+    const Change = enum { magic, version, length, k, history, page, other_envelope, cut_short, segment_header, before_version, before_length };
+    for (std.enums.values(Change)) |change| {
+        errdefer std.debug.print("#948 change {t}\n", .{change});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var set: Set = .{};
+        try set.create(&tmp, false);
+        var model: PlaceModel = .{ .set = &set, .dbs = undefined };
+        defer for (0..2) |i| model.closeHandle(i);
+        try model.openHandle(0, 64 << 20);
+        try model.begin();
+        for (0..2) |_| try model.cutBy(0, 30);
+        for (0..4) |_| {
+            try model.dbs[0].exec("update t set x = x + 1 where rowid = 1");
+            model.k += 1;
+            try testing.expectEqual(model.k, try cut(&model.dbs[0]));
+        }
+        var at: usize = format.segment_header_len;
+        for (1..5) |k| {
+            const bytes = try storedEnvelope(set.main, k);
+            defer testing.allocator.free(bytes);
+            at += bytes.len;
+        }
+        const next = try storedEnvelope(set.main, 5);
+        defer testing.allocator.free(next);
+        const last = try storedEnvelope(set.main, 6);
+        defer testing.allocator.free(last);
+        try testing.expectEqual(next.len, last.len);
+
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try segmentPath(&buf, set.main, 1);
+        const whole = try readFile(path);
+        defer testing.allocator.free(whole);
+        const changed = try testing.allocator.dupe(u8, whole);
+        defer testing.allocator.free(changed);
+        switch (change) {
+            .magic => changed[at] ^= 1,
+            .version => changed[at + 4] ^= 1,
+            .length => changed[at + 8] ^= 1,
+            .k => changed[at + 32] ^= 1,
+            .history => changed[at + 16] ^= 1,
+            .page => changed[at + next.len - 50] ^= 1,
+            .other_envelope => @memcpy(changed[at..][0..last.len], last),
+            .cut_short => {},
+            .segment_header => changed[20] ^= 1,
+            // Envelope 1, and with its damage the next one too: the walk from
+            // the segment's start has the say.
+            .before_version => {
+                changed[format.segment_header_len + 4] ^= 1;
+                changed[at] ^= 1;
+            },
+            .before_length => {
+                changed[format.segment_header_len + 8] ^= 1;
+                changed[at + 4] ^= 1;
+            },
+        }
+        const src = model.dbs[0].cwal_conn.?.repl.?;
+        try model.read(0, 4);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = if (change == .cut_short) changed[0 .. at + next.len - 1] else changed });
+        // What a handle without a place gets, twice what one with it gets.
+        const place = src.sent_place;
+        src.sent_place = .{};
+        const fresh = model.dbs[0].readEnvelope(testing.allocator, model.history_id, 5);
+        if (fresh) |bytes| testing.allocator.free(bytes) else |_| {}
+        const want: anyerror = switch (change) {
+            .version, .before_version => error.UnsupportedZovaVersion,
+            else => error.ReplicationFormatCorrupt,
+        };
+        try testing.expectError(want, fresh);
+        src.sent_place = place;
+        for (0..2) |_| {
+            const got = model.dbs[0].readEnvelope(testing.allocator, model.history_id, 5);
+            if (got) |bytes| testing.allocator.free(bytes) else |_| {}
+            try testing.expectError(want, got);
+        }
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = whole });
+        for ([_]u64{ 5, 6 }) |k| try model.read(0, k);
+    }
+}
+
+test "#948 an envelope changed on disk gives the error that a walk from the segment's start gives" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try changedEnvelopes();
+}
+
+test "#948 each wrong place is found" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "seek-place-kept", "seek-place-other-segment", "seek-place-other-history" }) |name| {
+        cwal.fault.mutate = name;
+        for (0..9) |seed| {
+            var step: usize = 0;
+            randomPlaces(seed, &step) catch break;
+        } else {
+            std.debug.print("{s}: not found\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    cwal.fault.mutate = "seek-place-unchecked";
+    if (changedEnvelopes()) |_| return error.TestUnexpectedResult else |_| {}
+}
