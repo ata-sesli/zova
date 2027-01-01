@@ -432,9 +432,9 @@ pub const fault = struct {
     /// "recovered-under-main-only" (only if it dropped one of main),
     /// "cut-each-pass" (it drops them before it looks there, #930),
     /// "cut-unchecked" (or although another program wrote to the files
-    /// meanwhile), "cut-by-ctime" (a changed mode or owner counts as such a
-    /// write, #945), "cut-before-check" (or before it knows that each store is
-    /// the bound one). Before a removal of
+    /// meanwhile), "cut-by-ctime" (a set owner counts as such a write, #945),
+    /// "cut-by-size" (one that keeps the size does not), "cut-before-check"
+    /// (or before it knows that each store is the bound one). Before a removal of
     /// a lost store is durable: "lost-checkpointed" (a checkpoint or the
     /// close copies the torn commit), "lost-shared" (another open gets in),
     /// "lost-clean-lost" (a refused open takes away the proof of which files
@@ -3705,7 +3705,8 @@ pub const FileStamp = extern struct {
     /// The same file, which nothing wrote to in between. Not its change time:
     /// as root, SQLite sets the owner of a WAL each time it opens it (#945).
     fn unwritten(a: FileStamp, b: FileStamp) bool {
-        return a.dev == b.dev and a.ino == b.ino and a.sameContent(b);
+        if (a.dev != b.dev or a.ino != b.ino) return false;
+        return if (fault.mutated("cut-by-size")) a.size == b.size else a.sameContent(b);
     }
 
     /// The same size and modification time. A rename keeps both; so does a

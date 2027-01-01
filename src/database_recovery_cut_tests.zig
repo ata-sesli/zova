@@ -13,7 +13,6 @@ const membership = @import("database_cwal_membership_tests.zig");
 const drop_tests = @import("database_drop_lost_tests.zig");
 const test_child = @import("test_child.zig");
 const testingNextFileTime = @import("zova_test_support.zig").testingNextFileTime;
-const chmod = @import("zova_test_support.zig").testingChmod;
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -493,63 +492,101 @@ test "#930 mutation cut-unchecked: it is dropped" {
     try testing.expect(!try outsideWriteKept());
 }
 
-var touched: ?*Set = null;
+/// What happens to the files of a set between two passes of its recovery.
+var between: ?struct { set: *Set, act: *const fn (*Set) anyerror!void } = null;
 
-/// The mode of the files is set again between two passes of the recovery, to
-/// what it was. That moves only their change time, as the owner does that
-/// SQLite sets at each open of a WAL as root.
-fn setModes(name: []const u8) void {
+fn actBetween(name: []const u8) void {
     if (!std.mem.eql(u8, name, "recover-again")) return;
-    const set = touched orelse return;
-    touched = null;
-    setModesOf(set) catch |err| std.debug.print("set modes: {t}\n", .{err});
+    const b = between orelse return;
+    b.act(b.set) catch |err| return std.debug.print("between: {t}\n", .{err});
+    between = null;
 }
 
-fn setModesOf(set: *Set) !void {
+/// Opens a set after a death while `act` runs, and expects that the commits
+/// are dropped.
+fn openWhile(act: *const fn (*Set) anyerror!void) !void {
+    var set: Set = undefined;
+    try set.init(.own_without_wal, true);
+    defer set.deinit();
+    between = .{ .set = &set, .act = act };
+    defer between = null;
+    cwal.test_delay.point_hook = actBetween;
+    defer cwal.test_delay.point_hook = null;
+    var db = openWaiting(set.main) catch |err| {
+        try testing.expect(between == null);
+        return err;
+    };
+    db.deinit();
+    try testing.expect(between == null);
+    try set.expectNone();
+}
+
+/// Sets the owner that the files have, as SQLite does as root at each open of
+/// a WAL. That moves only their change time.
+fn setOwner(set: *Set) !void {
     for ([_][]const u8{ "m.zova", "m.zova-wal", "s.zova", "s.zova-wal" }) |name| {
         const path = try set.d.path(name);
         const before = cwal.os.fileStamp(path) orelse continue;
-        const stat = try set.d.tmp.dir.statFile(io, name, .{});
         for (0..1000) |_| {
-            try chmod(path, @intCast(stat.permissions.toMode() & 0o777));
+            try testing.expectEqual(0, std.c.fchownat(std.c.AT.FDCWD, path, std.c.geteuid(), std.math.maxInt(std.c.gid_t), 0));
             const now = cwal.os.fileStamp(path).?;
-            try testing.expect(now.mtime_sec == before.mtime_sec and now.mtime_nsec == before.mtime_nsec);
-            if (now.ctime_sec != before.ctime_sec or now.ctime_nsec != before.ctime_nsec) break;
+            try testing.expectEqual(before.mtime_sec, now.mtime_sec);
+            try testing.expectEqual(before.mtime_nsec, now.mtime_nsec);
+            if (before.ctime_sec != now.ctime_sec or before.ctime_nsec != now.ctime_nsec) break;
             cwal.os.sleepUs(1000);
         } else return error.TestUnexpectedResult;
     }
 }
 
-/// Opens a set after a death while the modes are set.
-fn openSettingModes() !void {
-    var set: Set = undefined;
-    try set.init(.own_without_wal, true);
-    defer set.deinit();
-    touched = &set;
-    defer touched = null;
-    cwal.test_delay.point_hook = setModes;
-    defer cwal.test_delay.point_hook = null;
-    var db = try openWaiting(set.main);
-    db.deinit();
-    try testing.expect(touched == null);
-    try set.expectNone();
+/// Another program writes one byte of main's WAL, which keeps its size.
+fn writeInPlace(set: *Set) !void {
+    const path = try set.d.path("m.zova-wal");
+    const before = cwal.os.fileStamp(path).?;
+    for (0..1000) |_| {
+        {
+            const file = try set.d.tmp.dir.openFile(io, "m.zova-wal", .{ .mode = .read_write });
+            defer file.close(io);
+            var byte: [1]u8 = undefined;
+            try testing.expectEqual(1, try file.readPositionalAll(io, &byte, 100));
+            try file.writePositionalAll(io, &byte, 100);
+        }
+        const now = cwal.os.fileStamp(path).?;
+        try testing.expectEqual(before.size, now.size);
+        if (before.mtime_sec != now.mtime_sec or before.mtime_nsec != now.mtime_nsec) return;
+        cwal.os.sleepUs(1000);
+    }
+    return error.TestUnexpectedResult;
 }
 
-// Windows has no change time that moves alone, and no owner that SQLite sets.
-const has_modes = cwal_set.available and cwal.hooks and @import("builtin").os.tag != .windows;
+// SQLite sets no owner on Windows.
+const has_owner = cwal_set.available and cwal.hooks and @import("builtin").os.tag != .windows;
 
 test "#945: recovery drops a commit although the change time of the files moves" {
-    if (!has_modes) return error.SkipZigTest;
+    if (!has_owner) return error.SkipZigTest;
     setMutation("dropped-twice");
     defer setMutation("");
-    try openSettingModes();
+    try openWhile(setOwner);
 }
 
 test "#945 mutation cut-by-ctime: it takes that for another program" {
-    if (!has_modes) return error.SkipZigTest;
+    if (!has_owner) return error.SkipZigTest;
     setMutation("cut-by-ctime,dropped-twice");
     defer setMutation("");
-    try testing.expectError(error.Busy, openSettingModes());
+    try testing.expectError(error.Busy, openWhile(setOwner));
+}
+
+test "#945: a write of another program that keeps the size of the WAL is found" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("dropped-twice");
+    defer setMutation("");
+    try testing.expectError(error.Busy, openWhile(writeInPlace));
+}
+
+test "#945 mutation cut-by-size: it is not" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    setMutation("cut-by-size,dropped-twice");
+    defer setMutation("");
+    try openWhile(writeInPlace);
 }
 
 const both = "begin; insert into t values (2); insert into vector_store.x values (2); insert into vector_store_images.x values (2); commit";
