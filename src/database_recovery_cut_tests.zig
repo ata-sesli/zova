@@ -13,6 +13,7 @@ const membership = @import("database_cwal_membership_tests.zig");
 const drop_tests = @import("database_drop_lost_tests.zig");
 const test_child = @import("test_child.zig");
 const testingNextFileTime = @import("zova_test_support.zig").testingNextFileTime;
+const chmod = @import("zova_test_support.zig").testingChmod;
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -490,6 +491,65 @@ test "#930 mutation cut-unchecked: it is dropped" {
     setMutation("cut-unchecked,dropped-twice");
     defer setMutation("");
     try testing.expect(!try outsideWriteKept());
+}
+
+var touched: ?*Set = null;
+
+/// The mode of the files is set again between two passes of the recovery, to
+/// what it was. That moves only their change time, as the owner does that
+/// SQLite sets at each open of a WAL as root.
+fn setModes(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "recover-again")) return;
+    const set = touched orelse return;
+    touched = null;
+    setModesOf(set) catch |err| std.debug.print("set modes: {t}\n", .{err});
+}
+
+fn setModesOf(set: *Set) !void {
+    for ([_][]const u8{ "m.zova", "m.zova-wal", "s.zova", "s.zova-wal" }) |name| {
+        const path = try set.d.path(name);
+        const before = cwal.os.fileStamp(path) orelse continue;
+        const stat = try set.d.tmp.dir.statFile(io, name, .{});
+        for (0..1000) |_| {
+            try chmod(path, @intCast(stat.permissions.toMode() & 0o777));
+            const now = cwal.os.fileStamp(path).?;
+            try testing.expect(now.mtime_sec == before.mtime_sec and now.mtime_nsec == before.mtime_nsec);
+            if (now.ctime_sec != before.ctime_sec or now.ctime_nsec != before.ctime_nsec) break;
+            cwal.os.sleepUs(1000);
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+/// Opens a set after a death while the modes are set.
+fn openSettingModes() !void {
+    var set: Set = undefined;
+    try set.init(.own_without_wal, true);
+    defer set.deinit();
+    touched = &set;
+    defer touched = null;
+    cwal.test_delay.point_hook = setModes;
+    defer cwal.test_delay.point_hook = null;
+    var db = try openWaiting(set.main);
+    db.deinit();
+    try testing.expect(touched == null);
+    try set.expectNone();
+}
+
+// Windows has no change time that moves alone, and no owner that SQLite sets.
+const has_modes = cwal_set.available and cwal.hooks and @import("builtin").os.tag != .windows;
+
+test "#945: recovery drops a commit although the change time of the files moves" {
+    if (!has_modes) return error.SkipZigTest;
+    setMutation("dropped-twice");
+    defer setMutation("");
+    try openSettingModes();
+}
+
+test "#945 mutation cut-by-ctime: it takes that for another program" {
+    if (!has_modes) return error.SkipZigTest;
+    setMutation("cut-by-ctime,dropped-twice");
+    defer setMutation("");
+    try testing.expectError(error.Busy, openSettingModes());
 }
 
 const both = "begin; insert into t values (2); insert into vector_store.x values (2); insert into vector_store_images.x values (2); commit";
