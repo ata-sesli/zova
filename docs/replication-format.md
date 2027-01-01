@@ -281,6 +281,17 @@ left by a cut that did not finish: the next cut truncates or removes them.
 Retention removes whole segments before `first_k` (see "Retention" below);
 `disableReplication` removes them with the directory.
 
+An envelope is found by walking the envelope headers of its segment. An open
+handle remembers in memory where the envelope it read last lies and goes on
+from there, so reading in order walks past no envelope. It checks the headers
+from that place on. If anything there does not fit, it walks from the
+segment's start, and the read returns what that walk finds. So a handle that
+is already past a damaged header still reads the undamaged envelopes after
+it; a handle that has read none of them fails with
+`ReplicationFormatCorrupt`.
+Before a cut truncates bytes after an envelope that it found this way, it
+checks that whole envelope, including its `crc`.
+
 ### Retention
 
 The source keeps history for **registered standbys** (#364), named by the
