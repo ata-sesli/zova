@@ -5,7 +5,8 @@
 const std = @import("std");
 const testing = std.testing;
 const cwal_set = @import("database/cwal_set.zig");
-const os = @import("cwal/cwal.zig").os;
+const cwal = @import("cwal/cwal.zig");
+const os = cwal.os;
 const format = @import("replication_format.zig");
 const sidecar_module = if (cwal_set.available) @import("replication_sidecar.zig") else struct {};
 const testingDbPath = @import("zova_test_support.zig").testingDbPath;
@@ -444,4 +445,243 @@ test "damage other than a torn tail, or a gap after the record, needs bootstrap"
         }
         try testing.expectError(error.ReplicationNeedsBootstrap, sidecar_module.Sidecar.open(testing.allocator, dir.main));
     }
+}
+
+fn readWhole(path: [:0]const u8) ![]u8 {
+    const bytes = try testing.allocator.alloc(u8, @intCast(try fileLen(path)));
+    errdefer testing.allocator.free(bytes);
+    const fd = try os.open(path, .{});
+    defer os.close(fd);
+    try sidecar_module.readExact(fd, bytes, 0);
+    return bytes;
+}
+
+fn writeWhole(path: [:0]const u8, bytes: []const u8) !void {
+    try truncateTo(path, bytes.len);
+    const fd = try os.open(path, .{ .access = .read_write });
+    defer os.close(fd);
+    try sidecar_module.writeAll(fd, bytes, 0);
+}
+
+/// Envelope k of the main-only history with 1 to 4 pages, so that envelopes
+/// have different lengths.
+fn variedDelta(k: u64) ![]u8 {
+    return envelope(testing.allocator, history, k, &.{.{ .cumulative = 4 + k, .pages = ([_]u32{ 1, 2, 3, 4 })[0 .. 1 + k * 7 % 4] }});
+}
+
+/// What the standby reads to apply one envelope of `len` bytes: the
+/// segment's header, the envelope's length, the envelope.
+fn readCost(len: usize) u64 {
+    return format.segment_header_len + format.declared_len_end + len;
+}
+
+/// A standby's envelope store under a sequence of steps, and what each read
+/// must return and cost (#946).
+const ReadModel = struct {
+    dir: TestDir,
+    sidecar: sidecar_module.Sidecar,
+    received: u64 = 0,
+    applied: u64 = 0,
+    limit: u64,
+    is_open: bool = false,
+
+    fn init(model: *ReadModel, limit: u64) !void {
+        model.* = .{ .dir = .{ .tmp = undefined }, .sidecar = undefined, .limit = limit };
+        try model.dir.init();
+        errdefer model.dir.tmp.cleanup();
+        const initial = initialRecord(0, false);
+        try sidecar_module.Sidecar.create(model.dir.main, &initial);
+        try model.open();
+    }
+
+    fn deinit(model: *ReadModel) void {
+        if (model.is_open) model.sidecar.close();
+        model.dir.tmp.cleanup();
+    }
+
+    fn open(model: *ReadModel) !void {
+        model.sidecar = try sidecar_module.Sidecar.open(testing.allocator, model.dir.main);
+        model.sidecar.segment_limit = model.limit;
+        model.is_open = true;
+    }
+
+    fn reopen(model: *ReadModel) !void {
+        model.sidecar.close();
+        model.is_open = false;
+        try model.open();
+        try testing.expectEqual(model.received, model.sidecar.received().k);
+        try testing.expectEqual(model.applied, model.sidecar.record.k);
+    }
+
+    fn receive(model: *ReadModel) !void {
+        const bytes = try variedDelta(model.received + 1);
+        defer testing.allocator.free(bytes);
+        try testing.expect(try model.sidecar.receive(bytes));
+        model.received += 1;
+    }
+
+    /// Read up to `max` envelopes after the applied one as an apply does, the
+    /// record after each. With `failed` the last one's apply fails.
+    fn apply(model: *ReadModel, max: usize, failed: bool) !void {
+        var cursor = model.sidecar.envelopes(model.applied);
+        defer cursor.deinit();
+        for (0..max) |i| {
+            const before = sidecar_module.test_store_reads;
+            const view = (try cursor.next()) orelse {
+                try testing.expectEqual(model.received, model.applied);
+                return;
+            };
+            const want = try variedDelta(model.applied + 1);
+            defer testing.allocator.free(want);
+            try testing.expectEqualSlices(u8, want, view.bytes);
+            if (cwal.hooks) {
+                try testing.expectEqual(readCost(want.len), sidecar_module.test_store_reads.bytes - before.bytes);
+                try testing.expectEqual(before.passed, sidecar_module.test_store_reads.passed);
+            }
+            if (failed and i == max - 1) return;
+            model.applied += 1;
+            var record = initialRecord(model.applied, false);
+            record.cut_generation = 0;
+            try model.sidecar.writeRecord(&record);
+        }
+    }
+
+    /// An append that a crash cut short, found by the next open.
+    fn tornAppend(model: *ReadModel) !void {
+        if (model.sidecar.segments.items.len == 0) return;
+        const tail = model.sidecar.segments.items[model.sidecar.segments.items.len - 1];
+        const bytes = try variedDelta(model.received + 1);
+        defer testing.allocator.free(bytes);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const fd = try os.open(try model.dir.segment(&buffer, tail.first_k), .{ .access = .read_write });
+        {
+            defer os.close(fd);
+            try sidecar_module.writeAll(fd, bytes[0 .. bytes.len - 1], tail.len);
+        }
+        try model.reopen();
+    }
+};
+
+/// Steps in a random order, over segments of one, few or many envelopes.
+fn randomReads(seed: u64, step: *usize) !void {
+    var random_state: std.Random.DefaultPrng = .init(seed);
+    const random = random_state.random();
+    var model: ReadModel = undefined;
+    // An envelope has 624 to 2172 bytes.
+    try model.init(([_]u64{ 1, 3000, 9000, 1 << 20 })[seed % 4]);
+    defer model.deinit();
+    while (step.* < 150) : (step.* += 1) switch (random.uintLessThan(u8, 16)) {
+        0...6 => try model.receive(),
+        7...10 => try model.apply(1, false),
+        11 => try model.apply(random.intRangeAtMost(usize, 1, 5), true),
+        12 => try model.apply(random.intRangeAtMost(usize, 2, 9), false),
+        13 => try model.apply(1, true),
+        14 => try model.reopen(),
+        else => try model.tornAppend(),
+    };
+}
+
+test "#946 an apply reads the envelopes it applies and no others, in any order of receives, applies, failures and opens" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for (0..24) |seed| {
+        var step: usize = 0;
+        errdefer std.debug.print("#946 seed {d}, step {d}\n", .{ seed, step });
+        try randomReads(seed, &step);
+    }
+}
+
+test "#946 each wrong place for the next envelope is found" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    defer cwal.fault.mutate = "";
+    for ([_][]const u8{ "apply-place-kept", "apply-place-past", "apply-place-other-segment", "apply-place-not-loaded" }) |name| {
+        cwal.fault.mutate = name;
+        for (0..24) |seed| {
+            var step: usize = 0;
+            randomReads(seed, &step) catch break;
+        } else {
+            std.debug.print("{s}: not found\n", .{name});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "#946 an envelope changed behind the standby's back needs bootstrap, and is not handed out" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const Change = enum { page, length, longer, magic, k, other_history, cut_short, header_history, header_first_k };
+    // Three envelopes; the second is the next to apply, or the last is.
+    for (std.enums.values(Change)) |change| for ([_]u64{ 2, 3 }) |next| {
+        var dir: TestDir = .{ .tmp = undefined };
+        try dir.init();
+        defer dir.tmp.cleanup();
+        const initial = initialRecord(0, false);
+        try sidecar_module.Sidecar.create(dir.main, &initial);
+        var sidecar = try sidecar_module.Sidecar.open(testing.allocator, dir.main);
+        defer sidecar.close();
+        for (1..4) |k| try testing.expect(try receiveMain(&sidecar, k));
+        const one = try mainDelta(1);
+        defer testing.allocator.free(one);
+        {
+            var cursor = sidecar.envelopes(0);
+            defer cursor.deinit();
+            for (1..next) |k| try testing.expectEqual(k, (try cursor.next()).?.k);
+        }
+        const at = format.segment_header_len + (next - 1) * one.len;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const segment = try dir.segment(&buffer, 1);
+        const stored = try readWhole(segment);
+        defer testing.allocator.free(stored);
+        switch (change) {
+            .page => try flipByte(segment, at + one.len - 20),
+            .length => try flipByte(segment, at + 8),
+            .longer => try flipByte(segment, at + 15),
+            .magic => try flipByte(segment, at),
+            // Valid envelopes of the same length in its place.
+            .k, .other_history => {
+                const other = try envelope(testing.allocator, if (change == .k) history else other_history, if (change == .k) 7 else next, &.{.{ .cumulative = 4 + next }});
+                defer testing.allocator.free(other);
+                try testing.expectEqual(one.len, other.len);
+                const fd = try os.open(segment, .{ .access = .read_write });
+                defer os.close(fd);
+                try sidecar_module.writeAll(fd, other, at);
+            },
+            .cut_short => try truncateTo(segment, at + one.len - 1),
+            .header_history, .header_first_k => {
+                const fd = try os.open(segment, .{ .access = .read_write });
+                defer os.close(fd);
+                var header: [format.segment_header_len]u8 = undefined;
+                (format.SegmentHeader{ .role = .standby, .history_id = if (change == .header_history) other_history else history, .first_k = if (change == .header_first_k) 2 else 1 }).encode(&header);
+                try sidecar_module.writeAll(fd, &header, 0);
+            },
+        }
+        // Also when it is tried again, by this cursor or another one.
+        for (0..2) |_| {
+            var cursor = sidecar.envelopes(next - 1);
+            defer cursor.deinit();
+            for (0..2) |_| try testing.expectError(error.ReplicationNeedsBootstrap, cursor.next());
+        }
+        // With the file as it was, each envelope is there again.
+        const changed = try readWhole(segment);
+        defer testing.allocator.free(changed);
+        try writeWhole(segment, stored);
+        {
+            var cursor = sidecar.envelopes(next - 1);
+            defer cursor.deinit();
+            for (next..4) |k| try testing.expectEqual(k, (try cursor.next()).?.k);
+            try testing.expect(try cursor.next() == null);
+        }
+        try writeWhole(segment, changed);
+        // The next open refuses it too, or where no envelope can be found
+        // after it, takes it for a torn append.
+        sidecar.close();
+        if (sidecar_module.Sidecar.open(testing.allocator, dir.main)) |opened| {
+            sidecar = opened;
+            try testing.expect(next == 3 or change == .length or change == .longer or change == .cut_short);
+            try testing.expectEqual(next - 1, sidecar.received().k);
+        } else |err| {
+            try testing.expectEqual(error.ReplicationNeedsBootstrap, err);
+            // `defer` closes it.
+            try os.unlink(segment);
+            sidecar = try sidecar_module.Sidecar.open(testing.allocator, dir.main);
+        }
+    };
 }
