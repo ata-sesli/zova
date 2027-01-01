@@ -547,11 +547,15 @@ fn checkPrepared(body: []const u8, off: usize, slots: u32, page_sizes: *const [m
     return at;
 }
 
+/// Where the `length` field of an envelope ends.
+pub const declared_len_end = 16;
+
 /// The `length` field of a record that starts with an envelope's magic and
 /// version, or null when `bytes` is too short to tell. It is not checked:
-/// a segment reader uses it to look past a record that fails `decode`.
+/// a segment reader uses it to look past a record that fails `decode`, the
+/// standby's envelope store to read one envelope.
 pub fn declaredLen(bytes: []const u8) ?u64 {
-    if (bytes.len < 16) return null;
+    if (bytes.len < declared_len_end) return null;
     return get64(bytes, 8);
 }
 

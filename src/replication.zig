@@ -296,7 +296,9 @@ pub const Standby = struct {
 
     /// Apply up to `max_envelopes` received envelopes in order, each
     /// atomically; 0 applies every received envelope. Returns how many it
-    /// applied. After an error, close the handle and open the standby
+    /// applied. Reads and checks the envelopes it applies only;
+    /// `ReplicationNeedsBootstrap` if one was damaged since it was received.
+    /// After an error, close the handle and open the standby
     /// again, which redoes what the failed apply left.
     pub fn apply(self: *Standby, max_envelopes: usize) Error!usize {
         if (!cwal_set.available) unreachable;

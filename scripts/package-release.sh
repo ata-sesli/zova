@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 usage() {
     echo "usage: scripts/package-release.sh <version> [out-dir]" >&2
-    echo "example: scripts/package-release.sh 2.0.0-alpha.4" >&2
+    echo "example: scripts/package-release.sh 2.0.0-alpha.5" >&2
 }
 
 run() {

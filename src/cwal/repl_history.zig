@@ -89,6 +89,40 @@ pub const Cache = struct {
     }
 };
 
+/// Where an envelope that a `Source` read lies (#948). The next read goes on
+/// from it instead of walking the segment from its start. It stays right while
+/// the history and the segment are the same: it is of an envelope up to
+/// `durable_k`, and a torn append, its repair and the next cut change only
+/// bytes after that one. Each use still checks the envelope's header in the
+/// file, and takes its length from there. `k` 0: none.
+pub const Place = struct {
+    history_id: [16]u8 = @splat(0),
+    first_k: u64 = 0,
+    k: u64 = 0,
+    off: u64 = 0,
+    len: u64 = 0,
+
+    /// Where to go on from for envelope `k` of segment `first_k`: this
+    /// envelope or the one after it. Null if the place does not help.
+    fn start(place: *const Place, src: *const Source, first_k: u64, k: u64) ?Start {
+        if (place.k == 0 or place.k > k) return null;
+        // Test mutations (#948): a place of another segment or history.
+        if (place.first_k != first_k and !(cwal.hooks and cwal.fault.mutated("seek-place-other-segment"))) return null;
+        if (!std.mem.eql(u8, &place.history_id, &src.state.history_id) and !(cwal.hooks and cwal.fault.mutated("seek-place-other-history"))) return null;
+        if (place.k == k) return .{ .k = k, .off = place.off };
+        // Test mutation: the place is not moved on.
+        const kept = cwal.hooks and cwal.fault.mutated("seek-place-kept");
+        return .{ .k = place.k + 1, .off = if (kept) place.off else place.off + place.len };
+    }
+};
+
+/// Where a walk over envelope headers starts: envelope `k` at `off`.
+const Start = struct { k: u64, off: u64 };
+
+/// Test observation (#948): envelopes that reads on this thread walked past,
+/// and reads done again from the segment's start.
+pub threadlocal var test_seeks: struct { passed: u64 = 0, again: u64 = 0 } = .{};
+
 /// Refuse to extend or read past an invalidated history.
 fn refuseInvalidated(src: *const Source) Error!void {
     if (src.state.invalidation) |inval| {
@@ -217,6 +251,7 @@ pub fn cut(src: *Source, members: *const [max_members]?Member, register: ?[]cons
         return err;
     };
     cache.k = k;
+    src.last_place = .{ .history_id = src.state.history_id, .first_k = cache.first_k, .k = k, .off = cache.end, .len = len };
     cache.end += len;
     for (&cache.prev, members, &plans) |*prev, maybe, p| {
         prev.* = if (maybe != null) .{ .incarnation = p.?.incarnation, .cumulative = p.?.cumulative, .db_pages = p.?.db_pages } else null;
@@ -540,19 +575,22 @@ fn checkHeader(src: *const Source, fd: c_int, first_k: u64) Error!void {
     if (header.role != .source or header.first_k != first_k or !std.mem.eql(u8, &header.history_id, &src.state.history_id)) return error.ReplicationStateCorrupt;
 }
 
-/// The offset of envelope `k` in segment `fd` that starts at `first_k`,
-/// and its length, walking the envelope headers.
-fn seek(src: *const Source, fd: c_int, first_k: u64, k: u64) Error!struct { off: u64, len: u64 } {
-    var off: u64 = format.segment_header_len;
-    var at = first_k;
+/// Envelope `k` in segment `fd` that starts at `first_k`, walking the
+/// envelope headers from `from`.
+fn seek(src: *const Source, fd: c_int, first_k: u64, from: Start, k: u64) Error!Place {
+    var off = from.off;
+    var at = from.k;
     while (true) : (at += 1) {
         var h: [format.envelope_header_len]u8 = undefined;
         try repl_source.readAll(fd, &h, off);
         if (!std.mem.eql(u8, h[0..4], format.envelope_magic)) return error.ReplicationStateCorrupt;
         if (get32(&h, 4) != format.format_version) return error.UnsupportedZovaVersion;
         const len = get64(&h, 8);
-        if (len < format.min_envelope_len or get64(&h, 32) != at or !std.mem.eql(u8, h[16..32], &src.state.history_id)) return error.ReplicationStateCorrupt;
-        if (at == k) return .{ .off = off, .len = len };
+        // Test mutation (#948): another envelope's header is taken.
+        const other = cwal.hooks and cwal.fault.mutated("seek-place-unchecked");
+        if (len < format.min_envelope_len or (get64(&h, 32) != at and !other) or !std.mem.eql(u8, h[16..32], &src.state.history_id)) return error.ReplicationStateCorrupt;
+        if (at == k) return .{ .history_id = src.state.history_id, .first_k = first_k, .k = k, .off = off, .len = len };
+        if (cwal.hooks) test_seeks.passed += 1;
         off += len;
     }
 }
@@ -586,9 +624,10 @@ fn loadCache(src: *Source) Error!void {
         const first_k = holder orelse return error.ReplicationStateCorrupt;
         var buf: [max_path_bytes]u8 = undefined;
         const path = try segmentPath(src, first_k, &buf);
+        // badbox-ignore zig/unopened-as-invalid: #948 keeps the error of a listed segment that does not open
         const fd = os.open(path, .{ .access = .read_write }) catch return error.ReplicationStateCorrupt;
         errdefer os.close(fd);
-        const last = try readEntries(src, fd, first_k, k, &next.prev);
+        const last = try readEntries(src, fd, first_k, k, &next.prev, .cut);
         next.fd = fd;
         next.first_k = first_k;
         next.end = last.off + last.len;
@@ -599,10 +638,46 @@ fn loadCache(src: *Source) Error!void {
 }
 
 /// Read envelope `k`'s entry headers from segment `fd` that starts at
-/// `first_k` into `prev`; returns where the envelope is.
-fn readEntries(src: *const Source, fd: c_int, first_k: u64, k: u64, prev: *[max_members]?Prev) Error!struct { off: u64, len: u64 } {
+/// `first_k` into `prev`; returns where the envelope is. `use` `.cut`: the
+/// caller cuts the file at the envelope's end, so one that was found from a
+/// remembered place is checked in full.
+fn readEntries(src: *Source, fd: c_int, first_k: u64, k: u64, prev: *[max_members]?Prev, use: enum { read, cut }) Error!Place {
     try checkHeader(src, fd, first_k);
-    const last = try seek(src, fd, first_k, k);
+    const found = goOn: {
+        const from = src.last_place.start(src, first_k, k) orelse break :goOn null;
+        if (entriesFrom(src, fd, first_k, from, k, prev)) |place| {
+            // Test mutation (#948): the file is cut at a place not checked.
+            const unchecked = cwal.hooks and cwal.fault.mutated("seek-cut-unchecked");
+            if (use == .read or unchecked or envelopeAt(fd, &place)) break :goOn place;
+        } else |_| {}
+        if (cwal.hooks) test_seeks.again += 1;
+        break :goOn null;
+    };
+    src.last_place = found orelse try entriesFrom(src, fd, first_k, .{ .k = first_k, .off = format.segment_header_len }, k, prev);
+    return src.last_place;
+}
+
+/// Whether the whole envelope `place.k` lies at `place`.
+fn envelopeAt(fd: c_int, place: *const Place) bool {
+    var crc = crc32c.init();
+    var buf: [64 * 1024]u8 = undefined;
+    const end = place.off + place.len - format.crc_len;
+    var off = place.off;
+    while (off < end) {
+        const part = buf[0..@intCast(@min(buf.len, end - off))];
+        repl_source.readAll(fd, part, off) catch return false;
+        if (off == place.off and get64(part, 32) != place.k) return false;
+        crc.update(part);
+        off += part.len;
+    }
+    repl_source.readAll(fd, buf[0..format.crc_len], end) catch return false;
+    return get32(&buf, 0) == crc.final();
+}
+
+/// Find envelope `k` from `from` and read its entry headers.
+fn entriesFrom(src: *const Source, fd: c_int, first_k: u64, from: Start, k: u64, prev: *[max_members]?Prev) Error!Place {
+    prev.* = @splat(null);
+    const last = try seek(src, fd, first_k, from, k);
     var h: [format.envelope_header_len]u8 = undefined;
     try repl_source.readAll(fd, &h, last.off);
     var off = last.off + format.envelope_header_len;
@@ -620,7 +695,7 @@ fn readEntries(src: *const Source, fd: c_int, first_k: u64, k: u64, prev: *[max_
     const end = off + format.crc_len;
     const has_records = get32(&h, 44) != 0;
     if (if (has_records) end >= last.off + last.len else end != last.off + last.len) return error.ReplicationStateCorrupt;
-    return .{ .off = last.off, .len = last.len };
+    return last;
 }
 
 /// Every slot's entry in envelope `durable_k`, read without writing: the
@@ -646,9 +721,10 @@ fn lastCut(src: *Source, prev: *[max_members]?Prev) Error!void {
     const first_k = holder orelse return error.ReplicationStateCorrupt;
     var buf: [max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
+    // badbox-ignore zig/unopened-as-invalid: #948 keeps the error of a listed segment that does not open
     const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
     defer os.close(fd);
-    _ = try readEntries(src, fd, first_k, k, prev);
+    _ = try readEntries(src, fd, first_k, k, prev, .read);
 }
 
 /// Start segment `first_k` for envelope `first_k`. Made durable with the
@@ -855,7 +931,7 @@ pub fn retainAfterOptions(src: *Source, before: *const repl_state.State) Error!v
 // ---------------------------------------------------------------------
 
 /// Envelope `k` of history `history_id`, in `allocator`'s memory. Takes
-/// the state lock.
+/// the state lock. Reading in order walks past no envelope (#948).
 pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]u8, k: u64) Error![]u8 {
     _ = try src.lock(true);
     defer src.unlock();
@@ -875,10 +951,22 @@ pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]
     const first_k = holder orelse return error.ReplicationStateCorrupt;
     var buf: [max_path_bytes]u8 = undefined;
     const path = try segmentPath(src, first_k, &buf);
+    // badbox-ignore zig/unopened-as-invalid: #948 keeps the error of a listed segment that does not open
     const fd = os.open(path, .{}) catch return error.ReplicationStateCorrupt;
     defer os.close(fd);
     try checkHeader(src, fd, first_k);
-    const at = try seek(src, fd, first_k, k);
+    // What is wrong from the place on is reported as a read from the
+    // segment's start finds it.
+    if (src.sent_place.start(src, first_k, k)) |from| {
+        if (envelopeFrom(src, allocator, fd, first_k, from, k)) |bytes| return bytes else |_| {}
+        if (cwal.hooks) test_seeks.again += 1;
+    }
+    return envelopeFrom(src, allocator, fd, first_k, .{ .k = first_k, .off = format.segment_header_len }, k);
+}
+
+/// Read and check envelope `k` of segment `fd`, found from `from`.
+fn envelopeFrom(src: *Source, allocator: std.mem.Allocator, fd: c_int, first_k: u64, from: Start, k: u64) Error![]u8 {
+    const at = try seek(src, fd, first_k, from, k);
     const bytes = allocator.alloc(u8, std.math.cast(usize, at.len) orelse return error.Io) catch return error.Io;
     errdefer allocator.free(bytes);
     try repl_source.readAll(fd, bytes, at.off);
@@ -886,6 +974,7 @@ pub fn readEnvelope(src: *Source, allocator: std.mem.Allocator, history_id: [16]
         error.UnsupportedZovaVersion => return error.UnsupportedZovaVersion,
         error.ReplicationFormatCorrupt => return error.ReplicationStateCorrupt,
     };
+    src.sent_place = at;
     return bytes;
 }
 

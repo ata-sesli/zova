@@ -309,6 +309,11 @@ pub const Source = struct {
     overwrite_empty_seal: bool = false,
     /// Segments and the last envelope's entries (#360 part 2).
     history: repl_history.Cache = .{},
+    /// Where the envelope read last lies (#948): for a caller that sends
+    /// envelopes, and for a cut or token, which needs the last one. Not in
+    /// `history`, which a cut by another handle resets.
+    sent_place: repl_history.Place = .{},
+    last_place: repl_history.Place = .{},
     /// A segment takes no further envelope once it reaches this size
     /// (tests lower it).
     rotate_bytes: u64 = repl_history.default_rotate_bytes,

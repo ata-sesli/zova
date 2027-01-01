@@ -10,7 +10,7 @@ Rust ownership, error handling, and safe containers.
 
 ```toml
 [dependencies]
-zova = "2.0.0-alpha.4"
+zova = "2.0.0-alpha.5"
 ```
 
 The crate builds Zova's native C ABI through `zova-sys`, so users need Rust,

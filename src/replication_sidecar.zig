@@ -637,6 +637,13 @@ const Segment = struct {
     len: u64,
 };
 
+/// Test observation (#946): what cursors read on this thread, and the
+/// envelopes they passed over to find one.
+pub threadlocal var test_store_reads: struct { bytes: u64 = 0, passed: u64 = 0 } = .{};
+
+/// Where envelope `k` lies in its segment.
+const Place = struct { k: u64, off: u64, len: u64 };
+
 pub const Sidecar = struct {
     allocator: std.mem.Allocator,
     /// `<main>-standby`.
@@ -655,6 +662,10 @@ pub const Sidecar = struct {
     received_cut: Cut,
     /// The open set at `received_k`.
     received_open: OpenSet,
+    /// The envelope a cursor read last, or at open the last one stored that
+    /// the record covers; `k` 0: none. The next apply starts there instead of
+    /// reading the segment up to it (#946).
+    last_read: Place = .{ .k = 0, .off = 0, .len = 0 },
     segment_limit: u64 = default_segment_limit,
     /// Set by a failed write: the bytes it wrote may be visible without being
     /// durable. Every later write is refused; the caller closes this handle
@@ -902,15 +913,15 @@ pub const Sidecar = struct {
     }
 
     /// Read the envelopes after `after_k` in order (for apply and redo).
-    pub fn envelopes(self: *const Sidecar, after_k: u64) Cursor {
+    pub fn envelopes(self: *Sidecar, after_k: u64) Cursor {
         return .{ .sidecar = self, .next_k = after_k + 1 };
     }
 
     pub const Cursor = struct {
-        sidecar: *const Sidecar,
+        sidecar: *Sidecar,
         next_k: u64,
+        /// As long as the longest envelope read so far.
         buffer: []u8 = &.{},
-        reader: ?format.SegmentReader = null,
 
         pub fn deinit(cursor: *Cursor) void {
             cursor.sidecar.allocator.free(cursor.buffer);
@@ -918,38 +929,92 @@ pub const Sidecar = struct {
         }
 
         /// The next stored envelope, or null after `received`. The view
-        /// borrows the cursor's buffer until the next call.
+        /// borrows the cursor's buffer until the next call. Reads and checks
+        /// this envelope only (#946). The store was checked at open and only
+        /// grows: a segment without the envelope was changed behind the
+        /// standby's back.
         pub fn next(cursor: *Cursor) Error!?format.EnvelopeView {
             const sidecar = cursor.sidecar;
-            if (cursor.next_k > sidecar.received_k) return null;
-            var loaded = false;
-            while (true) {
-                if (cursor.reader) |*reader| {
-                    switch (try reader.next()) {
-                        .envelope => |view| {
-                            if (view.k < cursor.next_k) continue;
-                            if (view.k != cursor.next_k) return error.ReplicationNeedsBootstrap;
-                            cursor.next_k += 1;
-                            return view;
-                        },
-                        // The store was checked at open and only grows: a
-                        // segment just read that lacks the envelope was
-                        // changed behind the standby's back.
-                        .end, .torn => if (loaded) return error.ReplicationNeedsBootstrap,
-                    }
-                }
-                const segment = for (sidecar.segments.items) |s| {
-                    if (s.first_k <= cursor.next_k and cursor.next_k <= s.last_k) break s;
-                } else return error.ReplicationNeedsBootstrap;
+            const k = cursor.next_k;
+            if (k > sidecar.received_k) return null;
+            const segment = for (sidecar.segments.items) |s| {
+                if (s.first_k <= k and k <= s.last_k) break s;
+            } else return error.ReplicationNeedsBootstrap;
+            // Closed again before the envelope is applied: the record written
+            // then can delete the segment.
+            const fd = try sidecar.openSegment(segment.first_k, .{});
+            defer os.close(fd);
+            try sidecar.checkSegmentHeader(fd, segment.first_k);
+            const place = try sidecar.find(fd, segment, k);
+            if (place.len > cursor.buffer.len) {
                 sidecar.allocator.free(cursor.buffer);
                 cursor.buffer = &.{};
-                cursor.reader = null;
-                cursor.buffer = try sidecar.readSegment(segment);
-                cursor.reader = format.SegmentReader.init(cursor.buffer) catch return error.ReplicationNeedsBootstrap;
-                loaded = true;
+                cursor.buffer = sidecar.allocator.alloc(u8, std.math.cast(usize, place.len) orelse return error.NoMemory) catch return error.NoMemory;
             }
+            const bytes = cursor.buffer[0..@intCast(place.len)];
+            try readStored(fd, bytes, place.off);
+            const view = format.decode(bytes) catch |err| switch (err) {
+                error.UnsupportedZovaVersion => return err,
+                error.ReplicationFormatCorrupt => return error.ReplicationNeedsBootstrap,
+            };
+            if (view.k != k or !std.mem.eql(u8, &view.history_id, &sidecar.record.history_id)) return error.ReplicationNeedsBootstrap;
+            sidecar.last_read = place;
+            cursor.next_k += 1;
+            return view;
         }
     };
+
+    /// Read `bytes` of an open segment for a cursor.
+    fn readStored(fd: c_int, bytes: []u8, off: u64) Error!void {
+        readExact(fd, bytes, off) catch return error.ReplicationNeedsBootstrap;
+        if (cwal.hooks) test_store_reads.bytes += bytes.len;
+    }
+
+    /// Check the header of segment `first_k`, open as `fd`.
+    fn checkSegmentHeader(self: *const Sidecar, fd: c_int, first_k: u64) Error!void {
+        var bytes: [format.segment_header_len]u8 = undefined;
+        try readStored(fd, &bytes, 0);
+        const header = format.SegmentHeader.decode(&bytes) catch return error.ReplicationNeedsBootstrap;
+        if (!self.ownSegment(&header, first_k)) return error.ReplicationNeedsBootstrap;
+    }
+
+    /// Whether `header` is that of this standby's segment `first_k`.
+    fn ownSegment(self: *const Sidecar, header: *const format.SegmentHeader, first_k: u64) bool {
+        return header.role == .standby and header.first_k == first_k and std.mem.eql(u8, &header.history_id, &self.record.history_id);
+    }
+
+    /// Where envelope `k` lies in `segment`, open as `fd`: from the envelope
+    /// read last if that is this one or an earlier one of the segment, else
+    /// from the segment's start. An apply, a redo and a promotion go on where
+    /// the last one ended and pass over no envelope. Reads declared lengths
+    /// only, and nothing past `segment.len`: what a failed receive left there
+    /// is not stored.
+    fn find(self: *const Sidecar, fd: c_int, segment: Segment, k: u64) Error!Place {
+        var at: Place = .{ .k = segment.first_k, .off = format.segment_header_len, .len = 0 };
+        const last = self.last_read;
+        // Test mutations (#946): the place is not moved on for the next
+        // envelope, it is moved on although this envelope is read again, or
+        // it is used in another segment.
+        const kept = cwal.hooks and cwal.fault.mutated("apply-place-kept");
+        const past = cwal.hooks and cwal.fault.mutated("apply-place-past");
+        const other = cwal.hooks and last.k != 0 and cwal.fault.mutated("apply-place-other-segment");
+        if (last.k == k) {
+            at = last;
+            if (past) at.off += last.len;
+        } else if (last.k < k and (last.k >= segment.first_k or other)) {
+            at = .{ .k = last.k + 1, .off = if (kept) last.off else last.off + last.len, .len = 0 };
+        }
+        while (true) {
+            var start: [format.declared_len_end]u8 = undefined;
+            if (at.off > segment.len or segment.len - at.off < format.min_envelope_len) return error.ReplicationNeedsBootstrap;
+            try readStored(fd, &start, at.off);
+            at.len = format.declaredLen(&start) orelse return error.ReplicationNeedsBootstrap;
+            if (at.len < format.min_envelope_len or at.len > segment.len - at.off) return error.ReplicationNeedsBootstrap;
+            if (at.k >= k) return .{ .k = k, .off = at.off, .len = at.len };
+            if (cwal.hooks) test_store_reads.passed += 1;
+            at = .{ .k = at.k + 1, .off = at.off + at.len, .len = 0 };
+        }
+    }
 
     fn reached(self: *Sidecar, event: Event) Error!void {
         switch (event) {
@@ -1012,16 +1077,6 @@ pub const Sidecar = struct {
         }
     }
 
-    fn readSegment(self: *const Sidecar, segment: Segment) Error![]u8 {
-        const fd = try self.openSegment(segment.first_k, .{});
-        defer os.close(fd);
-        const len = std.math.cast(usize, segment.len) orelse return error.NoMemory;
-        const bytes = self.allocator.alloc(u8, len) catch return error.NoMemory;
-        errdefer self.allocator.free(bytes);
-        readExact(fd, bytes, 0) catch return error.ReplicationNeedsBootstrap;
-        return bytes;
-    }
-
     /// Open-time check of the envelope store (see the module comment).
     fn recoverStore(self: *Sidecar) Error!void {
         var names: std.ArrayList(u64) = .empty;
@@ -1050,7 +1105,7 @@ pub const Sidecar = struct {
                     return error.ReplicationNeedsBootstrap;
                 },
             };
-            if (reader.header.role != .standby or reader.header.first_k != first_k or !std.mem.eql(u8, &reader.header.history_id, &self.record.history_id)) return error.ReplicationNeedsBootstrap;
+            if (!self.ownSegment(&reader.header, first_k)) return error.ReplicationNeedsBootstrap;
             if (self.segments.items.len != 0) {
                 const previous = self.segments.items[self.segments.items.len - 1];
                 if (first_k != previous.last_k + 1) return error.ReplicationNeedsBootstrap;
@@ -1076,7 +1131,12 @@ pub const Sidecar = struct {
                         segment.last_k = view.k;
                         segment.len = reader.off;
                         tail = view.bytes;
-                        if (view.k <= self.record.k) continue;
+                        if (view.k <= self.record.k) {
+                            // Test mutation (#946): the next apply does not
+                            // know where its envelope is.
+                            if (!(cwal.hooks and cwal.fault.mutated("apply-place-not-loaded"))) self.last_read = .{ .k = view.k, .off = segment.len - view.bytes.len, .len = view.bytes.len };
+                            continue;
+                        }
                         if (view.k != self.received_k + 1) return error.ReplicationNeedsBootstrap;
                         checkContinues(&self.received_cut, view) catch return error.ReplicationNeedsBootstrap;
                         self.received_k = view.k;

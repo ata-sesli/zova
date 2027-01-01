@@ -37,7 +37,7 @@ node tests/runtime-smoke.mjs
 bun tests/runtime-smoke.mjs
 ```
 
-Install the published package with (`2.0.0-alpha.4` is a prerelease under the
+Install the published package with (`2.0.0-alpha.5` is a prerelease under the
 `next` tag; without the tag, npm installs 1.6.1):
 
 ```sh

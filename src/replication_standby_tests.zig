@@ -435,6 +435,106 @@ test "redo: a failure at each apply point, also during redo, converges to the so
     }
 }
 
+/// Apply with `max` and expect what it applied and that it read only
+/// `envelopes`, or with `failed` that it fails with that error at the last.
+fn expectApply(applier: *standby.Applier, max: usize, envelopes: []const []const u8, failed: ?anyerror) !void {
+    var cost: u64 = 0;
+    for (envelopes) |bytes| cost += format.segment_header_len + format.declared_len_end + bytes.len;
+    const before = sidecar_module.test_store_reads;
+    if (failed) |err| {
+        try testing.expectError(err, applier.apply(max));
+    } else try testing.expectEqual(envelopes.len, try applier.apply(max));
+    try testing.expectEqual(cost, sidecar_module.test_store_reads.bytes - before.bytes);
+    try testing.expectEqual(before.passed, sidecar_module.test_store_reads.passed);
+}
+
+test "#946 each apply reads its own envelope, with failed applies, failed receives and opens between them" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // One envelope a segment, a few, all in one.
+    for ([_]u64{ 1, 30_000, sidecar_module.default_segment_limit }, 0..) |limit, i| {
+        const main = try std.fmt.allocPrintSentinel(a, "{s}/limit{d}.zova", .{ fixture.dir, i }, 0);
+        defer a.free(main);
+        try fixture.createStandby(main);
+        var applier = try standby.Applier.open(a, main, .{});
+        defer applier.close();
+        applier.sidecar.segment_limit = limit;
+        // A receive that fails has stored its envelope or not; a second one
+        // after the next open says so.
+        for (fixture.envelopes, 1..) |bytes, k| {
+            if (k == 3) {
+                applier.sidecar.fail_after = .envelope_written;
+                try testing.expectError(error.Io, applier.receive(bytes));
+                applier.close();
+                // The open applies the first two.
+                applier = try standby.Applier.open(a, main, .{});
+                applier.sidecar.segment_limit = limit;
+                try testing.expectEqual(@as(u64, 3), applier.appliedPosition().k);
+                try testing.expect(!try applier.receive(bytes));
+            } else try testing.expect(try applier.receive(bytes));
+        }
+        for (fixture.envelopes[3..], 4..) |bytes, k| {
+            if (k % 2 == 0) {
+                applier.fail_at = .{ .point = .before_commit, .k = k };
+                try expectApply(&applier, 0, &.{bytes}, error.Io);
+                applier.fail_at = null;
+            }
+            try expectApply(&applier, 1, &.{bytes}, null);
+        }
+        try testing.expectEqual(@as(usize, 0), try applier.apply(0));
+    }
+    for (0..3) |i| {
+        const main = try std.fmt.allocPrintSentinel(a, "{s}/limit{d}.zova", .{ fixture.dir, i }, 0);
+        defer a.free(main);
+        try fixture.expectFilesOf(main, steps.len - 1);
+    }
+}
+
+test "#946 a redo that stops in a backlog, a damaged envelope and the applies after them read no other envelope" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    {
+        var applier = try standby.Applier.open(a, fixture.main, .{});
+        defer applier.close();
+        try fixture.receiveAll(&applier);
+        try expectApply(&applier, 2, fixture.envelopes[0..2], null);
+    }
+    const passed = sidecar_module.test_store_reads.passed;
+    var applier = try standby.Applier.open(a, fixture.main, .{ .redo_max = 1 });
+    defer applier.close();
+    try testing.expectEqual(passed, sidecar_module.test_store_reads.passed);
+    try testing.expectEqual(@as(u64, 3), applier.appliedPosition().k);
+    try expectApply(&applier, 1, fixture.envelopes[3..4], null);
+
+    // Envelope 5 is damaged, and valid envelopes follow it.
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const segment = try std.fmt.bufPrintSentinel(&buffer, "{s}-standby/envelopes/{d:0>20}.seg", .{ fixture.main, 1 }, 0);
+    const stored = try readFile(a, segment);
+    defer a.free(stored);
+    const damaged = try a.dupe(u8, stored);
+    defer a.free(damaged);
+    var at: usize = format.segment_header_len;
+    for (fixture.envelopes[0..4]) |bytes| at += bytes.len;
+    damaged[at + fixture.envelopes[4].len - 10] ^= 1;
+    try writeFile(segment, damaged);
+    for (0..2) |_| {
+        try expectApply(&applier, 0, fixture.envelopes[4..5], error.ReplicationNeedsBootstrap);
+        try testing.expectEqual(@as(u64, 4), applier.appliedPosition().k);
+    }
+    try writeFile(segment, stored);
+    try expectApply(&applier, 0, fixture.envelopes[4..], null);
+    try testing.expectEqual(@as(u64, steps.len), applier.appliedPosition().k);
+    applier.close();
+    applier = try standby.Applier.open(a, fixture.main, .{});
+    try fixture.expectFilesAt(steps.len - 1);
+}
+
 test "redo: an open that fails after a bind's map record frees the map once, with any number of stores" {
     if (!cwal_set.available) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1261,6 +1361,38 @@ test "promotion waits for readers: Busy while one has the standby open, and noth
     var handle = try replication.Standby.open(a, fixture.main);
     _ = try handle.promote();
     try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "two", "a" }, .{ "two", "b" } });
+}
+
+test "#946 a promotion that is Busy applies the backlog, and the same handle goes on receiving and applying" {
+    if (!cwal_set.available or !cwal.hooks) return error.SkipZigTest;
+    var fixture: ZovaStandby = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    const a = testing.allocator;
+    var envelopes: [5][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (envelopes[0..made]) |bytes| a.free(bytes);
+    for (&envelopes, [_][]const u8{ "b", "c", "d", "e", "f" }) |*bytes, key| {
+        try sourcePut(&fixture, "one", key);
+        bytes.* = try fixture.source.cut();
+        made += 1;
+    }
+    var applier = try standby.Applier.open(a, fixture.main, .{});
+    defer applier.close();
+    const passed = sidecar_module.test_store_reads.passed;
+    {
+        var reader = try Database.openWithOptions(fixture.main, .{ .read_only = true });
+        defer reader.deinit();
+        for (envelopes[0..2]) |bytes| try testing.expect(try applier.receive(bytes));
+        try testing.expectError(error.Busy, applier.promote());
+        try testing.expectEqual(applier.receivedPosition(), applier.appliedPosition());
+        for (envelopes[2..4]) |bytes| try testing.expect(try applier.receive(bytes));
+        try expectApply(&applier, 1, envelopes[2..3], null);
+    }
+    try testing.expect(try applier.receive(envelopes[4]));
+    _ = try applier.promote();
+    try testing.expectEqual(passed, sidecar_module.test_store_reads.passed);
+    try expectPromoted(&fixture, &.{ .{ "one", "a" }, .{ "one", "b" }, .{ "one", "f" }, .{ "two", "a" } });
 }
 
 test "promotion: a fenced standby takes no envelope and opens no reader until promote finishes; an existing -stores is refused" {

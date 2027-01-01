@@ -9,8 +9,8 @@ import {
 
 describe("native binding metadata", () => {
   test("matches the current Zova release contract", () => {
-    expect(packageVersion).toBe("2.0.0-alpha.4");
-    expect(abiVersion).toBe("2.0.0-alpha.4");
+    expect(packageVersion).toBe("2.0.0-alpha.5");
+    expect(abiVersion).toBe("2.0.0-alpha.5");
     expect(formatVersion).toBe("16");
     expect(sqliteVersion).toBe("3.55.0");
   });
