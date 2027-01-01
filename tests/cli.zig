@@ -2594,7 +2594,7 @@ test "cli inspects extensions of a CWAL set as a reader beside its writer" {
         try raw.exec(
             \\insert into _zova_extensions
             \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-            \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.4', 'sql', 1, 0, '')
+            \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.5', 'sql', 1, 0, '')
         );
         try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
     }
@@ -11001,7 +11001,7 @@ test "cli migrate --dry-run reports unsupported sources and extension needs" {
         try raw.exec(
             \\insert into _zova_extensions
             \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '2.0.0-alpha.4', 'sql', 1, 0, '')
+            \\values ('dryrun', '0.1.0', '_zova_ext_dryrun_', '2.0.0-alpha.5', 'sql', 1, 0, '')
         );
         try raw.exec("create table _zova_ext_dryrun_meta (key text primary key, value text not null)");
     }
@@ -11703,7 +11703,7 @@ fn createUnavailableExtensionFixture(db_path: [:0]const u8) !void {
     try raw.exec(
         \\insert into _zova_extensions
         \\  (name, version, storage_prefix, zova_abi_min, capabilities, required, installed_at_unix, manifest_json)
-        \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.4', 'sql', 1, 0, '')
+        \\values ('test', '0.1.0', '_zova_ext_test_', '2.0.0-alpha.5', 'sql', 1, 0, '')
     );
     try raw.exec("create table _zova_ext_test_meta (key text primary key, value text not null)");
 }

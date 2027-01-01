@@ -49,11 +49,11 @@ flowchart LR
 
 ## Install
 
-`2.0.0-alpha.4` is a prerelease, so pip installs it only when you name the
+`2.0.0-alpha.5` is a prerelease, so pip installs it only when you name the
 version; without one, it installs 1.6.1:
 
 ```sh
-python -m pip install "zova==2.0.0-alpha.4"
+python -m pip install "zova==2.0.0-alpha.5"
 ```
 
 The Python package is backed by a PyO3 extension built through maturin and

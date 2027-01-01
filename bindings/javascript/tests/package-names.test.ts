@@ -52,9 +52,9 @@ describe("native npm package names", () => {
       `${JSON.stringify(
         {
           name: "zova-js",
-          version: "2.0.0-alpha.4",
+          version: "2.0.0-alpha.5",
           optionalDependencies: Object.fromEntries(
-            targets.map(({ generated }) => [generated, "2.0.0-alpha.4"]),
+            targets.map(({ generated }) => [generated, "2.0.0-alpha.5"]),
           ),
         },
         null,
@@ -78,7 +78,7 @@ describe("native npm package names", () => {
         `${JSON.stringify(
           {
             name: generated,
-            version: "2.0.0-alpha.4",
+            version: "2.0.0-alpha.5",
             marker: directory,
           },
           null,
@@ -99,7 +99,7 @@ describe("native npm package names", () => {
     );
     expect(rootPackage.optionalDependencies).toEqual(
       Object.fromEntries(
-        targets.map(({ published }) => [published, "2.0.0-alpha.4"]),
+        targets.map(({ published }) => [published, "2.0.0-alpha.5"]),
       ),
     );
 

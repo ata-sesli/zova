@@ -1,6 +1,6 @@
 {
   "name": "zova-js",
-  "version": "2.0.0-alpha.4",
+  "version": "2.0.0-alpha.5",
   "description": "JavaScript and TypeScript bindings for Zova.",
   "license": "MIT",
   "repository": {
@@ -32,10 +32,10 @@
     "access": "public"
   },
   "optionalDependencies": {
-    "zova-db-darwin-arm64": "2.0.0-alpha.4",
-    "zova-db-linux-arm64-gnu": "2.0.0-alpha.4",
-    "zova-db-linux-x64-gnu": "2.0.0-alpha.4",
-    "zova-db-windows-x64": "2.0.0-alpha.4"
+    "zova-db-darwin-arm64": "2.0.0-alpha.5",
+    "zova-db-linux-arm64-gnu": "2.0.0-alpha.5",
+    "zova-db-linux-x64-gnu": "2.0.0-alpha.5",
+    "zova-db-windows-x64": "2.0.0-alpha.5"
   },
   "scripts": {
     "build": "bun run build:native && bun run build:typescript",
