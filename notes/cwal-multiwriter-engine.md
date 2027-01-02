@@ -44,6 +44,7 @@ One-byte OFD locks:
 | 0 | page lock | EX, held only for a page update |
 | 1 + s, s = 0..30 | `R[s]`, the reservation on slot s | SH or EX |
 | 64 + w, w = 0..63 | writer slot w | EX for the life of a writable handle |
+| 256 + 64 s + p, p = 0..63 | place p in the row of those who wait for `R[s]` (#952) | EX while waiting |
 
 Slots are #291's persistent slots, so `R[s]` follows a store for its time in
 the set. A writable open claims the first free writer slot whose page entry
@@ -487,6 +488,48 @@ attempts than it saves. The shared page layout is unchanged.
 The X6 test fails when any OCC worker exhausts its deadline or the mean
 exceeds `x6_mean_failed_bound` (3.0), and catches the `occ-no-first-wait`
 mutation.
+
+### Turns (#952)
+
+Waiting by trying again has no order: one that has just slept 100 ms meets
+others that ask at once. On a slow disk, where somebody holds `R[s]` nearly all
+the time, single writes waited for 5 to 7 s while hundreds of later ones passed
+them. `Queue` in `src/cwal/cwal.zig` puts an order into the waits of
+`acquireR`, `acquireFirst`, `reserveAll` and SQLite's busy handler (our VFS's
+`xSleep`):
+
+- Who has waited 5 ms takes the place behind the last taken one, an OS lock on a
+  byte of `-cwal-lock`, and moves forward one place at a time: it takes the
+  next before it lets go of its own. Only the first place asks for `R[s]`. While
+  a place is taken, a newcomer does not ask; after 5 ms it takes a place too.
+- Before 5 ms there is no order on purpose. Each turn costs a short sleep
+  between two commits, which is nothing beside a disk's sync and a lot where a
+  commit takes 20 us.
+- A handle has at most one place, and only while it waits. A row's members wait
+  for the holder of `R[s]` and for nobody else, so it adds no deadlock.
+  Whoever must not wait (a later reservation, a checkpoint, fence recovery)
+  neither looks at the row nor joins it.
+- The system frees the places of a dead process. A stopped one keeps its place.
+  So a waiter that saw `R[s]` free five times, 20 ms apart, without moving
+  leaves the row and ignores it for 5 s.
+- The row never makes a write fail: the last try before the busy timeout ends
+  asks for `R[s]` in any case, and a handle without a busy timeout always does.
+- It is only an order of asking. What is safe depends on `R[s]` as before, so
+  builds without it can write to the same set; they take no part in the order.
+- Nothing is written. An uncontended commit costs one query of the row, at most
+  every 200 us.
+
+An optimistic transaction that waited while another one committed to a member it
+uses still fails its validation (`Conflict`). Behind the others, its next run
+would be too old again each time: one commit in X6 above then needs 17 to 19
+attempts. So, until one commits, its handle's next runs wait beside the row
+(`Queue.again`, `Queue.beside`): they ask for `R[s]` whatever the row says, at
+least once a millisecond, as its first place does. In X6 one commit then needs
+3 to 5 attempts (1 or 2 without the row). After the commit the handle waits in
+the row again, so it passes the others only for that one commit.
+
+`src/database_cwal_fair_writers_tests.zig` has the tests, with the mutations
+`no-queue`, `queue-stuck`, `queue-place-kept` and `queue-again`.
 
 ### Recovery when alone
 

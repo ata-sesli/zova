@@ -702,6 +702,27 @@ pub const ofd = struct {
         unlockByte(fd, byte);
         return false;
     }
+
+    /// Whether another handle holds one of `len` bytes from `byte`, of which
+    /// this handle holds none; asked as in `heldElsewhere`.
+    pub fn anyHeld(fd: c_int, byte: i64, len: i64) bool {
+        var at: Overlapped = .at(@intCast(byte));
+        check(k32.LockFileEx(handle(fd), 0x1, 0, @intCast(len), 0, &at)) catch return true;
+        at = .at(@intCast(byte));
+        _ = k32.UnlockFileEx(handle(fd), 0, @intCast(len), 0, &at);
+        return false;
+    }
+
+    /// The last of `len` bytes from `byte` that another handle holds.
+    pub fn lastHeld(fd: c_int, byte: i64, len: i64) ?i64 {
+        if (!anyHeld(fd, byte, len)) return null;
+        var b = byte + len;
+        while (b > byte) {
+            b -= 1;
+            if (heldElsewhere(fd, b)) return b;
+        }
+        return null;
+    }
 };
 
 /// The bytes each handle holds through `ofd`.
