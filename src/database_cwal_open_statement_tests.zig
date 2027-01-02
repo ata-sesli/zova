@@ -734,6 +734,43 @@ const query_cases = [_]Case{
         .{ 'a', "done", "", ok },
         .{ 'b', "one", "select count(*) from t", "1" },
     }, .want = "1- 2- 3-" },
+    // The WAL is fully copied, and emptied before the write (#955).
+    .{ .name = "a WAL emptied under a transaction", .steps = &.{
+        .{ 'a', "exec", "insert into r values (4, 'a')", ok },
+        .{ 'b', "checkpoint", "", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "truncate", "", ok },
+        .{ 'a', "exec", "insert into r select 100 + count(*), 'a' from r", ok },
+        .{ 'a', "commit", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 4a 20b 104a" },
+    .{ .name = "a WAL emptied under an open query", .steps = &.{
+        .{ 'a', "exec", "insert into r values (4, 'a')", ok },
+        .{ 'b', "checkpoint", "", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'b', "truncate", "", ok },
+        .{ 'a', "exec", "insert into r select 100 + count(*), 'a' from r", ok },
+        .{ 'a', "done", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+    }, .want = "1- 2- 3- 4a 20b 104a" },
+    .{ .name = "a commit under a transaction that began with the WAL copied", .steps = &.{
+        .{ 'a', "exec", "insert into r values (4, 'a')", ok },
+        .{ 'b', "checkpoint", "", ok },
+        .{ 'a', "begin", "", ok },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'b', "truncate", "", ok },
+        .{ 'a', "exec", "insert into r select 100 + count(*), 'a' from r", "Conflict" },
+        .{ 'a', "rollback", "", ok },
+    }, .want = "1- 2- 3- 4a 20b" },
+    .{ .name = "a commit under an open query that began with the WAL copied", .steps = &.{
+        .{ 'a', "exec", "insert into r values (4, 'a')", ok },
+        .{ 'b', "checkpoint", "", ok },
+        .{ 'a', "open", "select n from r", "row" },
+        .{ 'b', "exec", "insert into r values (20, 'b')", ok },
+        .{ 'b', "truncate", "", ok },
+        .{ 'a', "exec", "insert into r select 100 + count(*), 'a' from r", "Conflict" },
+        .{ 'a', "done", "", ok },
+    }, .want = "1- 2- 3- 4a 20b" },
 };
 
 const write_cases = [_]Case{

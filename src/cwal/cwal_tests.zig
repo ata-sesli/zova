@@ -351,10 +351,156 @@ test "a checkpoint that finds the WAL empty does not refuse the write of a trans
     if (!cwal.hooks) return;
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    cwal.fault.mutate = "empty-wal-restarted";
+    // The transaction takes the emptied WAL over otherwise.
+    cwal.fault.mutate = "empty-wal-restarted,emptied-wal-refused";
     for (std.enums.values(EmptyAgain)) |how| {
         errdefer std.debug.print("^ {t}, mutated\n", .{how});
         try std.testing.expectError(error.Conflict, scenarioEmptyAgain(how));
+    }
+}
+
+/// What another handle does to a fully copied WAL between the begin of a
+/// transaction and its first write.
+const Between = enum {
+    /// It empties the WAL.
+    emptied,
+    /// The same, after the transaction has read.
+    emptied_read,
+    /// The same, inside a savepoint that the transaction goes back to.
+    emptied_savepoint,
+    /// It empties the WAL, starts it again and rolls back.
+    rolled_back,
+    /// Its process does that and dies before it rolls back.
+    exits,
+    /// Its process dies in a commit after the WAL was emptied: with the
+    /// frames written, and between the two copies of the wal-index header.
+    dies_unpublished,
+    dies_published,
+    /// It commits. The transaction reads the database file alone, which keeps
+    /// the new frames from being copied, so this WAL cannot be emptied.
+    committed,
+};
+
+const tag_other = "update main.t set v = v || 'o' where k = 1; insert into main.t values (2, 'o')";
+const spill_rows = "with recursive r(n) as (select 100 union all select n + 1 from r where n < 400) insert into main.t select n, hex(randomblob(1000)) from r";
+
+fn emptiedExits(paths: []const []const u8) void {
+    const conn = cwal.Conn.open(paths, writer) catch return;
+    conn.exec("pragma main.cache_size=10") catch return;
+    conn.exec("begin") catch return;
+    conn.exec(spill_rows) catch return;
+    cwal.flushPending();
+    test_child.exit(7);
+}
+
+fn emptiedDies(paths: []const []const u8) void {
+    const conn = cwal.Conn.open(paths, writer) catch return;
+    conn.exec("begin") catch return;
+    conn.exec(tag_other) catch return;
+    conn.commit() catch return;
+}
+
+/// Whether the transaction's write is refused.
+fn scenarioBetween(how: Between, members: usize) !bool {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    try createMember(main_path);
+    if (members == 2) try createMember(try paths.add(&tmp.sub_path, "m1.db"));
+    var options = writer;
+    options.busy_timeout_ms = 2000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+    const other = try cwal.Conn.open(paths.slice(), options);
+    defer other.close();
+    try w.autocommit("insert into main.t values (1, 'a')");
+    const copied = try other.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_PASSIVE);
+    try std.testing.expect(copied.ran and copied.log_frames > 0 and copied.checkpointed_frames == copied.log_frames);
+
+    try w.beginOcc();
+    defer if (w.txn != .none) w.rollbackOpen();
+    if (how == .emptied_read) try std.testing.expectEqual(@as(i64, 1), try count(w, "select count(*) from main.t"));
+    if (how == .emptied_savepoint) try w.exec("savepoint s");
+
+    if (how == .committed) {
+        try other.autocommit("update main.t set v = v || 'o' where k = 1");
+    } else {
+        try std.testing.expect((try other.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE)).ran);
+        try std.testing.expectEqual(@as(u64, 0), try walFramesBySize(main_path));
+    }
+    switch (how) {
+        .rolled_back => {
+            try other.exec("pragma main.cache_size=10");
+            try other.exec("begin");
+            try other.exec(spill_rows);
+            other.rollbackOpen();
+        },
+        .exits => {
+            var child = try cwal_child.spawn(emptiedExits, .{paths.slice()}, .{});
+            defer child.kill();
+            try std.testing.expectEqual(test_child.Result{ .exited = 7 }, try child.wait());
+        },
+        .dies_unpublished => try killedAt("sync-m0", paths.slice()),
+        .dies_published => try killedAt("hdr-m0", paths.slice()),
+        else => {},
+    }
+    // Other pages of the next WAL are there, and nobody commits them.
+    if (how == .rolled_back or how == .exits) try std.testing.expect(try walFramesBySize(main_path) > 0);
+
+    const refused = if (writeTag(w, how)) |_| false else |err| if (err == error.Conflict) true else return err;
+    if (w.txn != .none) w.rollbackOpen();
+    // A commit is there as a whole or not at all, and the write that was
+    // accepted has not replaced it.
+    const o = try count(other, "select instr(v, 'o') > 0 from main.t where k = 1") == 1;
+    const row = try count(other, "select count(*) from main.t where k = 2") == 1;
+    if (o != (row or how == .committed)) return error.LostCommit;
+    try std.testing.expectEqual(!refused, try count(other, "select instr(v, 'w') > 0 from main.t where k = 1") == 1);
+    try std.testing.expectEqual(@as(i64, 0), try count(other, "select count(*) from main.t where k > 2"));
+    // The WAL goes on as before, for both.
+    try w.autocommit("insert into main.t values (10, 'x')");
+    try other.autocommit("insert into main.t values (11, 'x')");
+    try std.testing.expectEqual(@as(i64, 2), try count(w, "select count(*) from main.t where k in (10, 11)"));
+    try std.testing.expect(try integrityOk(w));
+    return refused;
+}
+
+/// The transaction's write, and its commit.
+fn writeTag(w: *cwal.Conn, how: Between) !void {
+    try w.exec("update main.t set v = v || 'w' where k = 1");
+    if (how == .emptied_savepoint) {
+        try w.exec("rollback to s");
+        try w.exec("update main.t set v = v || 'w' where k = 1");
+    }
+    try w.commit();
+}
+
+fn killedAt(point: []const u8, paths: []const []const u8) !void {
+    var child = try cwal_child.spawn(emptiedDies, .{paths}, .{ .env = &.{.{ "CWAL_KILL", point }} });
+    defer child.kill();
+    try std.testing.expectEqual(test_child.Result.killed, try child.wait());
+}
+
+test "a transaction that began on a fully copied WAL can write after that WAL was emptied, unless somebody committed (#955)" {
+    registerOnce();
+    for (1..3) |members| for (std.enums.values(Between)) |how| {
+        errdefer std.debug.print("^ {t}, {d} members\n", .{ how, members });
+        try std.testing.expectEqual(switch (how) {
+            .emptied, .emptied_read, .emptied_savepoint, .rolled_back, .exits, .dies_unpublished => false,
+            .dies_published, .committed => true,
+        }, try scenarioBetween(how, members));
+    };
+}
+
+test "#955 mutation: an emptied WAL refuses the write" {
+    if (!cwal.hooks) return;
+    registerOnce();
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "emptied-wal-refused";
+    for ([_]Between{ .emptied, .emptied_read, .emptied_savepoint, .rolled_back, .exits }) |how| {
+        errdefer std.debug.print("^ {t}, refused\n", .{how});
+        try std.testing.expect(try scenarioBetween(how, 2));
     }
 }
 

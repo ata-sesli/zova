@@ -463,7 +463,8 @@ pub const fault = struct {
     /// "hidden-copied-schema" (the schema's number is taken from the file even
     /// if a checkpoint copied a later page 1 into it).
     /// "empty-wal-restarted" (a TRUNCATE checkpoint that finds the WAL empty
-    /// gives it new salts, #955).
+    /// gives it new salts, #955), "emptied-wal-refused" (a transaction that
+    /// began before the WAL was emptied cannot write).
     /// Commits that share a sync (#953): "no-group" (none does),
     /// "group-always" (also if nobody waits; not a defect),
     /// "group-read-unvalidated" (a transaction does not count them among the
@@ -11520,10 +11521,36 @@ pub const Conn = struct {
         if (rc != c.SQLITE_OK) return rc;
         if (flags & c.SQLITE_SHM_EXCLUSIVE == 0) return c.SQLITE_OK;
         if (!conn.gateWrite(m)) return conn.refusalCode();
+        conn.takeEmptiedWal(m);
         conn.write_locked |= slotBit(m);
         // SQLite has read page 1 and changed nothing yet.
         conn.base_cookie[m] = conn.schemaCookie(m);
         return c.SQLITE_OK;
+    }
+
+    /// Member m's WAL can be emptied between the begin of a transaction and
+    /// its first write. One that began with the WAL fully copied reads the
+    /// database file alone and holds read mark 0, for which a checkpoint does
+    /// not wait; nor does a write that starts the WAL again and is rolled
+    /// back. Nothing was committed, but SQLite is about to compare the whole
+    /// wal-index header and would refuse the write (#955). Such a header
+    /// becomes this handle's own. m's write lock is held, so it stays.
+    ///
+    /// Nothing but the last frame, the salts and the header's checksum may
+    /// differ. A commit also changes the change counter and the checksum of
+    /// its last frame. Nor can a WAL with such a commit be emptied beside this
+    /// transaction: mark 0 keeps a checkpoint from copying new frames.
+    fn takeEmptiedWal(conn: *Conn, m: u8) void {
+        if (fault.mutated("emptied-wal-refused")) return;
+        const f = conn.member_db[m] orelse return;
+        var live: [48]u8 = undefined;
+        if (!(readHeaderCopies(f, &live) orelse false)) return;
+        const own = zova_unread_wal_header(conn.db.?, conn.schemas[m].ptr) orelse return;
+        var restarted = own.*;
+        @memset(restarted[16..20], 0);
+        @memcpy(restarted[32..48], live[32..48]);
+        if (!std.mem.eql(u8, &restarted, &live)) return;
+        own.* = live;
     }
 
     fn writeUnlocked(conn: *Conn, m: u8) void {
@@ -17477,6 +17504,7 @@ extern fn zova_temp_aside(db: ?*c.sqlite3, aside: *?*anyopaque) c_int;
 extern fn zova_temp_settle(db: ?*c.sqlite3, aside: *anyopaque, commit: c_int) void;
 extern fn zova_end_reads(db: ?*c.sqlite3) void;
 extern fn zova_trip_reads(db: *c.sqlite3, schema: [*:0]const u8) void;
+extern fn zova_unread_wal_header(db: *c.sqlite3, schema: [*:0]const u8) ?*[48]u8;
 /// `sqlite3_step`, and `sqlite3_exec` without a callback, for what may run
 /// beside an open write (#841).
 extern fn zova_step(statement: *c.sqlite3_stmt, keep: c_int) c_int;

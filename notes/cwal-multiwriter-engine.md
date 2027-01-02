@@ -335,6 +335,16 @@ next write after a full backfill.
   caused it, and go on. SQLite then reports no error, but the write is found
   lost (`Running.lostPart`), and `zova_end_reads` closes that handle first.
 
+**A WAL emptied under a transaction (#955).** A transaction that begins with
+the WAL fully copied reads the database file alone, with read mark 0. A
+checkpoint may then empty the WAL before the transaction's first write, or a
+write that is rolled back may start it again. The wal-index header is no longer
+the one the transaction took, and SQLite would refuse the write although nobody
+has committed. So once the write lock is held, `takeEmptiedWal` compares the
+two headers. If only the last frame, the salts and the header's checksum
+differ, and the WAL has no committed frame, the live header becomes the
+handle's own. After another commit the write still ends in `Conflict`.
+
 ### Strategies
 
 The engine provides the transaction strategies as primitives
