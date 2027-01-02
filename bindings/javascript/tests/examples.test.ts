@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 
 const packageDirectory = join(dirname(fileURLToPath(import.meta.url)), "..");
 const temporaryDirectories: string[] = [];
-const examples = ["sql", "objects", "vectors", "graphs"];
+const examples = ["sql", "objects", "vectors", "graphs", "saving-a-large-table"];
 
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) {

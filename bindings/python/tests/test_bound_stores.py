@@ -1,4 +1,6 @@
 import os
+import runpy
+from pathlib import Path
 
 import pytest
 
@@ -317,3 +319,9 @@ def test_drop_lost_stores_resolves_a_prepared_transaction_and_moves_a_store(tmp_
         assert [store.path for store in db.list_stores()] == [moved]
         assert db.prepared_outcome(xid) == "committed"
         db.exec("insert into prepared values(1)")
+
+
+def test_the_example_of_saving_a_large_table_runs(capsys):
+    example = Path(__file__).parents[1] / "examples" / "saving_a_large_table.py"
+    runpy.run_path(str(example), run_name="__main__")
+    assert capsys.readouterr().out == "['product 1', 'product 4', 'product 7']\n" * 3

@@ -180,6 +180,10 @@ test "database_kept_note_tests suite" {
     _ = @import("database_kept_note_tests.zig");
 }
 
+test "database_saving_a_large_table_tests suite" {
+    _ = @import("database_saving_a_large_table_tests.zig");
+}
+
 test "database_cwal_fair_writers_tests suite" {
     _ = @import("database_cwal_fair_writers_tests.zig");
 }
