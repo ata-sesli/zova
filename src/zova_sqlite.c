@@ -747,6 +747,12 @@ static void endRtreeReads(sqlite3 *db){
 }
 #endif
 
+/* How long the busy handler of `db` waits in all, in ms: 0 for none or for
+** one of the caller's own. */
+int zova_busy_timeout(sqlite3 *db){
+  return db->busyTimeout; /* S2: sqlite3.busyTimeout */
+}
+
 /* Reads that nothing needs (#871): end the read transactions of `db`. It does
 ** nothing while a transaction is open or a statement is being stepped. An
 ** open statement or blob handle keeps the reads, and its end ends them.

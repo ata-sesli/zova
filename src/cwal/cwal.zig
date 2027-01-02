@@ -2539,7 +2539,8 @@ pub const test_delay = struct {
     /// and has not looked for other handles), alone (a handle holds the set
     /// alone, and no longer the gate), lost-closing (a removal of lost stores
     /// that did not commit closes), schema-waits and schema-wait-marked (a
-    /// schema change waits for other commits, and has marked that it does).
+    /// schema change waits for other commits, and has marked that it does),
+    /// queued (a wait took a place, `Queue`).
     const Hit = struct { name: []const u8, nth: u32, seen: u32 = 0 };
     var pauses: [16]Hit = undefined;
     var npauses: usize = 0;
@@ -4319,6 +4320,8 @@ const Queue = struct {
     /// R[m] came during a busy handler's sleep: the statement's next try
     /// finds it held.
     granted: bool = false,
+    /// How long the busy handler has slept for this statement.
+    slept_us: u64 = 0,
     /// Per member, until when the row is ignored.
     ignored: [max_members]u64 = @splat(0),
     /// The members whose rows were empty at `empty_at`.
@@ -6250,6 +6253,7 @@ pub const Conn = struct {
     }
 
     pub fn close(conn: *Conn) void {
+        if (queue_waiter == conn) queue_waiter = null;
         if (conn.lost_pending) test_delay.hit("lost-closing");
         conn.undoBeforeClose();
         // `opened_alone` lets ioLock grant SQLite's EXCLUSIVE lock under the
@@ -7323,7 +7327,8 @@ pub const Conn = struct {
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
         queue_waiter = null;
-        conn.leaveQueue();
+        conn.endWait();
+        conn.queue.slept_us = 0;
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
         // Never under a write that is still running. None can start beside such
         // a query: each is refused (`Conflict`).
@@ -9888,11 +9893,12 @@ pub const Conn = struct {
     /// Before it has a place it sleeps about `backoff_us`, doubled each time up
     /// to 4 ms, or 100 us for null.
     fn waitR(conn: *Conn, m: usize, ex: bool, deadline: u64, backoff_us: ?u64) bool {
-        defer conn.leaveQueue();
+        defer conn.endWait();
         var delay_us = backoff_us orelse 100;
         while (!(conn.mayAsk(m) and conn.tryR(m, ex))) {
             const now = monotonicNs();
-            if (now > deadline) return false;
+            // The row is no reason to fail: R[m] may be free.
+            if (now > deadline) return conn.tryR(m, ex);
             conn.moveUp(m, now);
             if (conn.queue.place != null) {
                 os.sleepUs(conn.queue.pause(now));
@@ -9957,7 +9963,9 @@ pub const Conn = struct {
             q.moved = now;
             break :last @intCast(behind);
         };
+        const taken = q.place == null;
         q.place = place;
+        if (taken) test_delay.hit("queued");
         while (place > 0 and ofd.tryLock(conn.lock_fd, Queue.byte(m, place - 1), .exclusive)) {
             ofd.unlock(conn.lock_fd, Queue.byte(m, place));
             place -= 1;
@@ -9971,9 +9979,25 @@ pub const Conn = struct {
         q.free = now;
         if (q.looks < Queue.stuck_looks) return;
         conn.log("the queue for member {d} does not move", .{m});
-        conn.stats.queue_left += 1;
+        conn.endWait();
+    }
+
+    /// A wait ends without its turn, or after it. If it saw R[m] free and has
+    /// not moved since, the next ones ignore the row: a stopped first place
+    /// would cost each its whole busy timeout.
+    fn endWait(conn: *Conn) void {
+        const q = &conn.queue;
+        if (q.looks != 0 and !fault.mutated("queue-stuck")) {
+            conn.stats.queue_left += 1;
+            q.ignored[q.m] = monotonicNs() + Queue.ignore_ns;
+        }
         conn.leaveQueue();
-        q.ignored[m] = now + Queue.ignore_ns;
+    }
+
+    /// Whether the busy handler will not sleep again for this statement. Such
+    /// a try asks for R[m] in any case.
+    fn lastTry(conn: *Conn) bool {
+        return conn.queue.slept_us >= @as(u64, @intCast(@max(zova_busy_timeout(conn.db), 0))) * std.time.us_per_ms;
     }
 
     /// Whether the busy handler's sleep has just ended with R[m].
@@ -9998,6 +10022,7 @@ pub const Conn = struct {
     /// reports: the handler counts the whole sleep.
     fn waitTurn(conn: *Conn, us: u64) void {
         const m = conn.queue.m;
+        conn.queue.slept_us += us;
         const end = monotonicNs() + us * std.time.ns_per_us;
         while (true) {
             if (conn.mayAsk(m) and conn.tryR(m, true)) {
@@ -10561,7 +10586,7 @@ pub const Conn = struct {
             conn.restart_r = 0;
             first = true;
         }
-        if (!granted) (if (first and !conn.mayAsk(m)) error.Busy else conn.acquireR(m, true, false)) catch |err| {
+        if (!granted) (if (first and !conn.mayAsk(m) and !conn.lastTry()) error.Busy else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
             if (conn.wait_start == 0) conn.wait_start = monotonicNs();
             conn.refused = switch (err) {
@@ -10597,6 +10622,7 @@ pub const Conn = struct {
         if (conn.wait_start == 0) return;
         const waited = (monotonicNs() - conn.wait_start) / std.time.ns_per_ms;
         _ = c.sqlite3_busy_timeout(conn.db, std.math.cast(c_int, conn.wait_ms -| waited) orelse std.math.maxInt(c_int));
+        conn.queue.slept_us = 0;
         conn.wait_short = true;
     }
 
@@ -16604,6 +16630,7 @@ extern fn zova_page_read(db: ?*c.sqlite3, schema: [*:0]const u8, pgno: c_uint, o
 /// SQLite helper (`zova_sqlite.c`).
 extern fn zova_set_changes(db: ?*c.sqlite3, changes: i64, total_changes: i64) void;
 extern fn zova_rollback(db: ?*c.sqlite3) c_int;
+extern fn zova_busy_timeout(db: ?*c.sqlite3) c_int;
 extern fn zova_keep_index_terms(db: ?*c.sqlite3) void;
 extern fn zova_temp_aside(db: ?*c.sqlite3, aside: *?*anyopaque) c_int;
 extern fn zova_temp_settle(db: ?*c.sqlite3, aside: *anyopaque, commit: c_int) void;

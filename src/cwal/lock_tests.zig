@@ -224,6 +224,36 @@ test "lock (d): a holder's presence is visible without disturbing it" {
     try std.testing.expect(!ofd.heldElsewhere(a, 2));
 }
 
+test "lock: the last held byte of a range" {
+    var f = try File.init();
+    defer f.deinit();
+    const a = try f.open();
+    defer os.close(a);
+    const b = try f.open();
+    defer os.close(b);
+    const d = try f.open();
+    defer os.close(d);
+    // Beyond byte 255, where the queues of `-cwal-lock` are.
+    try std.testing.expect(!ofd.anyHeld(a, 320, 64));
+    try std.testing.expectEqual(null, ofd.lastHeld(a, 320, 64));
+    for ([_]i64{ 319, 384, 322, 321, 340 }) |byte| try std.testing.expect(ofd.tryLock(b, byte, .exclusive));
+    try std.testing.expect(ofd.tryLock(d, 330, .exclusive));
+    try std.testing.expect(ofd.anyHeld(a, 320, 64));
+    try std.testing.expect(ofd.anyHeld(a, 340, 1));
+    try std.testing.expect(!ofd.anyHeld(a, 341, 43));
+    try std.testing.expectEqual(340, ofd.lastHeld(a, 320, 64));
+    ofd.unlock(b, 340);
+    try std.testing.expectEqual(330, ofd.lastHeld(a, 320, 64));
+    ofd.unlock(d, 330);
+    try std.testing.expectEqual(322, ofd.lastHeld(a, 320, 64));
+    ofd.unlock(b, 322);
+    ofd.unlock(b, 321);
+    try std.testing.expectEqual(null, ofd.lastHeld(a, 320, 64));
+    // Asking took none of them.
+    try std.testing.expect(ofd.tryLock(d, 320, .exclusive));
+    try std.testing.expectEqual(320, ofd.lastHeld(a, 320, 64));
+}
+
 /// Whether `condition` holds. On Windows the locks of a dead process can
 /// outlive it for a moment, so there within 1 s (4.4 of
 /// notes/cwal-windows.md).
