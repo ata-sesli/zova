@@ -852,8 +852,7 @@ begins and keeps it until the transaction ends:
   about a tenth of a second, and again every few seconds. An optimistic
   transaction that waited while another one committed to the member gets
   `Conflict`. When the same handle runs it again, it waits beside the row, not
-  behind it, until it has committed. Handles of 2.0.0-alpha.5 and earlier take
-  no part in the order.
+  behind it, until it has committed.
 - **Commits that share a sync.** While others wait for the same member, a SQL
   statement outside a transaction can share one sync of the disk with the
   commits beside it. Each of them still returns only when its commit is on the

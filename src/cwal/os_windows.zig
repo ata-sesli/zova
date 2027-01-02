@@ -49,6 +49,7 @@ const k32 = struct {
     extern "kernel32" fn QueryPerformanceCounter(*i64) callconv(.winapi) c_int;
     extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetSystemTimeAsFileTime(*FileTime) callconv(.winapi) void;
+    extern "kernel32" fn SetLastError(w.DWORD) callconv(.winapi) void;
     extern "kernel32" fn GetCurrentProcess() callconv(.winapi) w.HANDLE;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) w.DWORD;
     extern "kernel32" fn TerminateProcess(w.HANDLE, c_uint) callconv(.winapi) c_int;
@@ -240,6 +241,26 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
         }
     }
     return fd;
+}
+
+/// Open an existing file for reading and writing; null if this process may not
+/// write it: no permission, the read-only attribute, or a volume that is
+/// read-only. Every other failure is an error, so that nobody takes it for
+/// that: `Busy` if another program has the file open and lets nobody write.
+pub fn openIfAllowed(path: [*:0]const u8) Error!?c_int {
+    if (private_files.isDatabase(path)) return error.Io;
+    const private = try private_files.Opening.begin(path, true);
+    defer private.end();
+    // Not every failure comes from the system.
+    k32.SetLastError(0);
+    return openWith(path, generic_read | generic_write, 3, 0) catch |err| {
+        // ACCESS_DENIED is also what a file that someone is deleting gives.
+        if (err != error.Io) return err;
+        return switch (@backingInt(w.GetLastError())) {
+            5, 19 => null, // ACCESS_DENIED, WRITE_PROTECT
+            else => err,
+        };
+    };
 }
 
 /// Open a directory, to sync it (`sync`) or to see that it is one. A sync

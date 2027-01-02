@@ -480,7 +480,8 @@ pub const fault = struct {
     /// cut before the commits ahead of them are synced),
     /// "group-dead-finished" (a dead writer's shared commit counts as synced),
     /// "group-fence-completed" (recovery finishes a commit whose sync failed),
-    /// "recover-not-kept" (the first open does not sync what it finds).
+    /// "recover-not-kept" (the first open does not sync what it finds),
+    /// "recover-keep-unsaid" (it goes on if it cannot open or read a WAL).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -552,6 +553,8 @@ pub const fault = struct {
     /// database file before it gets a stamp (`Conn.liveSynced`),
     /// member-status the size and times of one member's file (`Conn.stampOf`),
     /// scan-wal a read of a frame in the search for commits (`walScan`),
+    /// recover-keep-open and recover-keep-read the open and the reading of a
+    /// WAL that recovery writes again (`keepWal`), recover-keep-sync its sync,
     /// accept-changed the step of `acceptChanged` after a source's history is
     /// interrupted (#630), bind-commit-unreported the result of a bind's last
     /// commit, which is whole (#911).
@@ -3418,7 +3421,7 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// and each frame carries the header salts and continues the checksum
 /// chain. Null if the WAL holds no valid commit.
 fn walLastCommit(fd: c_int, limit: i64, page: u32) ?LastCommit {
-    var unread = false;
+    var unread: Unread = .no;
     return walScan(fd, limit, page, &unread);
 }
 
@@ -3427,8 +3430,12 @@ fn walLastCommit(fd: c_int, limit: i64, page: u32) ?LastCommit {
 /// sync, or its sync failed, which the system tells once (#953). Whoever reads
 /// them next would lose them with the power.
 fn keepWal(fd: c_int, path: [:0]const u8) Error!void {
-    var unread = false;
-    const last = walScan(fd, whole_wal, 0, &unread) orelse return;
+    var unread: Unread = .no;
+    const found = walScan(fd, whole_wal, 0, &unread);
+    if (fault.shouldFail("recover-keep-read")) unread = .failed;
+    // There can be commits after those it found.
+    if (unread == .failed and !fault.mutated("recover-keep-unsaid")) return error.Io;
+    const last = found orelse return;
     fault.event("recover-keep");
     const size = 256 * 1024;
     const buffer = std.heap.c_allocator.alloc(u8, size) catch return error.Io;
@@ -3448,14 +3455,18 @@ fn keepWal(fd: c_int, path: [:0]const u8) Error!void {
     fault.event("recover-kept");
 }
 
-/// `walLastCommit`; sets `unread` if a failure ended the search early, if the
-/// header is not one of a WAL, or if the search met a frame of this WAL that
-/// is damaged or cut short: it can have been a commit. The WAL ends at `limit`
-/// if the file is longer (`Cuts.end`).
-fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
+/// Whether a search of a WAL left something out: `failed` if a read failed or
+/// memory ran out, `damaged` if what it read is not the header of a WAL, or a
+/// frame of this WAL that is damaged or cut short: it can have been a commit.
+const Unread = enum { no, damaged, failed };
+
+/// `walLastCommit`; sets `unread`. The WAL ends at `limit` if the file is
+/// longer (`Cuts.end`).
+fn walScan(fd: c_int, limit: i64, page: u32, unread: *Unread) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
-    unread.* = true;
-    if (os.pread(fd, &header, header.len, 0) != header.len) return null;
+    const got = os.pread(fd, &header, header.len, 0);
+    unread.* = if (got < 0) .failed else .damaged;
+    if (got != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
     const big = magic & 1 != 0;
@@ -3464,10 +3475,10 @@ fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
     var s: [2]u32 = .{ 0, 0 };
     walChecksum(big, header[0..24], &s);
     if (s[0] != std.mem.readInt(u32, header[24..28], .big) or s[1] != std.mem.readInt(u32, header[28..32], .big)) return null;
-    unread.* = false;
+    unread.* = .no;
     const frame_size: usize = wal_frame_header_size + page_size;
     const frame = std.heap.c_allocator.alloc(u8, frame_size) catch {
-        unread.* = true;
+        unread.* = .failed;
         return null;
     };
     defer std.heap.c_allocator.free(frame);
@@ -3480,16 +3491,16 @@ fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
     var offset: i64 = wal_header_size;
     while (offset < limit) : (offset += @intCast(frame_size)) {
         const n = os.pread(fd, frame.ptr, frame_size, offset);
-        if (n < 0 or fault.shouldFail("scan-wal")) unread.* = true;
-        if (n < 16 or unread.*) break;
+        if (n < 0 or fault.shouldFail("scan-wal")) unread.* = .failed;
+        if (n < 16 or unread.* != .no) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
-        unread.* = !fault.mutated("damaged-frame-ignored");
+        unread.* = if (fault.mutated("damaged-frame-ignored")) .no else .damaged;
         if (n != frame_size) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
-        unread.* = false;
+        unread.* = .no;
         if (std.mem.readInt(u32, frame[0..4], .big) == page) {
             group_writes = true;
             group_frame = offset;
@@ -9530,7 +9541,7 @@ pub const Conn = struct {
     /// Unless the set was closed cleanly (`clean`), what stays in the WALs is
     /// then written again (`keepWal`). A process that may not write them leaves
     /// them as they are. Who joins it then reads commits that the power can
-    /// still take.
+    /// still take. Any other failure to open or read them fails the open.
     fn cutAll(conn: *Conn, cuts: *Cuts, owners: ?*const [max_members]?*c.sqlite3, clean: bool) Error!void {
         for (cuts.list.items) |*cut| {
             const owned = for (0..max_members) |i| {
@@ -9553,10 +9564,12 @@ pub const Conn = struct {
             if (owners) |o| if (o[i] == null) continue;
             var buf: [1100]u8 = undefined;
             const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-            const fd = os.open(wal, .{ .access = .read_write }) catch |err| {
-                if (err == error.NotFound) continue;
-                // One that this process may only read.
-                const readable = os.open(wal, .{}) catch return error.Io;
+            const opened = if (fault.shouldFail("recover-keep-open")) error.Io else os.openIfAllowed(wal);
+            const fd = opened catch |err| {
+                if (err == error.NotFound or fault.mutated("recover-keep-unsaid")) continue;
+                return if (err == error.Busy) error.Busy else error.Io;
+            } orelse {
+                const readable = os.open(wal, .{}) catch |err| return if (err == error.Busy) error.Busy else error.Io;
                 os.close(readable);
                 continue;
             };
@@ -9816,8 +9829,8 @@ pub const Conn = struct {
         defer os.close(fd);
         if (@min(fileSize(fd) orelse return true, Cuts.end(wal)) <= wal_header_size) return false;
         if (fault.mutated("leftovers-as-commits")) return true;
-        var unread = false;
-        return walScan(fd, Cuts.end(wal), 1, &unread) != null or unread;
+        var unread: Unread = .no;
+        return walScan(fd, Cuts.end(wal), 1, &unread) != null or unread != .no;
     }
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is

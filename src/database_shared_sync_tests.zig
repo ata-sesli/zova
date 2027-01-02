@@ -790,6 +790,46 @@ fn everybodyDies(failed: bool, mutate: []const u8) !void {
     try set.expectRows("1");
 }
 
+/// The commit of a process that died before its sync is in main's log, and the
+/// next open fails to open that log for writing, or to read it: `tag`. Whether
+/// it opened the set all the same.
+fn opensUnsynced(tag: []const u8, mutate: []const u8) !bool {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_KILL", "group-marked-m0" }} });
+    defer a.child.kill();
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try testing.expect(try a.child.endsWithin(60_000));
+    set.close();
+    {
+        var b = try set.worker("b", .{ .mutate = mutate, .opens = false, .env = &.{ .{ "CWAL_FAIL_TAG", tag }, .{ "CWAL_FAIL_AT", "1" } } });
+        defer b.child.kill();
+        if (b.answer(60_000)) |line| {
+            try testing.expectEqualStrings("ready", line orelse "no answer");
+            return true;
+        } else |err| try testing.expectEqual(error.ChildDied, err);
+    }
+    try set.expectRows("1");
+    return false;
+}
+
+test "#953: a log that an open cannot write or read keeps the set closed until one can" {
+    if (!cwal_set.available) return;
+    for ([_][]const u8{ "recover-keep-open", "recover-keep-read" }) |tag| {
+        errdefer std.debug.print("^ {s}\n", .{tag});
+        try testing.expect(!try opensUnsynced(tag, ""));
+    }
+}
+
+test "#953 mutation recover-keep-unsaid: the open goes on without a word" {
+    if (!cwal_set.available) return;
+    for ([_][]const u8{ "recover-keep-open", "recover-keep-read" }) |tag| {
+        errdefer std.debug.print("^ {s}\n", .{tag});
+        try testing.expect(try opensUnsynced(tag, "recover-keep-unsaid"));
+    }
+}
+
 test "#953: a log that this process may only read does not keep the set closed" {
     if (!cwal_set.available or @import("builtin").os.tag == .windows) return;
     var set: Set = undefined;
@@ -988,8 +1028,9 @@ test "#953: nobody is shut out while seven writers share their syncs without a p
         }
         switch (step) {
             .begin => {
-                // `Conflict` is its answer to a commit since its begin. A few
-                // in a row, and the next begin reserves the file.
+                // `Conflict` is its answer to a commit since its begin, and
+                // the others commit to the same file: it tries again. Nothing
+                // in the engine bounds the number of tries.
                 var tries: u32 = 0;
                 while (true) : (tries += 1) {
                     try testing.expect(tries < 50);

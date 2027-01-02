@@ -514,8 +514,7 @@ them. `Queue` in `src/cwal/cwal.zig` puts an order into the waits of
   leaves the row and ignores it for 5 s.
 - The row never makes a write fail: the last try before the busy timeout ends
   asks for `R[s]` in any case, and a handle without a busy timeout always does.
-- It is only an order of asking. What is safe depends on `R[s]` as before, so
-  builds without it can write to the same set; they take no part in the order.
+- It is only an order of asking. What is safe depends on `R[s]` as before.
 - Nothing is written. An uncontended commit costs one query of the row, at most
   every 200 us.
 
