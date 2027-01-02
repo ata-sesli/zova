@@ -1842,3 +1842,49 @@ test "#950 after damage to the newest state no cut number is given out twice, af
     if (!cwal_set.available) return error.SkipZigTest;
     try damagedState(.after_reopen);
 }
+
+test "#963 a cut after an envelope whose entry is damaged fails, and the standby keeps the source's data" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    // The entry's database size in pages, and its count of records.
+    for ([_]usize{ 12, 40 }) |field| {
+        errdefer std.debug.print("^ entry field at {d}\n", .{field});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var set: export_fx.Set = .{};
+        try set.create(tmp.sub_path[0..]);
+        var one = try open(set.main);
+        defer one.deinit();
+        const id = (try one.historyPosition()).history_id;
+        const zero: replication.Position = .{ .history_id = id, .k = 0 };
+        try one.acknowledge("all", zero, zero);
+        try export_fx.write(&one, 0);
+        _ = try one.exportBootstrap(set.bootstrap, null);
+        try replication.Standby.create(set.standby, set.bootstrap);
+        var standby = try replication.Standby.open(testing.allocator, set.standby);
+        defer standby.close();
+        try export_fx.write(&one, 1);
+        try testing.expectEqual(@as(u64, 2), try cut(&one));
+        try export_fx.follow(&one, &standby);
+        const first = try storedEnvelope(set.main, 1);
+        defer testing.allocator.free(first);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try segmentPath(&buf, set.main, 1);
+        const whole = try readFile(path);
+        defer testing.allocator.free(whole);
+        const damaged = try testing.allocator.dupe(u8, whole);
+        defer testing.allocator.free(damaged);
+        const at = format.segment_header_len + first.len + format.envelope_header_len + field;
+        const old = std.mem.readInt(u32, whole[at..][0..4], .little);
+        std.mem.writeInt(u32, damaged[at..][0..4], if (field == 12) 3 else old + 5, .little);
+        try export_fx.write(&one, 2);
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = damaged });
+        var two = try open(set.main);
+        defer two.deinit();
+        try testing.expectError(error.ReplicationFormatCorrupt, cut(&two));
+        // The commits are kept, and the undamaged envelope goes on.
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = whole });
+        try testing.expectEqual(@as(u64, 3), try cut(&two));
+        try export_fx.follow(&two, &standby);
+        try export_fx.expectSame(&two, set.standby, 3);
+    }
+}

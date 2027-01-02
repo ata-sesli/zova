@@ -642,8 +642,8 @@ fn loadCache(src: *Source) Error!void {
 
 /// Read envelope `k`'s entry headers from segment `fd` that starts at
 /// `first_k` into `prev`; returns where the envelope is. `use` `.cut`: the
-/// caller cuts the file at the envelope's end, so one that was found from a
-/// remembered place is checked in full.
+/// caller cuts the file at the envelope's end and makes the next envelope
+/// from its entries, so the whole envelope is checked.
 fn readEntries(src: *Source, fd: c_int, first_k: u64, k: u64, prev: *[max_members]?Prev, use: enum { read, cut }) Error!Place {
     try checkHeader(src, fd, first_k);
     const found = goOn: {
@@ -656,7 +656,13 @@ fn readEntries(src: *Source, fd: c_int, first_k: u64, k: u64, prev: *[max_member
         if (cwal.hooks) test_seeks.again += 1;
         break :goOn null;
     };
-    src.last_place = found orelse try entriesFrom(src, fd, first_k, .{ .k = first_k, .off = format.segment_header_len }, k, prev);
+    src.last_place = found orelse place: {
+        const place = try entriesFrom(src, fd, first_k, .{ .k = first_k, .off = format.segment_header_len }, k, prev);
+        // The next envelope is made from these entries: a damaged one would
+        // leave out pages that the standby then never gets (#963).
+        if (use == .cut and !envelopeAt(fd, &place)) return error.ReplicationStateCorrupt;
+        break :place place;
+    };
     return src.last_place;
 }
 
