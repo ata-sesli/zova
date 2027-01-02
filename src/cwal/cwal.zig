@@ -466,7 +466,9 @@ pub const fault = struct {
     /// gives it new salts, #955).
     /// Commits that share a sync (#953): "no-group" (none does),
     /// "group-always" (also if nobody waits; not a defect),
-    /// "group-validated" (a reader takes them for commits under way),
+    /// "group-read-unvalidated" (a transaction does not count them among the
+    /// changes of what it has read), "group-declared-early" (a declared read
+    /// does not wait for them),
     /// "group-unsettled" (nobody waits for those it stands on),
     /// "group-read-early" (a write hands out rows of another file that are not
     /// synced), "group-unmarked" (a leader leaves no mark, so nobody sees that
@@ -5516,9 +5518,6 @@ pub const Conn = struct {
     cut: [max_members][48]u8 = undefined,
     cut_seq: u64 = 0,
     cut_win: u32 = 0,
-    /// The windows left out of `cut_win`: those of commits that only wait for
-    /// a shared sync (#953).
-    cut_group: u32 = 0,
     /// The fenced members at the cut (`takeCut`).
     cut_fence: u32 = 0,
     /// Members whose cut is the state before a published commit that writes
@@ -9436,7 +9435,8 @@ pub const Conn = struct {
     ///
     /// Unless the set was closed cleanly (`clean`), what stays in the WALs is
     /// then written again (`keepWal`). A process that may not write them leaves
-    /// that to the next one that may.
+    /// them as they are. Who joins it then reads commits that the power can
+    /// still take.
     fn cutAll(conn: *Conn, cuts: *Cuts, owners: ?*const [max_members]?*c.sqlite3, clean: bool) Error!void {
         for (cuts.list.items) |*cut| {
             const owned = for (0..max_members) |i| {
@@ -9459,7 +9459,13 @@ pub const Conn = struct {
             if (owners) |o| if (o[i] == null) continue;
             var buf: [1100]u8 = undefined;
             const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
-            const fd = os.open(wal, .{ .access = .read_write }) catch |err| if (err == error.NotFound) continue else return error.Io;
+            const fd = os.open(wal, .{ .access = .read_write }) catch |err| {
+                if (err == error.NotFound) continue;
+                // One that this process may only read.
+                const readable = os.open(wal, .{}) catch return error.Io;
+                os.close(readable);
+                continue;
+            };
             defer os.close(fd);
             try keepWal(fd, wal);
         };
@@ -10002,12 +10008,17 @@ pub const Conn = struct {
             os.sleepUs(100);
         }
         try conn.heldR(m, ex);
-        // A declared read. Without `wait`, only the death check is wanted.
-        if (!ex and wait and conn.group(m).state != .none) {
-            conn.r_sh &= ~slotBit(m);
-            try conn.settleHeld(m);
-            conn.r_sh |= slotBit(m);
-        }
+        // Without `wait`, only the death check is wanted.
+        if (!ex and wait) try conn.settleDeclared(m);
+    }
+
+    /// A declared read of member m, whose R[m] is held shared, reads the last
+    /// commit: it must be durable (#953). On error R[m] is released.
+    fn settleDeclared(conn: *Conn, m: usize) Error!void {
+        if (conn.group(m).state == .none or fault.mutated("group-declared-early")) return;
+        conn.r_sh &= ~slotBit(m);
+        try conn.settleHeld(m);
+        conn.r_sh |= slotBit(m);
     }
 
     /// An optimistic transaction's first reservation, R[m] EX, while it
@@ -10457,7 +10468,6 @@ pub const Conn = struct {
     /// The members whose open window is only that of appended commits. Their
     /// durable end has not moved, so they are as they were before it opened.
     fn appendedOnly(d: *const volatile Data) u32 {
-        if (fault.mutated("group-validated")) return 0;
         var appended: u32 = 0;
         var other: u32 = 0;
         for (0..max_writers) |w| {
@@ -12349,8 +12359,7 @@ pub const Conn = struct {
             const s1 = conn.evenSeq();
             const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
             const win = d.win;
-            conn.cut_group = if (win == 0) 0 else win & appendedOnly(d);
-            conn.cut_win = win & ~conn.cut_group;
+            conn.cut_win = win;
             conn.cut_fence = d.fence;
             conn.cut_schema = d.schema_gen;
             conn.cut_generation = @atomicLoad(u64, &p.generation, .seq_cst);
@@ -12577,7 +12586,7 @@ pub const Conn = struct {
             if (rc != c.SQLITE_OK) {
                 conn.log("snapshot_open member {d} rc={d}", .{ m, rc });
                 if (conn.refused == .rebuild) return error.Rebuild;
-                if ((conn.cut_win | conn.cut_group) & slotBit(m) != 0) if (conn.attemptedOf(m)) |a| {
+                if (conn.cut_win & slotBit(m) != 0) if (conn.attemptedOf(m)) |a| {
                     if (@atomicLoad(u32, a, .seq_cst) > hdrMx(&conn.cut[m])) conn.failed_open = @intCast(m);
                 };
                 conn.stats.snapshot_retries += 1;
@@ -12585,7 +12594,7 @@ pub const Conn = struct {
             }
             // SQLite compared the cut with nBackfillAttempted, which a
             // rebuild that died may not have written.
-            if ((conn.cut_win | conn.cut_group) & slotBit(m) != 0 and !fault.mutated("unfinished-rebuild-read")) {
+            if (conn.cut_win & slotBit(m) != 0 and !fault.mutated("unfinished-rebuild-read")) {
                 const first = conn.firstHeader(m) orelse return error.ProtocolViolation;
                 if (!attemptedKnown(&first, hdrMx(&conn.cut[m])) or conn.cut_foreign & slotBit(m) != 0) {
                     // `foreign`: whether the dead commit's pages reached the
@@ -13274,7 +13283,8 @@ pub const Conn = struct {
         if (!ofd.tryLockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len), if (ex) .exclusive else .shared)) return;
         const end = run.lo + run.len;
         for (run.lo..end) |m| {
-            conn.heldR(m, ex) catch |err| {
+            const held = conn.heldR(m, ex);
+            (if (ex) held else if (held) |_| conn.settleDeclared(m) else |err| err) catch |err| {
                 if (m + 1 < end) ofd.unlockRange(conn.lock_fd, rByte(m + 1), @intCast(end - m - 1));
                 return err;
             };
@@ -13558,9 +13568,7 @@ pub const Conn = struct {
         while (true) {
             const s1 = conn.evenSeq();
             const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
-            // A commit that waits for a shared sync comes after this
-            // statement's, also when it ends first: it reads no other member.
-            const win = if (d.win == 0) 0 else d.win & ~appendedOnly(d);
+            const win = d.win;
             const ver = d.ver[m];
             var changed = (win | conn.cut_win) & before != 0;
             // An earlier statement may have had an answer from a schema that
@@ -13716,8 +13724,7 @@ pub const Conn = struct {
         while (true) {
             const s1 = conn.evenSeq();
             const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
-            conn.cut_group = if (d.win == 0) 0 else d.win & appendedOnly(d);
-            conn.cut_win = d.win & ~conn.cut_group;
+            conn.cut_win = d.win;
             conn.cut_fence = d.fence;
             conn.cut_schema = d.schema_gen;
             conn.cut_generation = @atomicLoad(u64, &p.generation, .seq_cst);
@@ -14139,15 +14146,18 @@ pub const Conn = struct {
             return 1;
         }
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
-            const win = cur.win & ~appendedOnly(cur);
+            // A commit that waits for its shared sync counts too (#953): it can
+            // become visible before this one does, and a reader in between
+            // would see it without this one, which did not.
+            const ignored = if (fault.mutated("group-read-unvalidated")) appendedOnly(cur) else 0;
             for (0..max_members) |m| {
                 const b = slotBit(m);
                 if (ro & b == 0) continue;
                 var owned = false;
                 for (cur.commit) |e| {
-                    if (e.active != 0 and e.op & appended_flag == 0 and e.wmask & b != 0) owned = true;
+                    if (e.active != 0 and e.wmask & b & ~ignored != 0) owned = true;
                 }
-                if (conn.cut_win & b != 0 or cur.ver[m] != conn.cut_ver[m] or win & b != 0 or cur.fence & b != 0 or owned) {
+                if (conn.cut_win & b & ~ignored != 0 or cur.ver[m] != conn.cut_ver[m] or cur.win & b & ~ignored != 0 or cur.fence & b != 0 or owned) {
                     conn.pageUnlock();
                     conn.refused = .conflict;
                     conn.log("commit hook: read member {d} changed", .{m});

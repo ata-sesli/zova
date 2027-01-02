@@ -10,6 +10,7 @@ const sqlite = @import("sqlite.zig");
 const cwal_child = @import("cwal/child.zig");
 
 const testing = std.testing;
+const chmod = @import("zova_test_support.zig").testingChmod;
 const Database = zova.Database;
 
 // ---- a process that runs one statement after another
@@ -66,6 +67,8 @@ fn work(main: []const u8, busy_ms: u32) !void {
                 }
                 break :loop try std.fmt.bufPrint(&out, "{d} {d}\n", .{ n, longest });
             },
+            // A declared read of main alone, which stays open.
+            'd' => if (db.cwal_conn.?.beginDeclared(1, 0)) |_| "ok\n" else |err| try std.fmt.bufPrint(&out, "{t}\n", .{err}),
             's' => shared: {
                 const stats = &db.cwal_conn.?.stats;
                 break :shared try std.fmt.bufPrint(&out, "{d} {d} {d}\n", .{ stats.shared_commits, stats.group_syncs, stats.group_rewrites });
@@ -305,15 +308,15 @@ test "#953 mutations: a statement that does not wait is seen" {
 // ---- a sync that fails
 
 /// Three commits, whose first one's sync fails once the others have appended.
-fn syncFails(mutate: []const u8) !void {
+fn syncFails(mutate: []const u8, rest: []const u8) !void {
     var set: Set = undefined;
     try set.init();
     defer set.deinit();
     var a = try set.worker("a", .{ .mutate = mutate, .env = &.{ .{ "CWAL_PAUSE", "group-marked-m0" }, .{ "CWAL_FAIL_TAG", "sync-wal" }, .{ "CWAL_FAIL_AT", "1" } } });
     defer a.child.kill();
-    var b = try set.worker("b", .{});
+    var b = try set.worker("b", .{ .mutate = rest });
     defer b.child.kill();
-    var d = try set.worker("d", .{});
+    var d = try set.worker("d", .{ .mutate = rest });
     defer d.child.kill();
     try a.ask('x', "insert into main.t values (1, 1)");
     try a.reached("group-marked-m0");
@@ -339,15 +342,21 @@ fn syncFails(mutate: []const u8) !void {
 
 test "#953: a shared sync that fails undoes every commit that stands on it" {
     if (!cwal_set.available) return;
-    try syncFails("group-always");
+    try syncFails("group-always", "group-always");
 }
 
 test "#953 mutation group-failure-ignored: a commit whose sync failed is seen" {
     if (!cwal_set.available) return;
-    if (syncFails("group-always,group-failure-ignored")) |_| return error.MutationNotCaught else |err| switch (err) {
+    if (syncFails("group-always,group-failure-ignored", "group-always")) |_| return error.MutationNotCaught else |err| switch (err) {
         error.TestUnexpectedResult, error.TestExpectedEqual => {},
         else => return err,
     }
+}
+
+test "#953 mutation group-fence-completed: a commit that was reported as failed is seen" {
+    if (!cwal_set.available) return;
+    const mutate = "group-always,group-fence-completed";
+    if (syncFails(mutate, mutate)) |_| return error.MutationNotCaught else |err| try caught(err);
 }
 
 // ---- a process that syncs for others is stopped, or dies
@@ -448,6 +457,282 @@ test "#953: a process dies at each step of a commit that shares its sync" {
     for ([_][]const u8{ "group-marked-m0", "sync-m0", "group-synced-m0", "group-done-m0" }) |point| try committerDies(point, false);
 }
 
+// ---- a transaction over two files
+
+/// A transaction reads main, then writes the store. Beside it a commit is
+/// appended to main, which the transaction has not seen. If both are saved, a
+/// reader can see that commit and not yet the transaction: an order in which
+/// neither came first.
+fn readBeside(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var t = try set.worker("t", .{ .mutate = mutate });
+    defer t.child.kill();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer a.child.kill();
+    try t.write("begin");
+    try t.ask('n', count);
+    try t.expect("1");
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try a.reached("group-marked-m0");
+    try t.write("insert into vector_store.s values (1, 1)");
+    try t.ask('x', "commit");
+    try t.expect("Conflict");
+    try a.go("group-marked-m0");
+    try a.expect("ok");
+    try a.end();
+    try t.end();
+    try set.expectRows("1");
+}
+
+test "#953: a transaction that read a file is refused beside a commit on it that waits for its sync" {
+    if (!cwal_set.available) return;
+    try readBeside("group-always");
+}
+
+test "#953 mutation group-read-unvalidated: such a transaction is seen" {
+    if (!cwal_set.available) return;
+    if (readBeside("group-always,group-read-unvalidated")) |_| return error.MutationNotCaught else |err| try caught(err);
+}
+
+/// A statement writes the store from rows of main, beside a stopped sync of
+/// main. It uses two files, so it shares no sync, and may not build on a commit
+/// that can still be undone: it waits for that, as long as it is allowed to.
+fn copiesBeside(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer a.child.kill();
+    var t = try set.worker("t", .{ .mutate = mutate, .busy_ms = 300 });
+    defer t.child.kill();
+    const copy = "insert into vector_store.s select k, v from main.t where k = 1";
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try a.reached("group-marked-m0");
+    try t.ask('x', copy);
+    try t.expect("Busy");
+    try a.go("group-marked-m0");
+    try a.expect("ok");
+    try t.write(copy);
+    try t.ask('n', "select count(*) from vector_store.s");
+    try t.expect("1");
+    try t.end();
+    try a.end();
+}
+
+test "#953: a statement that reads another file waits for the commit on it" {
+    if (!cwal_set.available) return;
+    try copiesBeside("group-always");
+}
+
+test "#953 mutation group-read-early: such a statement that does not wait is seen" {
+    if (!cwal_set.available) return;
+    if (copiesBeside("group-always,group-read-early")) |_| return error.MutationNotCaught else |err| try caught(err);
+}
+
+/// A declared read beside a stopped sync: it reads the last commit, so it waits
+/// until that is durable, as long as its busy timeout lets it.
+fn declaredBeside(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer a.child.kill();
+    var t = try set.worker("t", .{ .mutate = mutate, .busy_ms = 300 });
+    defer t.child.kill();
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try a.reached("group-marked-m0");
+    try t.ask('d', "");
+    try t.expect("Busy");
+    try a.go("group-marked-m0");
+    try a.expect("ok");
+    try t.ask('d', "");
+    try t.expect("ok");
+    try t.ask('n', count);
+    try t.expect("2");
+    try t.end();
+    try a.end();
+    try set.expectRows("1");
+}
+
+test "#953: a declared read waits for the commit it reads" {
+    if (!cwal_set.available) return;
+    try declaredBeside("");
+}
+
+test "#953 mutation group-declared-early: a declared read of a commit that is not durable is seen" {
+    if (!cwal_set.available) return;
+    if (declaredBeside("group-declared-early")) |_| return error.MutationNotCaught else |err| try caught(err);
+}
+
+// ---- what each rule is for
+
+/// What `part` finds wrong.
+fn caught(err: anyerror) !void {
+    switch (err) {
+        error.TestUnexpectedResult, error.TestExpectedEqual => {},
+        else => return err,
+    }
+}
+
+/// Process a dies with the sync under way, while b's commit waits and c's is
+/// not appended yet. b syncs in its place, and writes the frames again first.
+/// So does c, whose frames were there at a's sync too.
+fn writtenAgain(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var a = try set.worker("a", .{ .mutate = mutate, .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer a.child.kill();
+    var b = try set.worker("b", .{ .mutate = mutate });
+    defer b.child.kill();
+    var d = try set.worker("d", .{ .mutate = mutate, .env = &.{.{ "CWAL_PAUSE", "phase2" }} });
+    defer d.child.kill();
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try a.reached("group-marked-m0");
+    try b.ask('x', "insert into main.t values (2, 2)");
+    try b.expectWaits();
+    try d.ask('x', "insert into main.t values (3, 3)");
+    try d.reached("phase2");
+    a.child.kill();
+    try b.expect("ok");
+    try b.ask('s', "");
+    try b.expect("1 1 1");
+    try d.go("phase2");
+    try d.expect("ok");
+    try d.ask('s', "");
+    try d.expect("1 1 1");
+    try b.end();
+    try d.end();
+    try set.expectRows("1 2 3");
+}
+
+test "#953: frames that were there at a dead process's sync are written again" {
+    if (!cwal_set.available) return;
+    try writtenAgain("group-always");
+}
+
+test "#953 mutations: frames that are not written again are seen" {
+    if (!cwal_set.available) return;
+    for ([_][]const u8{ "group-unmarked", "group-not-rewritten", "group-rewrite-once" }) |mutation| {
+        errdefer std.debug.print("^ {s}\n", .{mutation});
+        var buffer: [64]u8 = undefined;
+        if (writtenAgain(try std.fmt.bufPrint(&buffer, "group-always,{s}", .{mutation}))) |_| return error.MutationNotCaught else |err| try caught(err);
+    }
+}
+
+/// Process a dies at `point` of its commit while b syncs. The next writer, w,
+/// settles that only after the sync: until then nobody sees a's commit, and
+/// the WAL is not cut.
+fn deadBesideSync(point: []const u8, mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const wal = try set.d.path("main.zova-wal");
+    var r = try set.worker("r", .{ .mutate = "" });
+    defer r.child.kill();
+    var b = try set.worker("b", .{ .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer b.child.kill();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_PAUSE", point }} });
+    defer a.child.kill();
+    var w = try set.worker("w", .{ .mutate = mutate });
+    defer w.child.kill();
+    try b.ask('x', "insert into main.t values (2, 2)");
+    try b.reached("group-marked-m0");
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try a.reached(point);
+    a.child.kill();
+    const size = (try std.Io.Dir.cwd().statFile(testing.io, wal, .{})).size;
+    try w.ask('x', "insert into main.t values (3, 3)");
+    try w.expectWaits();
+    try r.ask('n', count);
+    try r.expect("1");
+    try testing.expect((try std.Io.Dir.cwd().statFile(testing.io, wal, .{})).size >= size);
+    try b.go("group-marked-m0");
+    try b.expect("ok");
+    try w.expect("ok");
+    try b.end();
+    try w.end();
+    try r.end();
+    try set.expectRows(if (std.mem.eql(u8, point, "phase2")) "1 2 3" else "2 3");
+}
+
+test "#953: a commit whose process died is settled after the sync that runs" {
+    if (!cwal_set.available) return;
+    for ([_][]const u8{ "phase2", "write-m0" }) |point| {
+        errdefer std.debug.print("^ at {s}\n", .{point});
+        try deadBesideSync(point, "group-always");
+    }
+}
+
+test "#953 mutations: a dead commit settled beside a sync is seen" {
+    if (!cwal_set.available) return;
+    for ([_][2][]const u8{ .{ "phase2", "group-always,group-dead-finished" }, .{ "write-m0", "group-always,group-cut-unsettled" } }) |case| {
+        errdefer std.debug.print("^ {s}\n", .{case[1]});
+        if (deadBesideSync(case[0], case[1])) |_| return error.MutationNotCaught else |err| try caught(err);
+    }
+}
+
+/// A failed commit left frames that the disk shows again after the next one at
+/// the same place: they follow the same commit, so their checksums are right.
+/// Only the end tells that they are not the commit that process b was killed
+/// in. Nobody may read them, whatever becomes of b's commit.
+fn olderFrames(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    const wal = try set.d.path("main.zova-wal");
+    const cwd = std.Io.Dir.cwd();
+    var a = try set.worker("a", .{ .env = &.{ .{ "CWAL_PAUSE", "group-marked-m0" }, .{ "CWAL_FAIL_TAG", "sync-wal" }, .{ "CWAL_FAIL_AT", "1" } } });
+    defer a.child.kill();
+    try a.ask('x', "insert into main.t values (1, 9)");
+    try a.reached("group-marked-m0");
+    const older = try cwd.readFileAlloc(testing.io, wal, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(older);
+    try a.go("group-marked-m0");
+    try testing.expect(!std.mem.eql(u8, (try a.answer(60_000)).?, "ok"));
+    try a.ask('n', count);
+    try a.expect("1");
+    try a.end();
+    var b = try set.worker("b", .{ .env = &.{.{ "CWAL_PAUSE", "group-marked-m0" }} });
+    defer b.child.kill();
+    try b.ask('x', "insert into main.t values (1, 1)");
+    try b.reached("group-marked-m0");
+    b.child.kill();
+    const newer = try cwd.readFileAlloc(testing.io, wal, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(newer);
+    // The same place, and another commit.
+    try testing.expectEqual(older.len, newer.len);
+    try testing.expect(!std.mem.eql(u8, older, newer));
+    {
+        const file = try cwd.openFile(testing.io, wal, .{ .mode = .read_write });
+        defer file.close(testing.io);
+        try file.writePositionalAll(testing.io, older, 0);
+    }
+    var w = try set.worker("w", .{ .mutate = mutate });
+    defer w.child.kill();
+    // It settles b's commit before it writes a frame: one after them would show
+    // that they are others.
+    try w.ask('x', "begin immediate; commit");
+    _ = try w.answer(60_000);
+    try w.write("insert into main.t values (3, 3)");
+    try w.ask('n', "select count(*) from main.t where v = 9");
+    try w.expect("0");
+    try w.end();
+    try set.expectRows("3");
+}
+
+test "#953: frames of a commit that failed are not taken for the one after it" {
+    if (!cwal_set.available) return;
+    try olderFrames("group-always");
+}
+
+test "#953 mutation group-end-unchecked: older frames are seen" {
+    if (!cwal_set.available) return;
+    if (olderFrames("group-always,group-end-unchecked")) |_| return error.MutationNotCaught else |err| try caught(err);
+}
+
 // ---- everybody dies
 
 /// A commit is in the WAL and not synced, perhaps with a failed sync behind
@@ -505,6 +790,22 @@ fn everybodyDies(failed: bool, mutate: []const u8) !void {
     try set.expectRows("1");
 }
 
+test "#953: a log that this process may only read does not keep the set closed" {
+    if (!cwal_set.available or @import("builtin").os.tag == .windows) return;
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    var a = try set.worker("a", .{ .env = &.{.{ "CWAL_KILL", "group-marked-m0" }} });
+    defer a.child.kill();
+    try a.ask('x', "insert into main.t values (1, 1)");
+    try testing.expect(try a.child.endsWithin(60_000));
+    set.close();
+    const wal = try set.d.path("main.zova-wal");
+    try chmod(wal, 0o444);
+    defer chmod(wal, 0o644) catch {};
+    try set.expectRows("1");
+}
+
 test "#953: the first open syncs a commit that nobody synced before it tells anybody" {
     if (!cwal_set.available) return;
     for ([_]bool{ false, true }) |failed| try everybodyDies(failed, "");
@@ -513,6 +814,55 @@ test "#953: the first open syncs a commit that nobody synced before it tells any
 test "#953 mutation recover-not-kept: what the first open told is lost with the power" {
     if (!cwal_set.available) return;
     for ([_]bool{ false, true }) |failed| try testing.expectError(error.TestExpectedEqual, everybodyDies(failed, "recover-not-kept"));
+}
+
+/// The same with a commit over both files, whose process died once its frames
+/// were in both WALs. The next process commits to main on top of it, and that
+/// is reported as saved. Then the power goes, with what nobody synced in the
+/// store's WAL: main has a commit whose other part is missing (#957).
+fn halfStays(mutate: []const u8) !void {
+    var set: Set = undefined;
+    try set.init();
+    defer set.deinit();
+    set.close();
+    const wal = try set.d.path("store.zova-wal");
+    var a = try set.worker("a", .{ .mutate = "", .env = &.{ .{ "CWAL_CRASH_TAG", "commit-sync-next" }, .{ "CWAL_CRASH_AT", "2" } } });
+    defer a.child.kill();
+    const both = "begin; insert into main.t values ({0d}, 1); insert into vector_store.s values ({0d}, 1); commit";
+    try a.write(std.fmt.comptimePrint(both, .{1}));
+    const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, wal, testing.allocator, .limited(64 << 20));
+    defer testing.allocator.free(before);
+    try testing.expect(before.len != 0);
+    try a.ask('x', std.fmt.comptimePrint(both, .{2}));
+    try testing.expect(try a.child.endsWithin(60_000));
+    const after = (try std.Io.Dir.cwd().statFile(testing.io, wal, .{})).size;
+    try testing.expect(after > before.len);
+
+    if (mutate.len == 0) {
+        // Both files are synced before the open tells anything.
+        var b = try set.worker("b", .{ .mutate = "", .opens = false, .env = &.{ .{ "CWAL_CRASH_TAG", "recover-kept" }, .{ "CWAL_CRASH_AT", "2" } } });
+        defer b.child.kill();
+        if (b.answer(60_000)) |line| {
+            std.debug.print("it opened the set: {s}\n", .{line orelse "no answer"});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.ChildDied, err);
+    }
+    var b = try set.worker("b", .{ .mutate = mutate });
+    defer b.child.kill();
+    try b.write("insert into main.t values (3, 1)");
+    b.child.kill();
+    if (mutate.len != 0) try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = wal, .data = before });
+    try set.expectRows("1 2 3");
+}
+
+test "#957: the first open syncs every file's part of a commit that nobody synced" {
+    if (!cwal_set.available) return;
+    try halfStays("");
+}
+
+test "#957 mutation recover-not-kept: the set does not open after the power loss" {
+    if (!cwal_set.available) return;
+    try testing.expectError(error.CommitSetNeedsRepair, halfStays("recover-not-kept"));
 }
 
 // ---- a steady load
