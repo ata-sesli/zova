@@ -633,7 +633,6 @@ test "Windows refuses a database on a network share" {
 
 test "a read-only tmpfs mount opens a set read-only (Linux, where the test can mount)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
-    const linux = std.os.linux;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -659,7 +658,6 @@ test "a read-only tmpfs mount opens a set read-only (Linux, where the test can m
 /// In a new user and mount namespace: mount a tmpfs, create a set on it,
 /// remount it read-only, then open the set read-write.
 fn mediaChild(mount_point: [:0]const u8) !u8 {
-    const linux = std.os.linux;
     const uid = linux.getuid();
     const gid = linux.getgid();
     if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS)) != .SUCCESS) return error.CannotMount;
@@ -691,4 +689,248 @@ fn writeProc(path: [:0]const u8, text: []const u8) !void {
     if (fd < 0) return error.CannotMount;
     defer _ = std.c.close(fd);
     if (std.c.write(fd, text.ptr, text.len) != @as(isize, @intCast(text.len))) return error.CannotMount;
+}
+
+const linux = std.os.linux;
+
+test "what root makes beside a database of another user belongs to that user (Linux, where the test can be two users) (#947)" {
+    if (comptime builtin.os.tag != .linux or !cwal_available) return error.SkipZigTest;
+    // Two users: root and a second one, here or in a user namespace.
+    const real_root = std.c.geteuid() == 0;
+    const second_user = if (real_root) 1 else firstSubordinateId() orelse return error.SkipZigTest;
+    var ready: [2]c_int = undefined;
+    try std.testing.expectEqual(0, std.c.pipe(&ready));
+    defer _ = std.c.close(ready[0]);
+
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        // 0: passed, 77: no second user here, else a failure.
+        const code: u8 = twoUsersChild(ready, real_root) catch |err| switch (err) {
+            error.NoSecondUser => 77,
+            else => code: {
+                std.debug.print("as root beside a database of another user: {t}\n", .{err});
+                break :code 1;
+            },
+        };
+        linux.exit_group(code);
+    }
+    _ = std.c.close(ready[1]);
+    // The child has its namespace; only this process may give it two users.
+    var byte: [1]u8 = undefined;
+    if (!real_root and std.c.read(ready[0], &byte, 1) == 1) {
+        for ([_][]const u8{ "newgidmap", "newuidmap" }, [_]u32{ linux.getgid(), linux.getuid() }) |program, id| {
+            var text: [3][16]u8 = undefined;
+            const result = std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{
+                program,
+                try std.fmt.bufPrint(&text[0], "{d}", .{pid}),
+                "0",
+                try std.fmt.bufPrint(&text[1], "{d}", .{id}),
+                "1",
+                "1",
+                try std.fmt.bufPrint(&text[2], "{d}", .{second_user}),
+                "1",
+            } }) catch break;
+            std.testing.allocator.free(result.stdout);
+            std.testing.allocator.free(result.stderr);
+        }
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    const code = (@as(u32, @bitCast(status)) >> 8) & 0xff;
+    if (code == 77) return error.SkipZigTest;
+    try std.testing.expectEqual(0, status);
+}
+
+/// The first user and group id in /etc/subuid that this user may give to the
+/// users of a namespace; the groups are expected to be the same.
+fn firstSubordinateId() ?u32 {
+    var buffer: [4096]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(std.testing.io, "/etc/subuid", &buffer) catch return null;
+    var id_buffer: [16]u8 = undefined;
+    const id = std.fmt.bufPrint(&id_buffer, "{d}", .{linux.getuid()}) catch return null;
+    const name = std.mem.span(std.c.getenv("USER") orelse "");
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        const user = fields.next() orelse continue;
+        if (!std.mem.eql(u8, user, id) and !std.mem.eql(u8, user, name)) continue;
+        return std.fmt.parseInt(u32, fields.next() orelse continue, 10) catch continue;
+    }
+    return null;
+}
+
+const OwnerSet = struct {
+    buffers: [3][128:0]u8 = undefined,
+    dir: [:0]const u8 = undefined,
+    main: [:0]const u8 = undefined,
+    store: [:0]const u8 = undefined,
+
+    const xid: zova.PreparedXid = @splat(0x47);
+    /// Of the main file: read for the group, nothing for others.
+    const file_mode = 0o640;
+
+    /// Not below the build directory: the second user may not reach that.
+    fn init(set: *OwnerSet) !void {
+        set.dir = try std.fmt.bufPrintSentinel(&set.buffers[0], "/tmp/zova-owner-{d}", .{linux.getpid()}, 0);
+        set.main = try std.fmt.bufPrintSentinel(&set.buffers[1], "{s}/m.zova", .{set.dir}, 0);
+        set.store = try std.fmt.bufPrintSentinel(&set.buffers[2], "{s}/s.zova", .{set.dir}, 0);
+    }
+
+    fn asOwner(set: *OwnerSet) !void {
+        try zova.createObjectStore(set.store);
+        var db = try Database.create(set.main);
+        defer db.deinit();
+        try db.exec("create table t(x)");
+        try db.bindNamedStore(.object, "default", set.store);
+        for ([_][:0]const u8{ set.main, set.store }) |path| if (std.c.chmod(path, file_mode) != 0) return error.Chmod;
+    }
+
+    /// Every kind of file that Zova makes beside a database.
+    fn asRoot(set: *OwnerSet) !void {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        try db.enableReplication(.{});
+        try db.begin();
+        try db.exec("insert into t values (1)");
+        _ = try db.putObject("one");
+        try db.commit();
+        try db.exec("create table p(x)");
+        try db.beginPreparable(.{ .writes = &.{.main} });
+        try db.exec("insert into p values (1)");
+        _ = try db.prepareTransaction(xid);
+        try set.expectOwner(true);
+    }
+
+    fn asOwnerAgain(set: *OwnerSet) !void {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+        if (db.isReadOnly()) return error.OpenedReadOnly;
+        _ = try db.resolvePrepared(xid, .commit);
+        try db.exec("insert into t values (2)");
+        _ = try db.putObject("two");
+        if (try rowCount(&db) != 2) return error.WrongCount;
+    }
+
+    fn deleteSideFiles(set: *OwnerSet) !void {
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, set.dir, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var entries = dir.iterate();
+        while (try entries.next(std.testing.io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".zova")) try dir.deleteTree(std.testing.io, entry.name);
+        }
+    }
+
+    /// Whatever is in the directory belongs to user and group 1.
+    fn expectOwner(set: *OwnerSet, all_kinds: bool) !void {
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, set.dir, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(std.testing.allocator);
+        defer walker.deinit();
+        var wrong = false;
+        var missing = [_][]const u8{
+            "m.zova-zwal",
+            "s.zova-zwal",
+            "m.zova-shm",
+            "m.zova-cwal-lock",
+            "m.zova-cwal-alive",
+            "m.zova-cwal-gate",
+            "m.zova-cwal-snap",
+            "m.zova-cwal-mgate",
+            "m.zova-cwal-own",
+            "s.zova-cwal-own",
+            "s.zova-cwal-mgate",
+            "m.zova-node",
+            "m.zova-prep",
+            "m.zova-prep/47474747474747474747474747474747.zprep",
+            "m.zova-repl",
+            "m.zova-repl/state",
+            "m.zova-repl/archive-0",
+        };
+        while (try walker.next(std.testing.io)) |entry| {
+            for (&missing) |*name| if (std.mem.eql(u8, name.*, entry.path)) {
+                name.* = "";
+            };
+            const found = try attributes(dir.handle, entry.path);
+            const mode: u16 = if (entry.kind == .directory) 0o750 else file_mode;
+            if (found.uid == 1 and found.gid == 1 and found.mode & 0o7777 == mode) continue;
+            std.debug.print("{s}: owner {d}:{d}, mode {o}\n", .{ entry.path, found.uid, found.gid, found.mode & 0o7777 });
+            wrong = true;
+        }
+        if (wrong) return error.WrongOwner;
+        if (all_kinds) for (missing) |name| if (name.len != 0) {
+            std.debug.print("root did not make {s}\n", .{name});
+            return error.NotMade;
+        };
+    }
+};
+
+fn attributes(dir: c_int, path: [:0]const u8) !linux.Statx {
+    var found: linux.Statx = undefined;
+    if (std.c.statx(dir, path, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .UID = true, .GID = true }, &found) != 0) return error.Stat;
+    return found;
+}
+
+/// Run `step` in a process of the second user.
+fn asSecondUser(set: *OwnerSet, step: *const fn (*OwnerSet) anyerror!void) !void {
+    const pid = std.c.fork();
+    if (pid < 0) return error.Fork;
+    if (pid == 0) {
+        if (std.c.setgid(1) != 0 or std.c.setuid(1) != 0) linux.exit_group(2);
+        step(set) catch |err| {
+            std.debug.print("as the database's user: {t}\n", .{err});
+            linux.exit_group(1);
+        };
+        linux.exit_group(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(pid, &status, 0);
+    if (status != 0) return error.SecondUserFailed;
+}
+
+fn twoUsersChild(ready: [2]c_int, real_root: bool) !u8 {
+    if (!real_root) {
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) return error.NoSecondUser;
+        if (std.c.write(ready[1], "x", 1) != 1) return error.NoSecondUser;
+        // Root once the parent has written both maps.
+        for (0..200) |_| {
+            if (std.c.geteuid() == 0 and linux.getegid() == 0) break;
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.NoSecondUser;
+    }
+    var set: OwnerSet = .{};
+    try set.init();
+    if (std.c.mkdir(set.dir, 0o755) != 0) return error.Mkdir;
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, set.dir) catch {};
+    // Some systems give a namespace no rights.
+    if (std.c.fchownat(std.c.AT.FDCWD, set.dir, 1, 1, 0) != 0) return error.NoSecondUser;
+
+    try asSecondUser(&set, OwnerSet.asOwner);
+    // Names that the user made lead to files of root, which stay root's.
+    try set.deleteSideFiles();
+    var secrets: [2][:0]const u8 = undefined;
+    var buffers: [2][128:0]u8 = undefined;
+    for (&secrets, &buffers, [_][]const u8{ "-cwal-lock", "-cwal-gate" }, 0..) |*secret, *buffer, suffix, i| {
+        secret.* = try std.fmt.bufPrintSentinel(buffer, "{s}/secret-{d}", .{ set.dir, i }, 0);
+        (try std.Io.Dir.cwd().createFile(std.testing.io, secret.*, .{})).close(std.testing.io);
+        if (std.c.chmod(secret.*, 0o600) != 0) return error.Chmod;
+        var name_buffer: [128]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&name_buffer, "{s}{s}", .{ set.main, suffix }, 0);
+        if ((if (i == 0) std.c.symlink(secret.*, name) else std.c.link(secret.*, name)) != 0) return error.Link;
+    }
+    {
+        var db = try Database.open(set.main);
+        defer db.deinit();
+    }
+    for (secrets) |secret| {
+        const found = try attributes(std.c.AT.FDCWD, secret);
+        if (found.uid != 0 or found.mode & 0o777 != 0o600) return error.GaveAwayRootsFile;
+    }
+
+    // As a restored set: the database files alone.
+    try set.deleteSideFiles();
+    try set.asRoot();
+    try set.expectOwner(false);
+    try asSecondUser(&set, OwnerSet.asOwnerAgain);
+    return 0;
 }

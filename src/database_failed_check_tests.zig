@@ -569,6 +569,7 @@ fn emptied(store: bool, alone: bool, on: bool) !usize {
         _ = zova.takeErrorDetail(error.CantOpen);
     }
     // The commits are there once the file is back.
+    try support.testingNextFileTime();
     try whole.restore(set.tmp.dir);
     var db = try Database.open(set.main);
     defer db.deinit();
