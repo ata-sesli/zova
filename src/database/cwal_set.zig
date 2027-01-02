@@ -53,6 +53,7 @@ comptime {
 }
 
 const cwal = if (available) @import("../cwal/cwal.zig") else struct {};
+const change_capture = if (available) @import("../change_capture.zig") else struct {};
 const standby = if (available) @import("../replication_standby.zig") else struct {};
 const replication_sidecar = if (available) @import("../replication_sidecar.zig") else struct {};
 const replication_export = if (available) @import("../replication_export.zig") else struct {};
@@ -1875,6 +1876,7 @@ fn beginStatementWrite(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) s
                 conn.endStatement();
                 return err;
             };
+            conn.stack(writes and zova_keeps_to_itself(statement, @ptrCast(&change_capture.preupdate)) >= 0);
             coordination.own = statement;
             coordination.own_reprepares = reprepares(statement);
             if (writes) conn.write_open = true;
@@ -1913,6 +1915,7 @@ extern fn zova_prepare_again(statement: *sqlite.c.sqlite3_stmt) c_int;
 extern fn zova_uses_schema(statement: *sqlite.c.sqlite3_stmt, schema: [*:0]const u8) c_int;
 extern fn zova_release_ends(db: *sqlite.c.sqlite3, name: ?[*:0]const u8) c_int;
 extern fn zova_step(statement: *sqlite.c.sqlite3_stmt, keep: c_int) c_int;
+extern fn zova_keeps_to_itself(statement: *sqlite.c.sqlite3_stmt, own: *const fn () callconv(.c) void) c_int;
 
 /// Whether `statement` writes only TEMP tables and may read a member. One
 /// that SQLite prepares again before it runs, because a schema changed, is
@@ -2044,7 +2047,12 @@ fn endStatementRead(context: *anyopaque, statement: *sqlite.c.sqlite3_stmt) sqli
         if (!conn.joined) conn.write_open = false;
     }
     if (conn.write_open and coordination.own == null and conn.openWriter() == null) conn.write_open = false;
+    const settled = if (conn.settleStatement()) |_| true else |_| false;
     conn.endStatement();
+    if (!settled) {
+        coordination.coordinator.unsettled = true;
+        return error.Busy;
+    }
     const owner = conn.statement_read == @as(?*anyopaque, statement);
     const between = coordination.coordinator.depth == 0;
     if (owner) return endQueryRead(coordination, statement);
@@ -2254,7 +2262,7 @@ fn commitRefusal(conn: *Conn) sqlite.Error {
     return switch (conn.refused) {
         .fenced => error.CommitSetBroken,
         .conflict, .moved => error.Conflict,
-        .busy, .held, .peer_fence => error.Busy,
+        .busy, .held, .peer_fence, .unsynced => error.Busy,
         .protocol, .rebuild, .footprint => error.Misuse,
         .unbound => unfinishedBind(conn),
         .backpressure => error.ReplicationBackpressure,
@@ -2298,6 +2306,7 @@ fn refusal(context: *anyopaque) ?sqlite.Error {
         .held => error.Busy,
         // A statement's own fence it could not recover (#598).
         .fenced => error.Busy,
+        .unsynced => error.Busy,
         .unbound => unfinishedBind(connFrom(context)),
         else => null,
     };

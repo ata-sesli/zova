@@ -587,7 +587,8 @@ pub const Capture = struct {
     }
 };
 
-fn preupdate(
+/// Every handle has it. It lets nothing out (`zova_keeps_to_itself`).
+pub fn preupdate(
     arg: ?*anyopaque,
     db: ?*c.sqlite3,
     op: c_int,

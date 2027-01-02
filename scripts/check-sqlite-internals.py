@@ -199,6 +199,15 @@ ITEMS = [
     ("macro", "ENC", "S2, S4.39"),
     ("function", "sqlite3ApiExit", "S1, S4.39"),
     ("struct", "sqlite3_value", "S2: flags, enc"),
+    # Statements whose commits share a sync (#953).
+    ("struct", "KeyInfo", "S2, S4.40: nAllField, aColl"),
+    ("struct", "CollSeq", "S2, S4.40: xCmp"),
+    ("macro", "P4_COLLSEQ", "S2, S4.40"),
+    ("macro", "P4_KEYINFO", "S2, S4.40"),
+    ("macro", "PAGER_SYNCHRONOUS_FULL", "S2, S4.40"),
+    ("function", "sqlite3BinaryCompare", "S2, S4.40"),
+    ("function", "nocaseCollatingFunc", "S2, S4.40"),
+    ("function", "rtrimCollFunc", "S2, S4.40"),
     # The module is a copy of sqlite_dbpage's write path.
     ("function", "dbpageBeginTrans", "dbpage"),
     ("function", "dbpageUpdate", "dbpage"),

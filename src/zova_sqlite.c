@@ -666,6 +666,79 @@ int zova_temp_write_reads(sqlite3_stmt *pStmt){
   return mDo==5;
 }
 
+/* Whether SQLite itself compares with `pColl`. */
+static int zovaOwnCollation(const CollSeq *pColl){
+  return pColl->xCmp==sqlite3BinaryCompare || pColl->xCmp==nocaseCollatingFunc || pColl->xCmp==rtrimCollFunc;
+}
+
+/* Shared syncs (#953): whether what `aOp` reads goes only to SQLite's own
+** code. Sets `*piDb` to the one database it uses, or returns 0. */
+static int zovaKeepsData(const VdbeOp *aOp, int nOp, int *piDb){
+  int i, j;
+  for(i=0; i<nOp; i++){
+    const VdbeOp *pOp = &aOp[i];
+    const CollSeq *pColl = 0;
+    switch( pOp->p4type ){
+      case P4_FUNCDEF: case P4_FUNCCTX: {
+        const FuncDef *pFunc = pOp->p4type==P4_FUNCDEF ? pOp->p4.pFunc : pOp->p4.pCtx->pFunc;
+        /* sqlite_log() hands its text to the application. */
+        if( (pFunc->funcFlags & SQLITE_FUNC_BUILTIN)==0 || sqlite3StrICmp(pFunc->zName, "sqlite_log")==0 || sqlite3StrICmp(pFunc->zName, "load_extension")==0 ) return 0;
+        break;
+      }
+      case P4_COLLSEQ: pColl = pOp->p4.pColl; break;
+      case P4_KEYINFO: {
+        const KeyInfo *pKey = pOp->p4.pKeyInfo;
+        for(j=0; j<pKey->nAllField; j++){
+          if( pKey->aColl[j] && !zovaOwnCollation(pKey->aColl[j]) ) return 0;
+        }
+        break;
+      }
+      default: break;
+    }
+    if( pColl && !zovaOwnCollation(pColl) ) return 0;
+    switch( pOp->opcode ){
+      case OP_Transaction:
+        if( pOp->p2==0 || pOp->p1==1 || (*piDb>=0 && *piDb!=pOp->p1) ) return 0;
+        *piDb = pOp->p1;
+        break;
+      case OP_VOpen: case OP_VBegin: case OP_VUpdate: case OP_VCreate: case OP_VDestroy:
+      case OP_ParseSchema: case OP_SetCookie: case OP_Vacuum: case OP_Checkpoint: case OP_JournalMode:
+        return 0;
+      default: break;
+    }
+  }
+  return 1;
+}
+
+/* Shared syncs (#953): the database that `pStmt` writes if it uses no other,
+** its commits are synced, and nothing it reads can reach the application
+** before it ends, unless an error says so; -1 if not. `xOwn` is the
+** preupdate hook of Zova's change tracking. It looks at tracked tables only,
+** whose triggers call functions of Zova's, which is a -1 too. */
+int zova_keeps_to_itself(sqlite3_stmt *pStmt, void (*xOwn)(void)){
+  Vdbe *p = (Vdbe*)pStmt;
+  sqlite3 *db = p->db;
+  const SubProgram *pSub;
+  int iDb = -1;
+  /* S2: Vdbe.expired, explain, nResColumn; the hooks of sqlite3. */
+  if( p->expired || p->explain || p->nResColumn ) return -1;
+  if( db->xUpdateCallback || db->mTrace ) return -1;
+#ifdef SQLITE_ENABLE_PREUPDATE_HOOK
+  if( db->xPreUpdateCallback && (void(*)(void))db->xPreUpdateCallback!=xOwn ) return -1;
+#endif
+#ifndef SQLITE_OMIT_PROGRESS_CALLBACK
+  if( db->xProgress ) return -1;
+#endif
+  if( !zovaKeepsData(p->aOp, p->nOp, &iDb) ) return -1;
+  /* The triggers' programs. The statement's own starts their
+  ** transactions. */
+  for(pSub=p->pProgram; pSub; pSub=pSub->pNext){
+    if( !zovaKeepsData(pSub->aOp, pSub->nOp, &iDb) ) return -1;
+  }
+  if( iDb<0 || db->aDb[iDb].safety_level<PAGER_SYNCHRONOUS_FULL ) return -1;
+  return iDb;
+}
+
 void zova_reset_schemas(sqlite3 *db);
 
 /* Prepare `pStmt`, which is not running, again on the schemas as the

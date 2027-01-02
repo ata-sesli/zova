@@ -73,6 +73,38 @@ test "os: open creates, refuses and truncates as asked" {
     try expectFile(other, "x");
 }
 
+test "os: a file this process may not write is told from one that cannot be opened" {
+    var d: Dir = .init();
+    defer d.deinit();
+    const f = d.path("f");
+    try testing.expectError(error.NotFound, os.openIfAllowed(f));
+    try create(f, "x");
+    const fd = (try os.openIfAllowed(f)).?;
+    try testing.expectEqual(@as(isize, 1), os.pwrite(fd, "y", 1, 0));
+    os.close(fd);
+    if (windows) {
+        // Another program has it open and lets nobody write.
+        var wide: [256:0]u16 = undefined;
+        wide[try std.unicode.utf8ToUtf16Le(&wide, f)] = 0;
+        const h = CreateFileW(&wide, 0x80000000, 0x1, null, 3, 0x80, null);
+        try testing.expect(h != std.os.windows.INVALID_HANDLE_VALUE);
+        try testing.expectError(error.Busy, os.openIfAllowed(f));
+        _ = CloseHandle(h);
+        try testing.expect(SetFileAttributesW(&wide, 0x1) != 0); // read-only
+        defer _ = SetFileAttributesW(&wide, 0x80);
+        try testing.expectEqual(@as(?c_int, null), try os.openIfAllowed(f));
+    } else {
+        // Something is wrong with the file, whoever asks.
+        const dir = d.path("dir");
+        try os.mkdir(dir);
+        try testing.expectError(error.Io, os.openIfAllowed(dir));
+        if (std.c.geteuid() == 0) return;
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(f, 0o444));
+        try testing.expectEqual(@as(?c_int, null), try os.openIfAllowed(f));
+    }
+    try expectFile(f, "y");
+}
+
 test "os: positional reads and writes, size and truncate" {
     var d: Dir = .init();
     defer d.deinit();
@@ -310,3 +342,4 @@ test "os: a handle that shares no delete makes a rename or delete Busy (Windows)
 
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) std.os.windows.HANDLE;
 extern "kernel32" fn CloseHandle(std.os.windows.HANDLE) callconv(.winapi) c_int;
+extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
