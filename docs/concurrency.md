@@ -854,6 +854,16 @@ begins and keeps it until the transaction ends:
   `Conflict`. When the same handle runs it again, it waits beside the row, not
   behind it, until it has committed. Handles of 2.0.0-alpha.5 and earlier take
   no part in the order.
+- **Commits that share a sync.** While others wait for the same member, a SQL
+  statement outside a transaction can share one sync of the disk with the
+  commits beside it. Each of them still returns only when its commit is on the
+  disk, and nobody sees a commit before that. If the sync fails, every commit
+  that shared it fails and is undone. If a process is killed during the sync, the
+  next one does it again. If a process is stopped there, for example in a
+  debugger, the commits that wait for its sync wait until it goes on or ends,
+  also beyond their busy timeout, because they are in the file already. New
+  writes of that member fail with `Busy` after the busy timeout and have written
+  nothing. Queries go on.
 - **`Conflict`.** An optimistic transaction fails with `Conflict` when another
   writer committed, to a member it read, after it began, or when another
   handle holds a member it needs to write. For the first member it writes, it
