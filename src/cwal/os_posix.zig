@@ -432,14 +432,40 @@ pub const ofd = struct {
     /// only queries, so a live holder keeps its lock; this description's own
     /// lock does not count. A failed query counts as held.
     pub fn heldElsewhere(fd: c_int, byte: i64) bool {
+        const fl = query(fd, byte, 1) orelse return true;
+        return fl.l_type != sys.F_UNLCK;
+    }
+
+    /// Whether another description holds a lock on one of `len` bytes from
+    /// `byte`. A failed query counts as none.
+    pub fn anyHeld(fd: c_int, byte: i64, len: i64) bool {
+        const fl = query(fd, byte, len) orelse return false;
+        return fl.l_type != sys.F_UNLCK;
+    }
+
+    /// The last of `len` bytes from `byte` that another description holds.
+    pub fn lastHeld(fd: c_int, byte: i64, len: i64) ?i64 {
+        var last: ?i64 = null;
+        var from = byte;
+        while (from < byte + len) {
+            // It names one lock in the range, not the last one.
+            const fl = query(fd, from, byte + len - from) orelse break;
+            if (fl.l_type == sys.F_UNLCK) break;
+            from = @as(i64, @intCast(fl.l_start)) + @as(i64, @intCast(fl.l_len));
+            last = from - 1;
+        }
+        return last;
+    }
+
+    fn query(fd: c_int, byte: i64, len: i64) ?sys.struct_flock {
         var fl = std.mem.zeroes(sys.struct_flock);
         fl.l_type = @intCast(sys.F_WRLCK);
         fl.l_whence = sys.SEEK_SET;
         fl.l_start = @intCast(byte);
-        fl.l_len = 1;
+        fl.l_len = @intCast(len);
         while (true) {
-            if (sys.fcntl(fd, cmd.getlk, &fl) == 0) return fl.l_type != sys.F_UNLCK;
-            if (!interrupted()) return true;
+            if (sys.fcntl(fd, cmd.getlk, &fl) == 0) return fl;
+            if (!interrupted()) return null;
         }
     }
 };

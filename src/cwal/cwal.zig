@@ -2669,6 +2669,7 @@ pub fn register() void {
     cwal_vfs.xOpen = &vfsOpen;
     cwal_vfs.xDelete = &vfsDelete;
     cwal_vfs.xAccess = &vfsAccess;
+    cwal_vfs.xSleep = &vfsSleep;
     _ = c.sqlite3_vfs_register(&cwal_vfs, 0);
 }
 
@@ -2805,6 +2806,16 @@ fn vfsOpen(vfs: [*c]c.sqlite3_vfs, name: c.sqlite3_filename, file: [*c]c.sqlite3
         if (connFor(f)) |conn| conn.member_wal[f.member] = f;
     }
     return rc;
+}
+
+/// SQLite's busy handler sleeps up to 100 ms between two tries of a write,
+/// longer the longer it has waited. If it waits for a reservation, the time
+/// goes into the queue for it, and ends when the handle has it.
+fn vfsSleep(_: [*c]c.sqlite3_vfs, us: c_int) callconv(.c) c_int {
+    const conn = queue_waiter orelse return unix_vfs.*.xSleep.?(unix_vfs, us);
+    queue_waiter = null;
+    conn.waitTurn(@intCast(@max(us, 0)));
+    return us;
 }
 
 fn vfsDelete(vfs: [*c]c.sqlite3_vfs, name: [*c]const u8, sync_dir: c_int) callconv(.c) c_int {
@@ -4262,10 +4273,68 @@ fn markerUnread(db: ?*c.sqlite3) Error {
 pub const max_writers = 64;
 
 /// `-cwal-lock` bytes, OFD locks (`ofd`): the page lock, the members'
-/// reservations `R[s]`, and the writer slots.
+/// reservations `R[s]`, the writer slots, and per member the places of those
+/// who wait for its reservation (`Queue`).
 const lock_page: i64 = 0;
 const lock_r0: i64 = 1;
 const lock_slot0: i64 = 64;
+const lock_queue0: i64 = 256;
+
+/// The wait of a handle that holds no reservation that the wait could block,
+/// or takes them in slot order, for R[m] (#952).
+///
+/// Each member has a row of places, lock bytes of `-cwal-lock`. Who has waited
+/// `after_ns` takes the place behind all others and moves forward one place
+/// at a time, never letting go of one before it holds the next: nobody passes
+/// another. Only the first place asks for R[m], and who comes later asks only
+/// while no place is taken. Shorter waits have no order: a turn costs a pause
+/// between two commits, which matters where commits take microseconds.
+///
+/// It adds no deadlock: everyone in the row waits for the holder of R[m] and
+/// for nobody else, and a handle has one place at most. The system frees the
+/// place of a process that dies. That of a stopped one stays taken. So who sees
+/// R[m] free `stuck_looks` times, `look_ns` apart, and has not moved leaves the
+/// row and ignores it for `ignore_ns`. One look is not enough: a checkpoint,
+/// which does not queue, can be quicker than the first place. Nor need R[m]
+/// stay free between them: those who ignore the row may keep it busy.
+const Queue = struct {
+    const places = max_writers;
+    const after_ns = 5 * std.time.ns_per_ms;
+    const look_ns = 20 * std.time.ns_per_ms;
+    const stuck_looks = 5;
+    const ignore_ns = 5 * std.time.ns_per_s;
+
+    m: u8 = 0,
+    /// When the wait began; 0 for none.
+    since: u64 = 0,
+    place: ?u8 = null,
+    /// When it took this place.
+    moved: u64 = 0,
+    /// How often it saw R[m] free from this place, and when last.
+    looks: u8 = 0,
+    free: u64 = 0,
+    /// R[m] came during a busy handler's sleep: the statement's next try
+    /// finds it held.
+    granted: bool = false,
+    /// Per member, until when the row is ignored.
+    ignored: [max_members]u64 = @splat(0),
+
+    fn byte(m: usize, place: usize) i64 {
+        return lock_queue0 + @as(i64, @intCast(m * places + place));
+    }
+
+    /// The sleep before the next look, in us: short against the wait so far.
+    /// Only the first two places need to be quick.
+    fn pause(q: *const Queue, now: u64) u64 {
+        const from = if (q.place != null) q.moved else q.since;
+        const least: u64 = if ((q.place orelse 0) > 1) 500 else 50;
+        return std.math.clamp((now - from) / 16 / std.time.ns_per_us, least, 1000);
+    }
+};
+
+/// The handle whose write a busy reservation has just refused, for the sleep
+/// of SQLite's busy handler (`vfsSleep`). Never kept past the statement.
+threadlocal var queue_waiter: ?*Conn = null;
 
 /// A commit in flight, owned by writer slot `w` (`Data.commit[w]`), or a
 /// fenced one (`Data.fenced`): its write members, its read intent (the
@@ -5045,6 +5114,10 @@ pub const Stats = struct {
     fenced_failed: u64 = 0,
     truncated_failed: u64 = 0,
     gate_refusals: u64 = 0,
+    /// Waits for a reservation that took a place (`Queue`), and those that
+    /// left a row that did not move.
+    queued: u64 = 0,
+    queue_left: u64 = 0,
     rebuild_restarts: u64 = 0,
     /// Begins that found the membership generation changed and refreshed
     /// this handle's member set first (#315).
@@ -5519,6 +5592,7 @@ pub const Conn = struct {
     occ_fails: [max_members]u8 = @splat(0),
     /// Backoff jitter state.
     rng: u64 = 0,
+    queue: Queue = .{},
     /// The current read uses snapshots, with these mxFrame values.
     snapshot_open: bool = false,
     snapshot_mx: [max_members]u32 = @splat(0),
@@ -7242,6 +7316,8 @@ pub const Conn = struct {
     /// hook.
     pub fn endStatement(conn: *Conn) void {
         if (conn.mode != .cwal or conn.db == null) return;
+        queue_waiter = null;
+        conn.leaveQueue();
         if (c.sqlite3_get_autocommit(conn.db) == 0) return;
         // Never under a write that is still running. None can start beside such
         // a query: each is refused (`Conflict`).
@@ -9793,28 +9869,141 @@ pub const Conn = struct {
     /// Take R[m] (waiting up to the busy timeout if `wait`), then run the
     /// death check. On error R[m] is not held.
     fn acquireR(conn: *Conn, m: usize, ex: bool, wait: bool) Error!void {
-        const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
-        while (!conn.tryR(m, ex)) {
-            if (!wait or monotonicNs() > deadline) return error.Busy;
-            os.sleepUs(100);
+        if (!wait) {
+            if (!conn.tryR(m, ex)) return error.Busy;
+        } else {
+            const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
+            if (!conn.waitR(m, ex, deadline, null)) return error.Busy;
         }
         return conn.heldR(m, ex);
+    }
+
+    /// Take R[m] when it is this handle's turn (`Queue`), until `deadline`.
+    /// Before it has a place it sleeps about `backoff_us`, doubled each time up
+    /// to 4 ms, or 100 us for null.
+    fn waitR(conn: *Conn, m: usize, ex: bool, deadline: u64, backoff_us: ?u64) bool {
+        defer conn.leaveQueue();
+        var delay_us = backoff_us orelse 100;
+        while (!(conn.mayAsk(m) and conn.tryR(m, ex))) {
+            const now = monotonicNs();
+            if (now > deadline) return false;
+            conn.moveUp(m, now);
+            if (conn.queue.place != null) {
+                os.sleepUs(conn.queue.pause(now));
+            } else if (backoff_us == null) {
+                os.sleepUs(delay_us);
+            } else {
+                os.sleepUs(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1));
+                delay_us = @min(delay_us * 2, 4000);
+            }
+        }
+        return true;
+    }
+
+    /// Whether this handle may ask for R[m] now: nobody waits in the row, or
+    /// this handle is the first in it. One that does not wait at all asks at
+    /// any time.
+    fn mayAsk(conn: *Conn, m: usize) bool {
+        if (conn.wait_ms == 0 or fault.mutated("no-queue")) return true;
+        if (conn.queue.place) |place| return place == 0;
+        if (conn.ignoresQueue(m)) return true;
+        return !ofd.anyHeld(conn.lock_fd, Queue.byte(m, 0), Queue.places);
+    }
+
+    fn ignoresQueue(conn: *Conn, m: usize) bool {
+        const until = &conn.queue.ignored[m];
+        if (until.* == 0) return false;
+        if (monotonicNs() < until.*) return true;
+        until.* = 0;
+        return false;
+    }
+
+    /// One step of a wait for R[m]: take a place once the wait is long
+    /// enough, move forward, and leave a row that does not move.
+    fn moveUp(conn: *Conn, m: usize, now: u64) void {
+        const q = &conn.queue;
+        if (q.since == 0 or q.m != m) {
+            conn.leaveQueue();
+            q.m = @intCast(m);
+            q.since = now;
+        }
+        if (fault.mutated("no-queue") or conn.ignoresQueue(m)) return;
+        var place: u8 = q.place orelse last: {
+            if (now - q.since < Queue.after_ns) return;
+            const first = Queue.byte(m, 0);
+            const behind = if (ofd.lastHeld(conn.lock_fd, first, Queue.places)) |last| last + 1 - first else 0;
+            // Full, or somebody else took it: the next step looks again.
+            if (behind >= Queue.places or !ofd.tryLock(conn.lock_fd, first + behind, .exclusive)) return;
+            conn.stats.queued += 1;
+            q.moved = now;
+            break :last @intCast(behind);
+        };
+        q.place = place;
+        while (place > 0 and ofd.tryLock(conn.lock_fd, Queue.byte(m, place - 1), .exclusive)) {
+            ofd.unlock(conn.lock_fd, Queue.byte(m, place));
+            place -= 1;
+            q.place = place;
+            q.moved = now;
+            q.looks = 0;
+        }
+        if (place == 0 or fault.mutated("queue-stuck")) return;
+        if ((q.looks != 0 and now - q.free < Queue.look_ns) or ofd.heldElsewhere(conn.lock_fd, rByte(m))) return;
+        q.looks += 1;
+        q.free = now;
+        if (q.looks < Queue.stuck_looks) return;
+        conn.log("the queue for member {d} does not move", .{m});
+        conn.stats.queue_left += 1;
+        conn.leaveQueue();
+        q.ignored[m] = now + Queue.ignore_ns;
+    }
+
+    /// Whether the busy handler's sleep has just ended with R[m].
+    fn grantedTurn(conn: *const Conn, m: usize) bool {
+        return conn.queue.granted and conn.queue.m == m;
+    }
+
+    fn leaveQueue(conn: *Conn) void {
+        const q = &conn.queue;
+        q.granted = false;
+        if (q.since == 0) return;
+        q.since = 0;
+        q.looks = 0;
+        const place = q.place orelse return;
+        q.place = null;
+        if (!fault.mutated("queue-place-kept")) ofd.unlock(conn.lock_fd, Queue.byte(q.m, place));
+    }
+
+    /// The sleep of SQLite's busy handler for a statement whose first write
+    /// found R[m] taken (`statementOccWrite`). It ends early only with R[m]
+    /// held, or if the death check fails, which the statement's next try then
+    /// reports: the handler counts the whole sleep.
+    fn waitTurn(conn: *Conn, us: u64) void {
+        const m = conn.queue.m;
+        const end = monotonicNs() + us * std.time.ns_per_us;
+        while (true) {
+            if (conn.mayAsk(m) and conn.tryR(m, true)) {
+                conn.heldR(m, true) catch return;
+                conn.leaveQueue();
+                conn.queue.granted = true;
+                return;
+            }
+            const now = monotonicNs();
+            if (now >= end) return;
+            conn.moveUp(m, now);
+            os.sleepUs(@min(conn.queue.pause(now), (end - now) / std.time.ns_per_us + 1));
+        }
     }
 
     /// An optimistic transaction's first reservation, R[m] EX, while it
     /// holds no other: wait for it up to the busy timeout, with a
     /// randomized exponential backoff that starts longer after repeated
-    /// failures on m (#315 section 5; notes/cwal-multiwriter-engine.md).
+    /// failures on m (#315 section 5; notes/cwal-multiwriter-engine.md), then
+    /// in turn (`Queue`).
     /// Holding nothing, the wait cannot deadlock (#312).
     fn acquireFirst(conn: *Conn, m: usize) Error!void {
         if (fault.mutated("occ-no-first-wait")) return conn.acquireR(m, true, false);
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
-        var delay_us: u64 = @as(u64, 20) << @intCast(@min(conn.occ_fails[m], 6));
-        while (!conn.tryR(m, true)) {
-            if (monotonicNs() > deadline) return error.Busy;
-            os.sleepUs(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1));
-            delay_us = @min(delay_us * 2, 4000);
-        }
+        if (!conn.waitR(m, true, deadline, @as(u64, 20) << @intCast(@min(conn.occ_fails[m], 6)))) return error.Busy;
         return conn.heldR(m, true);
     }
 
@@ -10190,7 +10379,7 @@ pub const Conn = struct {
                 return false;
             }
         };
-        if (conn.r_ex & b != 0) return true;
+        if (conn.r_ex & b != 0 and (rebuild or !conn.grantedTurn(m))) return true;
         if (!rebuild) {
             switch (conn.txn) {
                 .declared => if (!fault.mutated("no-footprint-gate")) {
@@ -10328,7 +10517,8 @@ pub const Conn = struct {
     /// no cut check is needed here. Holding no reservation, a busy R[m] is
     /// retried by SQLite's busy handler; holding one, the statement must
     /// not wait: `Conflict`, with a code SQLite does not retry
-    /// (`refusalCode`).
+    /// (`refusalCode`). The busy handler's sleep waits in turn for R[m] and
+    /// may end with it held (`waitTurn`).
     ///
     /// While it waited, or since it compared the schemas, another commit may
     /// have ended: one that wrote m and created a table in main, whose name
@@ -10343,14 +10533,16 @@ pub const Conn = struct {
     /// function runs inside it: that one gets `Conflict`, since the function
     /// would run twice.
     fn statementOccWrite(conn: *Conn, m: u8, none_held: bool) bool {
-        var first = none_held;
+        const granted = conn.grantedTurn(m);
+        conn.queue.granted = false;
+        var first = none_held or granted;
         // Compared again, it writes another member first than those it held.
         if (conn.restart_r != 0 and conn.r_ex | conn.r_sh == conn.restart_r and conn.write_locked & conn.restart_r == 0) {
             for (0..max_members) |k| if (conn.restart_r & slotBit(k) != 0) conn.dropR(k);
             conn.restart_r = 0;
             first = true;
         }
-        conn.acquireR(m, true, false) catch |err| {
+        if (!granted) (if (first and !conn.mayAsk(m)) error.Busy else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
             if (conn.wait_start == 0) conn.wait_start = monotonicNs();
             conn.refused = switch (err) {
@@ -10359,6 +10551,10 @@ pub const Conn = struct {
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
+            if (conn.refused == .busy) {
+                conn.queue.m = m;
+                queue_waiter = conn;
+            }
             return false;
         };
         if ((first or !fault.mutated("schema-first-only")) and conn.restarts and !conn.joined and conn.movedBeside()) {
@@ -12520,6 +12716,8 @@ pub const Conn = struct {
         if ((conn.r_ex | conn.r_sh) & want != 0) return;
         const ex = wmask == want;
         if (!ex and (wmask != 0 or fault.mutated("declared-no-read-reservation"))) return;
+        // Not past those who wait for one of them.
+        if (conn.wait_ms != 0 and !fault.mutated("no-queue") and ofd.anyHeld(conn.lock_fd, Queue.byte(run.lo, 0), @intCast(run.len * Queue.places))) return;
         if (!ofd.tryLockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len), if (ex) .exclusive else .shared)) return;
         const end = run.lo + run.len;
         for (run.lo..end) |m| {
@@ -12876,7 +13074,8 @@ pub const Conn = struct {
             if (conn.present & b == 0 or conn.r_ex & b != 0) continue;
             var sleep_us: u32 = 100;
             while (true) {
-                if (conn.acquireR(m, true, false)) |_| break else |err| if (err != error.Busy) return err;
+                if (!conn.waitR(m, true, deadline, null)) return error.Busy;
+                if (conn.heldR(m, true)) |_| break else |err| if (err != error.Busy) return err;
                 if (monotonicNs() > deadline) return error.Busy;
                 os.sleepUs(sleep_us);
                 sleep_us = @min(sleep_us * 2, 10_000);
