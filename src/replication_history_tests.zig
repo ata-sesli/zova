@@ -1751,3 +1751,94 @@ test "#951 a length in the last envelope that does not fit refuses the cut and t
     try testing.expectEqual(@as(u64, 5), try cut(&db));
     for (1..6) |k| testing.allocator.free(try db.readEnvelope(testing.allocator, lengths.history_id, k));
 }
+
+// ---------------------------------------------------------------------
+// The newest copy of the state is damaged (#950)
+// ---------------------------------------------------------------------
+
+const export_fx = @import("replication_export_tests.zig");
+
+/// Damage the slot that holds the state of `main`'s source history.
+fn damageNewestState(main: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}-repl/state", .{main});
+    const bytes = try readFile(path);
+    defer testing.allocator.free(bytes);
+    const before = try repl_state.decodeFile(bytes[0..repl_state.file_len]);
+    bytes[@as(usize, before.index) * repl_state.slot_len + 200] ^= 1;
+    const after = try repl_state.decodeFile(bytes[0..repl_state.file_len]);
+    try testing.expectEqual(before.decoded.seq - 1, after.decoded.seq);
+    try testing.expectEqual(@as(u64, 3), before.decoded.state.durable_k);
+    try testing.expectEqual(@as(u64, 2), after.decoded.state.durable_k);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = path, .data = bytes });
+}
+
+/// Who cuts after the damage.
+const Cutter = enum { same_handle, other_handle, after_reopen };
+
+/// Envelope 3 went to a standby; the state that counted it is damaged.
+/// Number 3 never names other content, and the standby never holds data
+/// that the source did not have.
+fn damagedState(cutter: Cutter) !void {
+    errdefer std.debug.print("^ cut by {t}\n", .{cutter});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var set: export_fx.Set = .{};
+    try set.create(tmp.sub_path[0..]);
+    var one = try open(set.main);
+    defer one.deinit();
+    var two = try open(set.main);
+    defer two.deinit();
+    const id = (try one.historyPosition()).history_id;
+    const zero: replication.Position = .{ .history_id = id, .k = 0 };
+    try one.acknowledge("all", zero, zero);
+    try export_fx.write(&one, 0);
+    _ = try one.exportBootstrap(set.bootstrap, null);
+    try replication.Standby.create(set.standby, set.bootstrap);
+    var standby = try replication.Standby.open(testing.allocator, set.standby);
+    defer standby.close();
+    for (1..3) |round| {
+        try export_fx.write(&one, round);
+        try testing.expectEqual(@as(u64, round + 1), try cut(&one));
+    }
+    try export_fx.follow(&one, &standby);
+    const sent = try storedEnvelope(set.main, 3);
+    defer testing.allocator.free(sent);
+
+    try damageNewestState(set.main);
+    if (cutter == .after_reopen) {
+        one.deinit();
+        two.deinit();
+        one = try open(set.main);
+        two = try open(set.main);
+    }
+    for ([_]*Database{ if (cutter == .other_handle) &two else &one, &one, &two }, 3..) |db, round| {
+        try export_fx.write(db, round);
+        if (cut(db)) |k| {
+            if (k <= 3) {
+                std.debug.print("number {d} was given out again\n", .{k});
+                return error.NumberGivenTwice;
+            }
+        } else |_| {}
+    }
+    for ([_]*Database{ &one, &two }) |db| {
+        const now = db.readEnvelope(testing.allocator, id, 3) catch continue;
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, sent, now);
+    }
+}
+
+test "#950 after damage to the newest state no cut number is given out twice, by the same handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try damagedState(.same_handle);
+}
+
+test "#950 after damage to the newest state no cut number is given out twice, by another handle" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try damagedState(.other_handle);
+}
+
+test "#950 after damage to the newest state no cut number is given out twice, after every handle closed" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    try damagedState(.after_reopen);
+}
