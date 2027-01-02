@@ -66,7 +66,7 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
     if (flags.access != .read and private_files.isDatabase(path)) return error.Io;
     const private = try private_files.Opening.begin(path, flags.access != .read);
     defer private.end();
-    return openWith(path, .{
+    var system: std.c.O = .{
         .ACCMODE = switch (flags.access) {
             .read => .RDONLY,
             .write => .WRONLY,
@@ -78,8 +78,55 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
         .APPEND = flags.append,
         .NOFOLLOW = flags.no_follow,
         .CLOEXEC = true,
-    });
+    };
+    const owner = (if (flags.create) Owner.of(path) else null) orelse return openWith(path, system);
+    // Only a file that this call made may change hands: its name can lead to
+    // another file of root, through a link that the database's user put there.
+    system.EXCL = true;
+    if (openWith(path, system)) |fd| {
+        owner.give(fd, .file);
+        return fd;
+    } else |err| if (err != error.Exists or flags.exclusive) return err;
+    system.EXCL = false;
+    return openWith(path, system);
 }
+
+/// Who gets the files and directories that root makes beside a database of
+/// another user (#947), as SQLite does it for the WAL: that user could not
+/// open the database afterwards if they belonged to root.
+const Owner = struct {
+    uid: std.c.uid_t,
+    gid: std.c.gid_t,
+    mode: std.c.mode_t,
+
+    /// Null if what this process makes at `path` stays its own.
+    fn of(path: [*:0]const u8) ?Owner {
+        if (std.c.geteuid() != 0 or private_files.active != null) return null;
+        const database = private_files.databaseOf(std.mem.span(path)) orelse return null;
+        var buf: PathBuf = undefined;
+        const name = std.fmt.bufPrintSentinel(&buf, "{s}", .{database}, 0) catch return null;
+        const owner: Owner = if (builtin.os.tag == .linux) linux: {
+            var stx: std.os.linux.Statx = undefined;
+            if (std.c.statx(std.c.AT.FDCWD, name, 0, .{ .TYPE = true, .MODE = true, .UID = true, .GID = true }, &stx) != 0) return null;
+            break :linux .{ .uid = stx.uid, .gid = stx.gid, .mode = stx.mode };
+        } else other: {
+            var st: std.c.Stat = undefined;
+            if (std.c.stat(name, &st) != 0) return null;
+            break :other .{ .uid = st.uid, .gid = st.gid, .mode = st.mode };
+        };
+        return if (owner.uid == 0 or !std.c.S.ISREG(owner.mode)) null else owner;
+    }
+
+    /// Best effort: root can go on if it may not do this, as on some network
+    /// file systems. The file then stays as it was made.
+    fn give(owner: Owner, fd: c_int, kind: enum { file, directory }) void {
+        if (std.c.fchown(fd, owner.uid, owner.gid) != 0) return;
+        // The user has to write the file even if the database is read-only.
+        const file_mode = (owner.mode & 0o666) | 0o600;
+        // Who may read a directory may also use what is in it.
+        _ = std.c.fchmod(fd, if (kind == .file) file_mode else file_mode | ((file_mode & 0o444) >> 2));
+    }
+};
 
 /// Open an existing file for reading and writing; null if this process may not
 /// write it: no permission, or a file system that is read-only. Every other
@@ -224,7 +271,29 @@ pub fn link(from: [*:0]const u8, to: [*:0]const u8) Error!void {
 
 pub fn mkdir(path: [*:0]const u8) Error!void {
     var buf: PathBuf = undefined;
-    return check(std.c.mkdir(try private_files.changing(path, &buf), 0o755));
+    try check(std.c.mkdir(try private_files.changing(path, &buf), 0o755));
+    const owner = Owner.of(path) orelse return;
+    const fd = openWith(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }) catch return;
+    defer close(fd);
+    // The database's user can have put another directory of root in its place.
+    if (isNewOfRoot(fd)) owner.give(fd, .directory);
+}
+
+/// Whether the directory that `fd` is open on belongs to root and is empty.
+fn isNewOfRoot(fd: c_int) bool {
+    const uid = if (builtin.os.tag == .linux) linux: {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, .{ .UID = true }, &stx) != 0) return false;
+        break :linux stx.uid;
+    } else other: {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return false;
+        break :other st.uid;
+    };
+    if (uid != 0) return false;
+    const dir: std.Io.Dir = .{ .handle = fd };
+    var entries = dir.iterate();
+    return (entries.next(std.Io.Threaded.global_single_threaded.io()) catch return false) == null;
 }
 
 /// A new directory whose files no other user can read.
