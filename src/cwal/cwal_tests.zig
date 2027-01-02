@@ -261,6 +261,103 @@ test "a checkpoint that waits for a reader lets an optimistic writer reserve the
     try std.testing.expectError(error.CheckpointHeldItsMember, scenarioCheckpointWait(c.SQLITE_CHECKPOINT_TRUNCATE));
 }
 
+var ckpt_other: *cwal.Conn = undefined;
+
+/// At the first wait of a checkpoint for `ckpt_reader`'s read: the read ends,
+/// another handle empties the WAL, and a transaction begins.
+fn emptiedWhileCheckpointWaits(name: []const u8) void {
+    if (!std.mem.eql(u8, name, "ckpt-wait")) return;
+    ckpt_waits += 1;
+    if (ckpt_waits == 1) ckpt_result = emptyAndBegin();
+}
+
+fn emptyAndBegin() !void {
+    try ckpt_reader.exec("rollback");
+    const done = try ckpt_other.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE);
+    try std.testing.expect(done.ran and done.log_frames == 0);
+    try ckpt_writer.beginOcc();
+}
+
+const EmptyAgain = enum { mode, polled, late, late_auto };
+
+/// A transaction that began on an empty WAL writes after another handle's
+/// checkpoint emptied that WAL again. Nobody else has written the member.
+fn scenarioEmptyAgain(how: EmptyAgain) anyerror!void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var paths: Paths = .{};
+    const main_path = try paths.add(&tmp.sub_path, "main.db");
+    try createMember(main_path);
+    try createMember(try paths.add(&tmp.sub_path, "m1.db"));
+    var options = writer;
+    options.busy_timeout_ms = 2000;
+    const w = try cwal.Conn.open(paths.slice(), options);
+    defer w.close();
+    const other = try cwal.Conn.open(paths.slice(), options);
+    defer other.close();
+    options.autocheckpoint = 1;
+    const ckpt = try cwal.Conn.open(paths.slice(), options);
+    defer ckpt.close();
+    options.role = .reader;
+    const r = try cwal.Conn.open(paths.slice(), options);
+    defer r.close();
+    for (1..9) |k| {
+        var sql: [64]u8 = undefined;
+        try w.autocommit(try std.fmt.bufPrintSentinel(&sql, "insert into main.t values ({d}, 'a')", .{k}, 0));
+    }
+    defer if (w.txn != .none) w.rollbackOpen();
+    switch (how) {
+        .mode, .polled => {
+            try std.testing.expect((try other.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE)).ran);
+            try w.beginOcc();
+            if (how == .polled) {
+                try std.testing.expect(try ckpt.checkpointPolled(0, c.SQLITE_CHECKPOINT_TRUNCATE));
+            } else {
+                const done = try ckpt.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE);
+                try std.testing.expectEqual(cwal.Conn.Checkpointed{ .ran = true, .log_frames = 0, .checkpointed_frames = 0 }, done);
+            }
+        },
+        .late, .late_auto => {
+            try r.beginRead(0);
+            try std.testing.expectEqual(@as(i64, 8), try count(r, "select count(*) from main.t"));
+            ckpt_writer = w;
+            ckpt_reader = r;
+            ckpt_other = other;
+            ckpt_waits = 0;
+            ckpt_result = error.CheckpointDidNotWait;
+            cwal.test_delay.point_hook = emptiedWhileCheckpointWaits;
+            defer cwal.test_delay.point_hook = null;
+            if (how == .late) {
+                try std.testing.expect((try ckpt.checkpointMemberMode(0, c.SQLITE_CHECKPOINT_TRUNCATE)).ran);
+            } else {
+                ckpt.autoCheckpoint();
+                try std.testing.expect(ckpt.stats.auto_truncates != 0);
+            }
+            try ckpt_result;
+        },
+    }
+    try std.testing.expectEqual(@as(u64, 0), try walFramesBySize(main_path));
+    try w.exec("insert into main.t values (9, 'b')");
+    try w.commit();
+    try std.testing.expectEqual(@as(i64, 9), try count(r, "select count(*) from main.t"));
+}
+
+test "a checkpoint that finds the WAL empty does not refuse the write of a transaction that has begun (#955)" {
+    registerOnce();
+    for (std.enums.values(EmptyAgain)) |how| {
+        errdefer std.debug.print("^ {t}\n", .{how});
+        try scenarioEmptyAgain(how);
+    }
+    if (!cwal.hooks) return;
+    const saved = cwal.fault.mutate;
+    defer cwal.fault.mutate = saved;
+    cwal.fault.mutate = "empty-wal-restarted";
+    for (std.enums.values(EmptyAgain)) |how| {
+        errdefer std.debug.print("^ {t}, mutated\n", .{how});
+        try std.testing.expectError(error.Conflict, scenarioEmptyAgain(how));
+    }
+}
+
 test "a one-member set commits beside a reader, checkpoints, and reopens clean (#294)" {
     registerOnce();
     var tmp = std.testing.tmpDir(.{});
