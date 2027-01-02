@@ -12,6 +12,10 @@ test "database_drop_lost_crash_tests suite" {
     _ = @import("database_drop_lost_crash_tests.zig");
 }
 
+test "database_shared_sync_tests suite" {
+    _ = @import("database_shared_sync_tests.zig");
+}
+
 test "database_failed_check_tests suite" {
     _ = @import("database_failed_check_tests.zig");
 }

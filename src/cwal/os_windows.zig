@@ -707,7 +707,7 @@ pub const ofd = struct {
 /// The bytes each handle holds through `ofd`.
 const held_locks = struct {
     /// Bytes 0 to 255: the last one in use is 128, the dead-man switch of a
-    /// `-shm`.
+    /// `-shm`. The queue's bytes of `-cwal-lock` follow, and are not kept.
     const Bits = u256;
     const Held = struct { fd: c_int, bits: Bits };
     const gpa = std.heap.c_allocator;
@@ -715,6 +715,7 @@ const held_locks = struct {
     var srw: ?*anyopaque = null;
 
     fn bit(byte: i64) Bits {
+        if (byte >= @bitSizeOf(Bits)) return 0;
         return @as(Bits, 1) << @intCast(byte);
     }
 

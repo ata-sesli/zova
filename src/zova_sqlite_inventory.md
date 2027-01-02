@@ -128,6 +128,9 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct sqlite3` fields `aModule`, `aVTrans`, `nStatement`, `nSavepoint`, `autoCommit`; `struct Module` field `pModule`; `struct Fts5FullTable` fields `p`, `pStorage`, `iSavepoint`; `struct Fts5Storage` fields `pIndex`, `bTotalsValid`; `struct Fts5Index` fields `rc`, `flushRc`, `bInSync`, `nPendingData`, `nContentlessDelete`, `iWriteRowid`, `bDelete`; `struct Fts5Config` fields `db`, `zDb`, `pzErrmsg` | 18976, 19534, 267334, 271197, 257634, 248698 | `zova_keep_index_terms` (#869): the terms survive a failed flush (S4 item 37) |
 | `struct Db` field `pBt` of TEMP; `struct sqlite3` field `nVdbeRead` | 18791, 18976 | `zova_temp_aside`, `zova_temp_settle` (#881, S4 item 38) |
 | `ENC`; `struct Vdbe` fields `pResultRow`, `nResColumn`, `rc`; `struct sqlite3_value` fields `flags`, `enc`; `MEM_Str` | 19128, 25217, 24991 | `zova_step` (#912): the texts of a row (S4 item 39) |
+| `struct Vdbe` fields `expired`, `explain`, `nResColumn`, `aOp`, `nOp`, `pProgram`; `struct SubProgram` fields `aOp`, `nOp`, `pNext`; `struct FuncDef` fields `funcFlags`, `zName`; `struct KeyInfo` fields `nAllField`, `aColl`; `struct CollSeq` field `xCmp`; `P4_COLLSEQ`, `P4_KEYINFO` | 25217, 17835, 19291, 19989, 19626 | `zova_keeps_to_itself` (#953): what a statement hands out (S4 item 40) |
+| `sqlite3BinaryCompare`, `nocaseCollatingFunc`, `rtrimCollFunc` | 193671, 193726, 193694 | `zova_keeps_to_itself`: SQLite's own collations, by address |
+| `struct sqlite3` fields `xUpdateCallback`, `mTrace`, `xPreUpdateCallback`, `xProgress`, `aDb`; `struct Db` field `safety_level`; `PAGER_SYNCHRONOUS_FULL` | 18976, 18788, 17186 | `zova_keeps_to_itself`: the application's hooks, and whether a commit is synced |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
 
 `SQLITE_NOMEM_BKPT` (22058) is not used directly; SQLITE_NOMEM comes back from
@@ -464,6 +467,12 @@ S1 functions.
     sets `Vdbe.rc` as `OP_ResultRow` does when memory runs out, and the next
     `sqlite3_step` ends the statement (`sqlite3VdbeExec` starts with the check
     of `rc` for `SQLITE_NOMEM`).
+40. What a statement reads leaves SQLite before the statement ends only in a
+    result row, a function or a collation that is not SQLite's own,
+    `sqlite_log()`, a virtual table, or a hook: update, preupdate, trace and
+    progress (#953). `zova_keeps_to_itself` looks for each of them in the
+    statement's program and its triggers' programs. An opcode that hands data
+    to the application in another way must be added there.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
