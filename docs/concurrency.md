@@ -1760,12 +1760,12 @@ database is written only through its own worker connection.
   itself is marked read-only.
 - **Root can open another user's database.** On Linux and macOS, the files and
   folders that Zova then makes beside it (`-cwal-*`, `-node`, `-prep/`,
-  `-repl/`) get the owner, the group and the permissions of the database file, so
+  `-repl/`, and those in `-standby/` and `-stores/`) get the owner, the group and the permissions of the database file, so
   that user can still open it. The owner may always read and write them. Files
   that exist keep their owner, also those that root made with Zova 1.6 or a 2.0
   alpha: if the database's user gets `ZOVA_CANT_OPEN` after root opened it, give
-  that user every file beside the database, and the contents of its `-prep` and
-  `-repl` folders, with `chown`. Nothing is lost. A new database that root makes,
+  that user every file and folder beside the database, with what is in them, by
+  `chown`. Nothing is lost. A new database that root makes,
   such as a backup, belongs to root.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.

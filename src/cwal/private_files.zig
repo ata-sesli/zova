@@ -133,14 +133,18 @@ fn kindIn(suffix: []const u8, name: []const u8) ?Kind {
     return .named_only;
 }
 
-/// The database file that the side file, or the file or directory in one of its
-/// directories, at `path` belongs to. Null for any other path.
+/// The database file that the file or directory at `path`, one that Zova makes
+/// beside it or in one of its directories, belongs to. Null for any other path.
 pub fn databaseOf(path: []const u8) ?[]const u8 {
     if (beside(path)) |side| return path[0..side.len];
-    inline for (dir_suffixes) |suffix| {
-        if (std.mem.lastIndexOf(u8, path, suffix ++ os.separators[0..1])) |len| return path[0..len];
+    // The last one: a folder above the database can have such a name as well.
+    var len: ?usize = null;
+    // A standby's directory, and its name after a promotion, too.
+    inline for (dir_suffixes ++ [_][]const u8{ "-standby", "-stores" }) |suffix| {
+        if (std.mem.endsWith(u8, path, suffix)) return path[0 .. path.len - suffix.len];
+        if (std.mem.lastIndexOf(u8, path, suffix ++ os.separators[0..1])) |at_len| len = @max(len orelse 0, at_len);
     }
-    return null;
+    return path[0 .. len orelse return null];
 }
 
 const Beside = struct {

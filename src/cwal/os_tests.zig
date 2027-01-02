@@ -343,3 +343,24 @@ test "os: a handle that shares no delete makes a rename or delete Busy (Windows)
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) std.os.windows.HANDLE;
 extern "kernel32" fn CloseHandle(std.os.windows.HANDLE) callconv(.winapi) c_int;
 extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) c_int;
+
+test "the database that a file beside it belongs to (#947)" {
+    // Only root, which Windows does not have, asks.
+    if (windows) return error.SkipZigTest;
+    const databaseOf = cwal.private_files.databaseOf;
+    for ([_][]const u8{
+        "-cwal-lock",                  "-cwal-alive",                   "-cwal-gate",
+        "-cwal-snap",                  "-cwal-mgate",                   "-cwal-own",
+        "-node",                       "-node.new",                     "-zwal",
+        "-prep",                       "-prep/0123.zprep.tmp",          "-repl",
+        "-repl/state.new",             "-repl/archive-0",               "-repl/segment-1",
+        "-repl/producer",              "-standby",                      "-standby/envelopes",
+        "-standby/envelopes/0001.zev", "-standby/members/1-2.zova.new", "-stores/members",
+    }) |suffix| {
+        var buffer: [128]u8 = undefined;
+        try testing.expectEqualStrings("/a-repl/m.zova", databaseOf(try std.fmt.bufPrint(&buffer, "/a-repl/m.zova{s}", .{suffix})).?);
+    }
+    // A store in a standby's directory has files of its own.
+    try testing.expectEqualStrings("m.zova-standby/members/1-2.zova", databaseOf("m.zova-standby/members/1-2.zova-cwal-own").?);
+    for ([_][]const u8{ "m.zova", "export/position", "m.zova.1234.unfinished" }) |path| try testing.expectEqual(null, databaseOf(path));
+}
