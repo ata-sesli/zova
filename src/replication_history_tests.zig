@@ -1623,3 +1623,131 @@ test "#948 each wrong place is found" {
     cwal.fault.mutate = "seek-place-unchecked";
     if (changedEnvelopes()) |_| return error.TestUnexpectedResult else |_| {}
 }
+
+// ---------------------------------------------------------------------
+// Lengths in a damaged segment (#951)
+// ---------------------------------------------------------------------
+
+/// A set with envelopes 1 to 4 in one segment, and where each starts.
+const Lengths = struct {
+    set: Set = .{},
+    path_buffer: [std.fs.max_path_bytes]u8 = undefined,
+    path: []const u8 = undefined,
+    history_id: replication.HistoryId = undefined,
+    /// The segment's bytes, undamaged.
+    whole: []u8 = undefined,
+    /// Index k: where envelope k starts; 5: the segment's end.
+    at: [6]usize = @splat(0),
+
+    fn create(self: *Lengths, tmp: *std.testing.TmpDir) !void {
+        try self.set.create(tmp, false);
+        {
+            var db = try open(self.set.main);
+            defer db.deinit();
+            self.history_id = (try db.historyPosition()).history_id;
+            const zero: replication.Position = .{ .history_id = self.history_id, .k = 0 };
+            try db.acknowledge("all", zero, zero);
+            for (1..5) |k| {
+                try insertRows(&db, 9);
+                try testing.expectEqual(@as(u64, k), try cut(&db));
+            }
+        }
+        self.at[1] = format.segment_header_len;
+        for (1..5) |k| {
+            const bytes = try storedEnvelope(self.set.main, k);
+            defer testing.allocator.free(bytes);
+            self.at[k + 1] = self.at[k] + bytes.len;
+        }
+        self.path = try segmentPath(&self.path_buffer, self.set.main, 1);
+        self.whole = try readFile(self.path);
+        errdefer testing.allocator.free(self.whole);
+        try testing.expectEqual(self.at[5], self.whole.len);
+    }
+
+    fn write(self: *const Lengths, bytes: []const u8) !void {
+        try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = self.path, .data = bytes });
+    }
+
+    /// Lengths of envelope `k` that go past the segment's end.
+    fn tooLong(self: *const Lengths, k: usize) [6]u64 {
+        const len = self.at[k + 1] - self.at[k];
+        const room = self.whole.len - self.at[k];
+        return .{ len | 21 << 32, room + 1, 1 << 40, 1 << 63, std.math.maxInt(u64) - self.at[k], std.math.maxInt(u64) };
+    }
+};
+
+/// The read gives `want`, with no more memory than the segment has bytes.
+fn expectReadFails(lengths: *const Lengths, db: *Database, k: u64, want: anyerror) !void {
+    const memory = try testing.allocator.alloc(u8, lengths.whole.len);
+    defer testing.allocator.free(memory);
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    try testing.expectError(want, db.readEnvelope(fixed.allocator(), lengths.history_id, k));
+}
+
+test "#951 an envelope's length past the segment's end is found before memory is asked for, by a read of it or past it" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var lengths: Lengths = .{};
+    try lengths.create(&tmp);
+    defer testing.allocator.free(lengths.whole);
+    for (1..5) |k| for (lengths.tooLong(k)) |len| {
+        errdefer std.debug.print("^ envelope {d}, length {d}\n", .{ k, len });
+        // One handle goes on from the envelope before, one from the start.
+        var placed = try open(lengths.set.main);
+        defer placed.deinit();
+        if (k > 1) testing.allocator.free(try placed.readEnvelope(testing.allocator, lengths.history_id, k - 1));
+        var fresh = try open(lengths.set.main);
+        defer fresh.deinit();
+        const damaged = try testing.allocator.dupe(u8, lengths.whole);
+        defer testing.allocator.free(damaged);
+        std.mem.writeInt(u64, damaged[lengths.at[k] + 8 ..][0..8], len, .little);
+        try lengths.write(damaged);
+        for ([_]*Database{ &placed, &fresh }) |db| for (k..5) |read| {
+            try expectReadFails(&lengths, db, read, error.ReplicationFormatCorrupt);
+        };
+        try lengths.write(lengths.whole);
+        for ([_]*Database{ &placed, &fresh }) |db| testing.allocator.free(try db.readEnvelope(testing.allocator, lengths.history_id, 4));
+    };
+}
+
+test "#951 a length in the last envelope that does not fit refuses the cut and the token after it, and changes no byte of the segment" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var lengths: Lengths = .{};
+    try lengths.create(&tmp);
+    defer testing.allocator.free(lengths.whole);
+    const entry = lengths.at[4] + format.envelope_header_len;
+    const Damage = struct { at: usize, bytes: [8]u8 };
+    var damages: [9]Damage = undefined;
+    for (lengths.tooLong(4), 0..) |len, i| damages[i] = .{ .at = lengths.at[4] + 8, .bytes = @bitCast(std.mem.nativeToLittle(u64, len)) };
+    // The entry's page size and page count: an entry longer than the
+    // envelope, also one longer than 64 bits can say.
+    damages[6] = .{ .at = entry + 48, .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 } };
+    damages[7] = .{ .at = entry + 48, .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 } };
+    damages[8] = .{ .at = entry + 8, .bytes = .{ 0xff, 0xff, 0xff, 0xff } ++ lengths.whole[entry + 12 ..][0..4].* };
+    for (damages, 0..) |damage, i| {
+        errdefer std.debug.print("^ damage {d}\n", .{i});
+        const damaged = try testing.allocator.dupe(u8, lengths.whole);
+        defer testing.allocator.free(damaged);
+        damaged[damage.at..][0..8].* = damage.bytes;
+        if (i == 7) @memset(damaged[entry + 8 ..][0..4], 0xff);
+        try lengths.write(damaged);
+        var db = try open(lengths.set.main);
+        defer db.deinit();
+        try testing.expectError(error.ReplicationFormatCorrupt, db.commitToken());
+        try testing.expectError(error.ReplicationFormatCorrupt, cut(&db));
+        const now = try readFile(lengths.path);
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, damaged, now);
+        try lengths.write(lengths.whole);
+        _ = try db.commitToken();
+    }
+    // Undamaged again, the history goes on.
+    var db = try open(lengths.set.main);
+    defer db.deinit();
+    try insertRows(&db, 3);
+    try testing.expectEqual(@as(u64, 5), try cut(&db));
+    for (1..6) |k| testing.allocator.free(try db.readEnvelope(testing.allocator, lengths.history_id, k));
+}

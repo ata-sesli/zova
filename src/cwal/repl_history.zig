@@ -576,8 +576,10 @@ fn checkHeader(src: *const Source, fd: c_int, first_k: u64) Error!void {
 }
 
 /// Envelope `k` in segment `fd` that starts at `first_k`, walking the
-/// envelope headers from `from`.
+/// envelope headers from `from`. The envelope ends inside the file: nothing
+/// has checked a header's length before this (#951).
 fn seek(src: *const Source, fd: c_int, first_k: u64, from: Start, k: u64) Error!Place {
+    const size: u64 = @intCast(os.fileSize(fd) orelse return error.Io);
     var off = from.off;
     var at = from.k;
     while (true) : (at += 1) {
@@ -589,6 +591,7 @@ fn seek(src: *const Source, fd: c_int, first_k: u64, from: Start, k: u64) Error!
         // Test mutation (#948): another envelope's header is taken.
         const other = cwal.hooks and cwal.fault.mutated("seek-place-unchecked");
         if (len < format.min_envelope_len or (get64(&h, 32) != at and !other) or !std.mem.eql(u8, h[16..32], &src.state.history_id)) return error.ReplicationStateCorrupt;
+        if (len > size -| off) return error.ReplicationStateCorrupt;
         if (at == k) return .{ .history_id = src.state.history_id, .first_k = first_k, .k = k, .off = off, .len = len };
         if (cwal.hooks) test_seeks.passed += 1;
         off += len;
@@ -681,14 +684,20 @@ fn entriesFrom(src: *const Source, fd: c_int, first_k: u64, from: Start, k: u64,
     var h: [format.envelope_header_len]u8 = undefined;
     try repl_source.readAll(fd, &h, last.off);
     var off = last.off + format.envelope_header_len;
+    // The entries end before the CRC; their sizes are not checked yet either.
+    const body_end = last.off + last.len - format.crc_len;
     for (0..get32(&h, 40)) |_| {
         var e: [format.entry_header_len]u8 = undefined;
+        if (body_end - off < format.entry_header_len) return error.ReplicationStateCorrupt;
         try repl_source.readAll(fd, &e, off);
         const slot = get32(&e, 0);
         if (slot >= max_members) return error.ReplicationStateCorrupt;
         const page_size = get32(&e, 8);
         prev[slot] = .{ .incarnation = get64(&e, 16), .cumulative = get64(&e, 40), .db_pages = get32(&e, 12) };
-        off += format.entry_header_len + @as(u64, get32(&e, 48)) * (4 + @as(u64, page_size));
+        off += format.entry_header_len;
+        const page_len = 4 + @as(u64, page_size);
+        if (get32(&e, 48) > (body_end - off) / page_len) return error.ReplicationStateCorrupt;
+        off += get32(&e, 48) * page_len;
     }
     // Prepared-transaction records (#411) follow the entries; without
     // records the entries end at the CRC.
