@@ -27,7 +27,8 @@ savepoint for a write that calls a trigram function (#844, #857:
 failed beside a running statement (#924: `zova_reset_schemas`,
 `zova_prepare`), and full-text terms that survive a failed write (#869:
 `zova_keep_index_terms`), and TEMP in a prepare (#881: `zova_temp_aside`,
-`zova_temp_settle`).
+`zova_temp_settle`), and a write after the WAL was emptied under its
+transaction (#955: `zova_unread_wal_header`).
 
 The browser package compiles this file with `ZOVA_STATEMENTS_ONLY` (decision
 O2): the unmodified `sqlite3.c` with `zova_rollback`, `zova_savepoint_depth`,
@@ -129,6 +130,7 @@ not used: the pager's count is authoritative after writes past the end.
 | `struct Db` field `pBt` of TEMP; `struct sqlite3` field `nVdbeRead` | 18791, 18976 | `zova_temp_aside`, `zova_temp_settle` (#881, S4 item 38) |
 | `ENC`; `struct Vdbe` fields `pResultRow`, `nResColumn`, `rc`; `struct sqlite3_value` fields `flags`, `enc`; `MEM_Str` | 19128, 25217, 24991 | `zova_step` (#912): the texts of a row (S4 item 39) |
 | `struct Vdbe` fields `expired`, `explain`, `nResColumn`, `aOp`, `nOp`, `pProgram`; `struct SubProgram` fields `aOp`, `nOp`, `pNext`; `struct FuncDef` fields `funcFlags`, `zName`; `struct KeyInfo` fields `nAllField`, `aColl`; `struct CollSeq` field `xCmp`; `P4_COLLSEQ`, `P4_KEYINFO` | 25217, 17835, 19291, 19989, 19626 | `zova_keeps_to_itself` (#953): what a statement hands out (S4 item 40) |
+| `struct Pager` field `pWal`; `struct Wal` fields `readLock`, `hdr`; `struct WalIndexHdr` | 60901, 68740, 68550 | `zova_unread_wal_header` (#955, S4 item 41): the header that a write compares |
 | `sqlite3BinaryCompare`, `nocaseCollatingFunc`, `rtrimCollFunc` | 193671, 193726, 193694 | `zova_keeps_to_itself`: SQLite's own collations, by address |
 | `struct sqlite3` fields `xUpdateCallback`, `mTrace`, `xPreUpdateCallback`, `xProgress`, `aDb`; `struct Db` field `safety_level`; `PAGER_SYNCHRONOUS_FULL` | 18976, 18788, 17186 | `zova_keeps_to_itself`: the application's hooks, and whether a commit is synced |
 | `struct sqlite3` fields `bPendingSchemaReset`, `nSchemaLock`, `init.busy`, `pParse`, `mDbFlags`; `DbHasProperty`, `DbSetProperty`, `DB_SchemaLoaded`, `DB_ResetWanted`, `DBFLAG_SchemaKnownOk`; `struct Vdbe` fields `pVNext`, `eVdbeState`, `readOnly`, `explain`, `zSql`, `btreeMask`; `DbMaskZero`, `DbMaskUnion`, `DbMaskTest` | 18976, 18848, 25217 | `zova_reset_schemas`: a reset that waits, and the statements that need the schema until they end (S4 item 35) |
@@ -473,6 +475,19 @@ S1 functions.
     progress (#953). `zova_keeps_to_itself` looks for each of them in the
     statement's program and its triggers' programs. An opcode that hands data
     to the application in another way must be added there.
+41. A read that holds read mark 0 reads no WAL frame (`walFindFrame`), so the
+    WAL may be emptied or started again beside it (`walRestartHdr`). That
+    changes `mxFrame`, the salts and the header's own checksum only. A commit
+    also changes `iChange` and `aFrameCksum` (`walFrames`), and mark 0 keeps a
+    checkpoint from copying its frames (`walCheckpoint`); a rebuild starts
+    `iChange` at 0 (`walIndexRecover`). `sqlite3WalBeginWriteTransaction` takes the write lock
+    and then compares `Wal.hdr` with the shared header. Between the two,
+    `Conn.takeEmptiedWal` (`src/cwal/cwal.zig`) sets `Wal.hdr` to the shared
+    one if only those three fields differ and `mxFrame` is 0 (#955). The write
+    then leaves mark 0 and takes an ordinary one (`walRestartLog`), and the
+    pages in the connection's cache are still the newest. An upgrade that keeps
+    anything else of the header in `struct Wal` or the pager has to be looked
+    at here.
 
 Also relied on by the replication design, outside the module: the wal-index
 header layout (`struct WalIndexHdr`, R1) and the WAL restart and checkpoint
@@ -495,7 +510,8 @@ The bundled SQLite moves only when all of Q1-Q4 pass for the new version.
   `sqlite3PagerTruncateImage`, `sqlite3BtreeBeginTrans`,
   `sqlite3WalBeginWriteTransaction`, `walFrames`, `pageReinit`,
   `btreeInitPage`, `struct MemPage`, `walRestartLog`, `walCheckpoint`,
-  `struct WalIndexHdr`, `sqlite3FinishCoding`, `sqlite3VdbeLinkSubProgram`,
+  `struct WalIndexHdr`, `struct Pager`, `struct Wal`, `walFindFrame`,
+  `walRestartHdr`, `walIndexRecover`, `walTryBeginRead`, `sqlite3FinishCoding`, `sqlite3VdbeLinkSubProgram`,
   `OP_AutoCommit`, `sqlite3BtreeRollback`, `btreeEndTransaction`,
   `sqlite3BtreeTripAllCursors`, `checkActiveVdbeCnt`, `sqlite3VdbeMakeReady`,
   `sqlite3BtreeCommit`, `sqlite3BtreeCommitPhaseTwo`, `rtreeEndTransaction`,

@@ -797,6 +797,20 @@ int zova_loading_schema(sqlite3 *db){
   return db->init.busy;
 }
 
+/* The wal-index header that this connection took for its read of `zSchema`, if
+** it reads the database file alone (read mark 0); otherwise 0. SQLite compares
+** it with the shared one when a write starts. The caller may set it then, to a
+** header that stands for the same pages (#955). S4 item 41. */
+void *zova_unread_wal_header(sqlite3 *db, const char *zSchema){
+  typedef char HeaderHas48Bytes[sizeof(WalIndexHdr)==48 ? 1 : -1];
+  int i = sqlite3FindDbName(db, zSchema);
+  /* S2: sqlite3.aDb, Db.pBt; Pager.pWal; Wal.readLock, hdr. */
+  Btree *pBt = i>=0 ? db->aDb[i].pBt : 0;
+  Wal *pWal = pBt ? sqlite3BtreePager(pBt)->pWal : 0;
+  (void)sizeof(HeaderHas48Bytes);
+  return pWal && pWal->readLock==0 ? &pWal->hdr : 0;
+}
+
 #endif /* ZOVA_STATEMENTS_ONLY: the browser package has the rest too. */
 
 #ifdef SQLITE_ENABLE_RTREE
