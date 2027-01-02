@@ -288,7 +288,10 @@ from that place on. If anything there does not fit, it walks from the
 segment's start, and the read returns what that walk finds. So a handle that
 is already past a damaged header still reads the undamaged envelopes after
 it; a handle that has read none of them fails with
-`ReplicationFormatCorrupt`.
+`ReplicationFormatCorrupt`. An envelope whose `length` reaches past the end
+of the segment file, or an entry that reaches past its envelope, is damaged
+in the same way: the sizes are compared before anything is read or allocated
+by them.
 Before a cut truncates bytes after an envelope that it found this way, it
 checks that whole envelope, including its `crc`.
 
