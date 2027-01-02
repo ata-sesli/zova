@@ -1750,13 +1750,23 @@ database is written only through its own worker connection.
   again. The next open of a CWAL set then fails with `ZOVA_CANT_OPEN`, and the
   message names the file that must be writable. No data is lost: make the named
   file writable (`chmod u+w vectors.zova-shm`) and open the set again. Zova
-  never changes a file's permissions, and don't delete the `-wal` file, which
+  never changes the permissions of a file that exists, and don't delete the
+  `-wal` file, which
   can hold commits. If only a `-wal` file is read-only, the set opens, but
   writes to that file's database return `ZOVA_READ_ONLY`, and an open that has
   to undo an unfinished commit in it fails with `ZOVA_COMMIT_SET_NEEDS_REPAIR`,
   naming the file. On Windows a read-only store file has no such effect on the
   files SQLite creates, but the same errors follow if the `-shm` or `-wal` file
   itself is marked read-only.
+- **Root can open another user's database.** On Linux and macOS, the files and
+  folders that Zova then makes beside it (`-cwal-*`, `-node`, `-prep/`,
+  `-repl/`) get the owner, the group and the permissions of the database file, so
+  that user can still open it. The owner may always read and write them. Files
+  that exist keep their owner, also those that root made with Zova 1.6 or a 2.0
+  alpha: if the database's user gets `ZOVA_CANT_OPEN` after root opened it, give
+  that user every file beside the database, and the contents of its `-prep` and
+  `-repl` folders, with `chown`. Nothing is lost. A new database that root makes,
+  such as a backup, belongs to root.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.
 - **Zova empties a WAL at 32 MiB.** When a write begins and finds 8,192 pages

@@ -133,6 +133,16 @@ fn kindIn(suffix: []const u8, name: []const u8) ?Kind {
     return .named_only;
 }
 
+/// The database file that the side file, or the file or directory in one of its
+/// directories, at `path` belongs to. Null for any other path.
+pub fn databaseOf(path: []const u8) ?[]const u8 {
+    if (beside(path)) |side| return path[0..side.len];
+    inline for (dir_suffixes) |suffix| {
+        if (std.mem.lastIndexOf(u8, path, suffix ++ os.separators[0..1])) |len| return path[0..len];
+    }
+    return null;
+}
+
 const Beside = struct {
     /// Where the database file's name ends in the path.
     len: usize,
