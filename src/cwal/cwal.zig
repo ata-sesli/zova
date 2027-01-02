@@ -4303,6 +4303,9 @@ const Queue = struct {
     const look_ns = 20 * std.time.ns_per_ms;
     const stuck_looks = 5;
     const ignore_ns = 5 * std.time.ns_per_s;
+    /// Where commits take microseconds, a look at the row before each would
+    /// cost a part of them.
+    const empty_ns = 200 * std.time.ns_per_us;
 
     m: u8 = 0,
     /// When the wait began; 0 for none.
@@ -4318,6 +4321,9 @@ const Queue = struct {
     granted: bool = false,
     /// Per member, until when the row is ignored.
     ignored: [max_members]u64 = @splat(0),
+    /// The members whose rows were empty at `empty_at`.
+    empty: u32 = 0,
+    empty_at: u64 = 0,
 
     fn byte(m: usize, place: usize) i64 {
         return lock_queue0 + @as(i64, @intCast(m * places + place));
@@ -9906,8 +9912,21 @@ pub const Conn = struct {
     fn mayAsk(conn: *Conn, m: usize) bool {
         if (conn.wait_ms == 0 or fault.mutated("no-queue")) return true;
         if (conn.queue.place) |place| return place == 0;
-        if (conn.ignoresQueue(m)) return true;
-        return !ofd.anyHeld(conn.lock_fd, Queue.byte(m, 0), Queue.places);
+        return conn.ignoresQueue(m) or conn.rowsEmpty(m, 1);
+    }
+
+    /// Whether nobody waits in the rows of `len` members from `m`, now or a
+    /// moment ago (`Queue.empty_ns`).
+    fn rowsEmpty(conn: *Conn, m: usize, len: usize) bool {
+        const q = &conn.queue;
+        const rows = @as(u32, @intCast((@as(u64, 1) << @intCast(len)) - 1)) << @intCast(m);
+        const now = monotonicNs();
+        if (q.empty & rows == rows and now - q.empty_at < Queue.empty_ns) return true;
+        q.empty = 0;
+        if (ofd.anyHeld(conn.lock_fd, Queue.byte(m, 0), @intCast(len * Queue.places))) return false;
+        q.empty = rows;
+        q.empty_at = now;
+        return true;
     }
 
     fn ignoresQueue(conn: *Conn, m: usize) bool {
@@ -12717,7 +12736,7 @@ pub const Conn = struct {
         const ex = wmask == want;
         if (!ex and (wmask != 0 or fault.mutated("declared-no-read-reservation"))) return;
         // Not past those who wait for one of them.
-        if (conn.wait_ms != 0 and !fault.mutated("no-queue") and ofd.anyHeld(conn.lock_fd, Queue.byte(run.lo, 0), @intCast(run.len * Queue.places))) return;
+        if (conn.wait_ms != 0 and !fault.mutated("no-queue") and !conn.rowsEmpty(run.lo, run.len)) return;
         if (!ofd.tryLockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len), if (ex) .exclusive else .shared)) return;
         const end = run.lo + run.len;
         for (run.lo..end) |m| {
