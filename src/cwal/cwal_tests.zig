@@ -484,6 +484,8 @@ fn killedAt(point: []const u8, paths: []const []const u8) !void {
 test "a transaction that began on a fully copied WAL can write after that WAL was emptied, unless somebody committed (#955)" {
     registerOnce();
     for (1..3) |members| for (std.enums.values(Between)) |how| {
+        // Only a build with the test hooks stops a process at a point.
+        if (!cwal.hooks and (how == .dies_unpublished or how == .dies_published)) continue;
         errdefer std.debug.print("^ {t}, {d} members\n", .{ how, members });
         try std.testing.expectEqual(switch (how) {
             .emptied, .emptied_read, .emptied_savepoint, .rolled_back, .exits, .dies_unpublished => false,
