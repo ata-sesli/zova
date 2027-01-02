@@ -1758,7 +1758,6 @@ database is written only through its own worker connection.
   naming the file. On Windows a read-only store file has no such effect on the
   files SQLite creates, but the same errors follow if the `-shm` or `-wal` file
   itself is marked read-only.
-<<<<<<< HEAD
 - **Name length.** Zova makes files beside a database whose names are up to 11
   bytes longer, and Linux and macOS take names of at most 255 bytes, on some
   file systems fewer. So a database or store file's name can have at most 244
@@ -1769,7 +1768,6 @@ database is written only through its own worker connection.
   runs, so it can fail with the same error for a shorter name; it leaves nothing
   behind then either. Windows limits the whole path instead (see "CWAL on
   Windows").
-=======
 - **Root can open another user's database.** On Linux and macOS, the files and
   folders that Zova then makes beside it (`-cwal-*`, `-node`, `-prep/`,
   `-repl/`, and those in `-standby/` and `-stores/`) get the owner, the group
@@ -1779,7 +1777,6 @@ database is written only through its own worker connection.
   `ZOVA_CANT_OPEN` after root opened it, give that user every file and folder
   beside the database, with what is in them, by `chown`. Nothing is lost. A new
   database that root makes, such as a backup, belongs to root.
->>>>>>> origin/work/side-file-owner-947
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.
 - **Zova empties a WAL at 32 MiB.** When a write begins and finds 8,192 pages
