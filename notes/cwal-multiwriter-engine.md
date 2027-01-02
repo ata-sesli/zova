@@ -306,7 +306,10 @@ next write after a full backfill.
   times.
 - **Checkpoints:** an idle handle, writer or reader, runs a PASSIVE
   checkpoint of a member under a non-blocking `R[s]` EX, skipping a fenced
-  member. `autoCheckpoint` keeps its frame threshold.
+  member. Before a write, `autoCheckpoint` copies and empties a WAL of 32 MiB
+  (8192 frames, fewer for pages above 4 KiB) in one TRUNCATE. Up to alpha.5 it
+  copied at 1000 frames and emptied at 4000; the larger limit writes less
+  (#953).
 - **A transaction that could not be undone (#837).** An interrupt or a failed
   allocation stops the `ROLLBACK` statement. `zova_rollback` (`zova_sqlite.c`)
   does what the statement's step would do, and only a running statement of the
