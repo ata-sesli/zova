@@ -224,7 +224,7 @@ pub const Standby = struct {
     /// create it again.
     pub fn create(path: []const u8, bootstrap_dir: []const u8) Error!void {
         if (!cwal_set.available) return error.UnsupportedZovaVersion;
-        try filesystem.requireCwal(path, .main);
+        try filesystem.requireNewCwal(path, .main);
         standby.create(path, bootstrap_dir) catch |err| return mapError(err);
     }
 

@@ -567,6 +567,102 @@ test "a database needs NTFS and room for its names on Windows" {
     try filesystem.requireCwal("a.zova", .store);
 }
 
+test "a name too long for the files beside it makes nothing, and the longest one works (#929)" {
+    if (!cwal_available or builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Call = enum { create, split, migrate, standby };
+    for (std.enums.values(Call)) |call| for ([_]usize{ 244, 245, 247, 248, 251 }) |len| {
+        errdefer std.debug.print("{t} with a name of {d} bytes\n", .{ call, len });
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var name: [251]u8 = @splat('n');
+        @memcpy(name[len - ".zova".len .. len], ".zova");
+        var path_buffer: [512]u8 = undefined;
+        const path = try testingDbPath(&path_buffer, &tmp.sub_path, name[0..len]);
+        var source_buffer: [256]u8 = undefined;
+        const source = try testingDbPath(&source_buffer, &tmp.sub_path, "source.zova");
+        if (call == .split) try createWithRow(source);
+        if (call == .migrate) {
+            const fixture = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/format-15.zova", std.testing.allocator, .unlimited);
+            defer std.testing.allocator.free(fixture);
+            try tmp.dir.writeFile(io, .{ .sub_path = "source.zova", .data = fixture });
+        }
+
+        const result: anyerror!void = switch (call) {
+            .create => if (Database.create(path)) |made| {
+                var db = made;
+                defer db.deinit();
+                // Every kind of file that a set makes beside main.
+                try db.enableReplication(.{});
+                try db.exec("create table t(x)");
+                const xid: zova.PreparedXid = @splat(0x29);
+                try db.beginPreparable(.{ .writes = &.{.main} });
+                try db.exec("insert into t values (1)");
+                _ = try db.prepareTransaction(xid);
+                _ = try db.resolvePrepared(xid, .commit);
+            } else |err| err,
+            .split => split: {
+                var db = try Database.open(source);
+                defer db.deinit();
+                _ = db.splitObjectStore(path) catch |err| break :split err;
+                try db.exec("insert into t values (2)");
+            },
+            .migrate => zova.migrateDatabase(source, path, .{}),
+            .standby => @import("replication.zig").Standby.create(path, "none"),
+        };
+        if (len <= 244) {
+            switch (call) {
+                .create, .split => try result,
+                // It can fail for the whole path: a migration needs a longer
+                // one for a while.
+                .migrate => {},
+                // There is no bootstrap, which is looked at after the name.
+                .standby => try std.testing.expectError(error.ReplicationNeedsBootstrap, result),
+            }
+            continue;
+        }
+        try std.testing.expectError(error.CantOpen, result);
+        if (call == .migrate) {
+            var plan = try zova.planMigration(std.testing.allocator, source, path, .{}, zova.bundledExtensionRegistry());
+            defer plan.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@as(?anyerror, error.CantOpen), plan.failure);
+        }
+        var expected: [32]u8 = undefined;
+        const detail = filesystem.takeDetail(error.CantOpen) orelse return error.NoDetail;
+        try std.testing.expect(std.mem.indexOf(u8, detail, try std.fmt.bufPrint(&expected, "has {d} bytes, which is too", .{len})) != null);
+        var files = tmp.dir.iterate();
+        while (try files.next(io)) |file| try std.testing.expect(file.name[0] != 'n');
+    };
+
+    // What is there already keeps its own error.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const name = @as([240]u8, @splat('n')) ++ ".zova".*;
+    try tmp.dir.writeFile(io, .{ .sub_path = &name, .data = "x" });
+    var path_buffer: [512]u8 = undefined;
+    try std.testing.expectError(error.DestinationExists, Database.create(try testingDbPath(&path_buffer, &tmp.sub_path, &name)));
+
+    // A copy can have a name that is too long to open, but only one that the
+    // system takes with a WAL's.
+    var source_buffer: [256]u8 = undefined;
+    const source = try testingDbPath(&source_buffer, &tmp.sub_path, "source.zova");
+    try createWithRow(source);
+    var db = try Database.open(source);
+    defer db.deinit();
+    const longer = @as([243]u8, @splat('m')) ++ ".zova".*;
+    const copy = try testingDbPath(&path_buffer, &tmp.sub_path, longer[1..]);
+    try db.backupTo(copy, .{});
+    try std.testing.expectError(error.CantOpen, Database.open(copy));
+    const renamed = try testingDbPath(&path_buffer, &tmp.sub_path, "renamed.zova");
+    try tmp.dir.rename(longer[1..], tmp.dir, "renamed.zova", io);
+    var opened = try Database.open(renamed);
+    defer opened.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try rowCount(&opened));
+    try std.testing.expectError(error.CantOpen, db.backupTo(try testingDbPath(&path_buffer, &tmp.sub_path, &longer), .{}));
+    var files = tmp.dir.iterate();
+    while (try files.next(io)) |file| try std.testing.expect(file.name[0] != 'm');
+}
+
 test "every name CWAL and replication add to main's fits a Windows path" {
     const slot_and_incarnation = "31-18446744073709551615.zova";
     const id = "0123456789abcdef0123456789abcdef";

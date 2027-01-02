@@ -157,6 +157,29 @@ pub fn requireCwal(path: []const u8, role: CwalRole) Error!void {
     }
 }
 
+/// What the longest name that a set has beside a member adds to its name.
+/// Those in a directory of their own are shorter.
+const longest_beside = "-cwal-alive";
+
+/// `requireCwal` for a member that the call makes, before it makes anything:
+/// also `CantOpen`, with a detail, when the system cannot take the names of
+/// the files beside it, as the set could not be opened then (#929). What
+/// exists at `path` is left to the caller. Windows limits the whole path
+/// instead, and the browser has its own names.
+pub fn requireNewCwal(path: []const u8, role: CwalRole) Error!void {
+    try requireCwal(path, role);
+    if (wasm_opfs or comptime builtin.os.tag == .windows) return;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const beside = std.fmt.bufPrint(&buffer, "{s}" ++ longest_beside, .{path}) catch return;
+    // The limit is the file system's, so it is asked.
+    std.Io.Dir.cwd().access(@import("paths.zig").defaultIo(), beside, .{}) catch |err| {
+        if (err != error.NameTooLong or canAccess(path, .{})) return;
+        const name = std.fs.path.basename(path);
+        setDetail(error.CantOpen, "the name {s} has {d} bytes, which is too long: the files that Zova makes beside it need {d} more, and most systems take 255 in all; nothing was written; use a shorter name", .{ name, name.len, longest_beside.len });
+        return error.CantOpen;
+    };
+}
+
 /// `UnsupportedFilesystem`, with a detail naming `dir` and its filesystem
 /// type.
 pub fn networkError(dir: []const u8, name: []const u8) Error {
