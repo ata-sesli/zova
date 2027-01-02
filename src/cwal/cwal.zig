@@ -4320,6 +4320,12 @@ const Queue = struct {
     /// R[m] came during a busy handler's sleep: the statement's next try
     /// finds it held.
     granted: bool = false,
+    /// The handle's last optimistic transaction waited and has not committed.
+    /// Most likely those who wrote meanwhile gave it `Conflict`. Its next run
+    /// waits beside the row (`beside`), not behind the others: it would be too
+    /// old again each time.
+    again: bool = false,
+    beside: bool = false,
     /// How long the busy handler has slept for this statement.
     slept_us: u64 = 0,
     /// Per member, until when the row is ignored.
@@ -9906,7 +9912,8 @@ pub const Conn = struct {
                 os.sleepUs(delay_us);
             } else {
                 os.sleepUs(delay_us / 2 + conn.nextRandom() % (delay_us / 2 + 1));
-                delay_us = @min(delay_us * 2, 4000);
+                // Beside the row, as quick as its first place.
+                delay_us = @min(delay_us * 2, @as(u64, if (conn.queue.beside) 1000 else 4000));
             }
         }
         return true;
@@ -9916,7 +9923,7 @@ pub const Conn = struct {
     /// this handle is the first in it. One that does not wait at all asks at
     /// any time.
     fn mayAsk(conn: *Conn, m: usize) bool {
-        if (conn.wait_ms == 0 or fault.mutated("no-queue")) return true;
+        if (conn.wait_ms == 0 or conn.queue.beside or fault.mutated("no-queue")) return true;
         if (conn.queue.place) |place| return place == 0;
         return conn.ignoresQueue(m) or conn.rowsEmpty(m, 1);
     }
@@ -9952,7 +9959,7 @@ pub const Conn = struct {
             q.m = @intCast(m);
             q.since = now;
         }
-        if (fault.mutated("no-queue") or conn.ignoresQueue(m)) return;
+        if (q.beside or fault.mutated("no-queue") or conn.ignoresQueue(m)) return;
         var place: u8 = q.place orelse last: {
             if (now - q.since < Queue.after_ns) return;
             const first = Queue.byte(m, 0);
@@ -10046,6 +10053,11 @@ pub const Conn = struct {
     /// Holding nothing, the wait cannot deadlock (#312).
     fn acquireFirst(conn: *Conn, m: usize) Error!void {
         if (fault.mutated("occ-no-first-wait")) return conn.acquireR(m, true, false);
+        conn.queue.beside = conn.queue.again and !fault.mutated("queue-again");
+        defer conn.queue.beside = false;
+        conn.queue.again = false;
+        if (conn.mayAsk(m) and conn.tryR(m, true)) return conn.heldR(m, true);
+        conn.queue.again = true;
         const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
         if (!conn.waitR(m, true, deadline, @as(u64, 20) << @intCast(@min(conn.occ_fails[m], 6)))) return error.Busy;
         return conn.heldR(m, true);
@@ -13932,6 +13944,7 @@ pub const Conn = struct {
         if (conn.mode != .cwal or !conn.in_commit) return;
         fault.event("phase-two");
         test_delay.hit("phase2");
+        conn.queue.again = false;
         conn.stats.commits += 1;
         if (@popCount(conn.hook_w) >= 2) conn.stats.cross_commits += 1;
         if (conn.hook_solo) {

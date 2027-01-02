@@ -849,11 +849,11 @@ begins and keeps it until the transaction ends:
   member get it in the order in which they came, whichever handle or process
   they belong to. A write that starts later waits behind them. A process that
   dies leaves the row at once. One that is stopped costs each of the others
-  about a tenth of a second, and again every few seconds. The order holds for one wait: an optimistic
+  about a tenth of a second, and again every few seconds. An optimistic
   transaction that waited while another one committed to the member gets
-  `Conflict`, and when it runs again it waits behind those who came meanwhile.
-  Where many writers meet all the time, `beginImmediate` is the better choice.
-  Handles of 2.0.0-alpha.5 and earlier take no part in the order.
+  `Conflict`. When the same handle runs it again, it waits beside the row, not
+  behind it, until it has committed. Handles of 2.0.0-alpha.5 and earlier take
+  no part in the order.
 - **`Conflict`.** An optimistic transaction fails with `Conflict` when another
   writer committed, to a member it read, after it began, or when another
   handle holds a member it needs to write. For the first member it writes, it

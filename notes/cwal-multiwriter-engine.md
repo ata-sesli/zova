@@ -519,11 +519,17 @@ them. `Queue` in `src/cwal/cwal.zig` puts an order into the waits of
 - Nothing is written. An uncontended commit costs one query of the row, at most
   every 200 us.
 
-An optimistic transaction that waited while another one committed to the member
-still fails its validation (`Conflict`). Its next run waits anew.
+An optimistic transaction that waited while another one committed to a member it
+uses still fails its validation (`Conflict`). Behind the others, its next run
+would be too old again each time: one commit in X6 above then needs 17 to 19
+attempts. So, until one commits, its handle's next runs wait beside the row
+(`Queue.again`, `Queue.beside`): they ask for `R[s]` whatever the row says, at
+least once a millisecond, as its first place does. In X6 one commit then needs
+3 to 5 attempts (1 or 2 without the row). After the commit the handle waits in
+the row again, so it passes the others only for that one commit.
 
 `src/database_cwal_fair_writers_tests.zig` has the tests, with the mutations
-`no-queue`, `queue-stuck` and `queue-place-kept`.
+`no-queue`, `queue-stuck`, `queue-place-kept` and `queue-again`.
 
 ### Recovery when alone
 

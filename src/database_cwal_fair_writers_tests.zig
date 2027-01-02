@@ -281,6 +281,38 @@ test "#952: the place of a killed waiter is free" {
     }
 }
 
+test "#952: an optimistic transaction that waited runs again before the others" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    for ([_][]const u8{ "", "queue-again" }) |mutation| {
+        errdefer std.debug.print("{s}\n", .{mutation});
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        var first = try Waiter.init(case.path, .optimistic, 1, 30_000, .wait, mutation);
+        defer first.child.kill();
+        // It keeps the row from being empty.
+        var second = try Waiter.init(case.path, .statement, 2, 30_000, .stop, "");
+        defer second.child.kill();
+        try case.hold();
+        try first.queue();
+        try second.queue();
+        try case.db.commit();
+        // Another one committed while it waited.
+        try first.expect('c');
+        try first.child.send("w");
+        // Behind the other one, it would be too old again.
+        try first.expect(if (mutation.len == 0) 'd' else 'q');
+        if (mutation.len != 0) continue;
+        // Once it has committed, it waits like all others.
+        try first.child.send("w");
+        try first.expect('q');
+        try second.child.send("x");
+        try second.expect('d');
+        try first.expect('c');
+        try case.expectOrder(&.{ 0, 1, 2 });
+    }
+}
+
 test "#952: a stopped waiter does not stop the others" {
     if (!cwal_set.available) return error.SkipZigTest;
     for (ways) |way| {
