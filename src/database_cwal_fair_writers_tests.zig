@@ -176,9 +176,17 @@ test "#952: writes that start later do not pass a waiting one" {
 
 test "#952: without the queue, later writes pass a waiting one" {
     if (!cwal_set.available) return error.SkipZigTest;
+    // The waiter asks between two of the writes only by chance.
+    for (0..10) |_| if (try passedWithoutQueue() > 5) return;
+    return error.TestUnexpectedResult;
+}
+
+/// How many later writes a waiting one lets pass.
+fn passedWithoutQueue() !i64 {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
+    // The open takes it from the environment.
     cwal.fault.mutate = "no-queue";
     defer cwal.fault.mutate = "";
     var waiter = try Waiter.init(case.path, .statement, 1, 30_000, .wait, "no-queue");
@@ -194,7 +202,7 @@ test "#952: without the queue, later writes pass a waiting one" {
         if (try waiter.child.poll(&answer, 2) != null) break;
     }
     try case.db.commit();
-    try testing.expect(try case.rows("select count(*) from log where id < ifnull((select id from log where who = 1), 1000)") > 5);
+    return case.rows("select count(*) from log where id < ifnull((select id from log where who = 1), 1000)");
 }
 
 test "#952: waiting writers get the file in the order in which they came" {
@@ -398,5 +406,35 @@ test "#952: a waiter gives up after the busy timeout and leaves the row" {
         // A place that stays taken looks like that of a stopped waiter.
         try next.expect(@intFromBool(mutation.len != 0));
         try case.expectOrder(&.{2});
+    };
+}
+
+test "#952: a waiter that finds the row full still writes" {
+    if (!cwal_set.available) return error.SkipZigTest;
+    const ofd = cwal.os.ofd;
+    for (ways) |way| for ([_]bool{ false, true }) |freed| {
+        errdefer std.debug.print("{t}, freed {}\n", .{ way, freed });
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const locks = case.db.cwal_conn.?.lock_fd;
+        const first = cwal.Queue.byte(0, 0);
+        for (0..cwal.Queue.places) |place| try testing.expect(ofd.tryLock(locks, first + @as(i64, @intCast(place)), .exclusive));
+        var waiter = try Waiter.init(case.path, way, 1, if (freed) 30_000 else 300, .wait, "");
+        defer waiter.child.kill();
+        const start = now();
+        try waiter.child.send("w");
+        if (freed) {
+            try testing.io.sleep(.fromMilliseconds(50), .awake);
+            for (0..cwal.Queue.places) |place| ofd.unlock(locks, first + @as(i64, @intCast(place)));
+        }
+        // There is no place for it ('q'). Its last try asks for the file.
+        var got: [1]u8 = undefined;
+        try waiter.child.receive(&got);
+        if (freed and got[0] == 'q') try waiter.child.receive(&got);
+        try testing.expectEqual('d', got[0]);
+        const waited = now() - start;
+        try testing.expect(if (freed) waited < 20_000 else waited >= 290);
+        try case.expectOrder(&.{1});
     };
 }

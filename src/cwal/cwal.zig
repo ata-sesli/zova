@@ -4298,8 +4298,8 @@ const lock_queue0: i64 = 256;
 /// row and ignores it for `ignore_ns`. One look is not enough: a checkpoint,
 /// which does not queue, can be quicker than the first place. Nor need R[m]
 /// stay free between them: those who ignore the row may keep it busy.
-const Queue = struct {
-    const places = max_writers;
+pub const Queue = struct {
+    pub const places = max_writers;
     const after_ns = 5 * std.time.ns_per_ms;
     const look_ns = 20 * std.time.ns_per_ms;
     const stuck_looks = 5;
@@ -4334,7 +4334,7 @@ const Queue = struct {
     empty: u32 = 0,
     empty_at: u64 = 0,
 
-    fn byte(m: usize, place: usize) i64 {
+    pub fn byte(m: usize, place: usize) i64 {
         return lock_queue0 + @as(i64, @intCast(m * places + place));
     }
 
@@ -10033,8 +10033,8 @@ pub const Conn = struct {
         const end = monotonicNs() + us * std.time.ns_per_us;
         while (true) {
             if (conn.mayAsk(m) and conn.tryR(m, true)) {
-                conn.heldR(m, true) catch return;
                 conn.leaveQueue();
+                conn.heldR(m, true) catch return;
                 conn.queue.granted = true;
                 return;
             }
