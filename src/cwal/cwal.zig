@@ -464,6 +464,24 @@ pub const fault = struct {
     /// if a checkpoint copied a later page 1 into it).
     /// "empty-wal-restarted" (a TRUNCATE checkpoint that finds the WAL empty
     /// gives it new salts, #955).
+    /// Commits that share a sync (#953): "no-group" (none does),
+    /// "group-always" (also if nobody waits; not a defect),
+    /// "group-read-unvalidated" (a transaction does not count them among the
+    /// changes of what it has read), "group-declared-early" (a declared read
+    /// does not wait for them),
+    /// "group-unsettled" (nobody waits for those it stands on),
+    /// "group-read-early" (a write hands out rows of another file that are not
+    /// synced), "group-unmarked" (a leader leaves no mark, so nobody sees that
+    /// it died), "group-not-rewritten" (the next leader syncs without writing
+    /// the frames again), "group-rewrite-once" (commits after the dead leader's
+    /// do not remember that they must be), "group-end-unchecked" (whatever
+    /// valid frames are there are written again), "group-failure-ignored" (a
+    /// failed sync counts), "group-cut-unsettled" (a dead writer's frames are
+    /// cut before the commits ahead of them are synced),
+    /// "group-dead-finished" (a dead writer's shared commit counts as synced),
+    /// "group-fence-completed" (recovery finishes a commit whose sync failed),
+    /// "recover-not-kept" (the first open does not sync what it finds),
+    /// "recover-keep-unsaid" (it goes on if it cannot open or read a WAL).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -535,6 +553,8 @@ pub const fault = struct {
     /// database file before it gets a stamp (`Conn.liveSynced`),
     /// member-status the size and times of one member's file (`Conn.stampOf`),
     /// scan-wal a read of a frame in the search for commits (`walScan`),
+    /// recover-keep-open and recover-keep-read the open and the reading of a
+    /// WAL that recovery writes again (`keepWal`), recover-keep-sync its sync,
     /// accept-changed the step of `acceptChanged` after a source's history is
     /// interrupted (#630), bind-commit-unreported the result of a bind's last
     /// commit, which is whole (#911).
@@ -2412,6 +2432,8 @@ pub const test_delay = struct {
     /// Sleep in each sync of a member's database file, as a slow drive or
     /// F_FULLFSYNC does.
     pub var db_sync_delay_us: u32 = 0;
+    /// Sleep so long in each sync of a WAL, as on a slow drive (#953).
+    pub var wal_sync_delay_us: u32 = 0;
     /// How long `waitCommit` sleeps at most where waits poll (Windows), for
     /// a test of what ends the wait. Null: the caller's `poll_ns`.
     pub var commit_poll_ns: ?u64 = null;
@@ -2627,6 +2649,7 @@ fn registerHooks() void {
     test_delay.alive_delay_us = @intCast(envU64("CWAL_ALIVE_DELAY_US") orelse 0);
     test_delay.least_wait_ms = envU64("CWAL_LEAST_WAIT_MS");
     test_delay.hdr_delay_us = @intCast(envU64("CWAL_HDR_DELAY_US") orelse 0);
+    test_delay.wal_sync_delay_us = @intCast(envU64("CWAL_WAL_SYNC_DELAY_US") orelse 0);
     test_delay.parsePoints();
     if (os.getenv("CWAL_PAUSE_AT")) |v| test_delay.pause_at = std.mem.span(v);
     if (os.getenv("CWAL_PAUSE_FILE")) |v| test_delay.pause_file = std.mem.span(v);
@@ -2957,6 +2980,12 @@ fn writeThrough(file: [*c]c.sqlite3_file, buffer: ?*const anyopaque, amount: c_i
     };
     // What comes after a cut that recovery has still to make would be lost.
     if (f.kind == .wal and Cuts.end(pathSlice(f)) != whole_wal) return c.SQLITE_IOERR_WRITE;
+    // A statement that writes frames before its commit, as its pages do not fit
+    // in the cache: nothing on the page names them, so they come only after
+    // durable ones (#953). SQLite keeps the page in memory if it is refused.
+    if (f.kind == .wal) if (connFor(f)) |conn| if (conn.stacking and !conn.in_commit and conn.group(f.member).state != .none) {
+        conn.settle(f.member, conn.waitEnd()) catch return c.SQLITE_BUSY;
+    };
     fault.event(tag);
     var bytes = @as([*]const u8, @ptrCast(buffer.?))[0..@intCast(amount)];
     var out = buffer;
@@ -3010,6 +3039,10 @@ fn ioTruncate(file: [*c]c.sqlite3_file, size: c.sqlite3_int64) callconv(.c) c_in
 
 fn ioSync(file: [*c]c.sqlite3_file, flags: c_int) callconv(.c) c_int {
     const f = asFile(file);
+    // The commit shares its sync (`Conn.shareCommit`).
+    if (f.kind == .wal) if (connFor(f)) |conn| {
+        if (conn.in_commit and conn.share and conn.commit_frame & slotBit(f.member) != 0) return c.SQLITE_OK;
+    };
     const rc = syncFile(file, flags);
     if (f.kind == .main_db) if (connFor(f)) |conn| {
         // A sync that failed took the error with it: another one would
@@ -3034,6 +3067,7 @@ fn syncFile(file: [*c]c.sqlite3_file, flags: c_int) c_int {
     if (fault.powerLoss()) overlay.flush(pathSlice(f));
     _ = @atomicRmw(u64, &fault.syncs, .Add, 1, .seq_cst);
     if ((hooks or builtin.is_test) and f.kind == .main_db and test_delay.db_sync_delay_us != 0) os.sleepUs(test_delay.db_sync_delay_us);
+    if (hooks and f.kind == .wal and test_delay.wal_sync_delay_us != 0) os.sleepUs(test_delay.wal_sync_delay_us);
     const rc = realMethods(f).xSync.?(f.real, flags);
     if (rc == c.SQLITE_OK and fault.powerLoss()) {
         overlay.synced(pathSlice(f), f.dir_sync_pending);
@@ -3119,7 +3153,10 @@ fn ioFileControl(file: [*c]c.sqlite3_file, op: c_int, arg: ?*anyopaque) callconv
     }
     const rc = realMethods(f).xFileControl.?(f.real, op, arg);
     if (op == c.SQLITE_FCNTL_COMMIT_PHASETWO and f.kind == .main_db) {
-        if (connFor(f)) |conn| conn.phaseTwo();
+        if (connFor(f)) |conn| {
+            if (conn.in_commit and conn.share) return conn.sharePhaseTwo();
+            conn.phaseTwo();
+        }
     }
     return rc;
 }
@@ -3246,6 +3283,12 @@ fn ioShmLock(file: [*c]c.sqlite3_file, offset: c_int, n: c_int, flags: c_int) ca
         if (rc == c.SQLITE_OK and n == 1 and flags == c.SQLITE_SHM_LOCK | c.SQLITE_SHM_SHARED and
             offset >= wal_read_lock0 and offset < wal_read_lock0 + 5)
         {
+            const durable = cn.readsDurable(f.member);
+            if (durable != .yes) {
+                _ = shmLock(f, offset, n, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
+                // SQLite takes `SQLITE_BUSY` as a sign to start again.
+                return if (durable == .again) c.SQLITE_BUSY else cn.refusalCode();
+            }
             if (cn.joined and !cn.joinRead(f.member)) {
                 _ = shmLock(f, offset, n, c.SQLITE_SHM_UNLOCK | c.SQLITE_SHM_SHARED);
                 return cn.refusalCode();
@@ -3398,18 +3441,52 @@ const LastCommit = struct { start: i64, end: i64 = 0, writes_page: bool, page_fr
 /// and each frame carries the header salts and continues the checksum
 /// chain. Null if the WAL holds no valid commit.
 fn walLastCommit(fd: c_int, limit: i64, page: u32) ?LastCommit {
-    var unread = false;
+    var unread: Unread = .no;
     return walScan(fd, limit, page, &unread);
 }
 
-/// `walLastCommit`; sets `unread` if a failure ended the search early, if the
-/// header is not one of a WAL, or if the search met a frame of this WAL that
-/// is damaged or cut short: it can have been a commit. The WAL ends at `limit`
-/// if the file is longer (`Cuts.end`).
-fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
+/// Write the commits of a WAL again as they are, and sync it. They can be there
+/// only in the system's memory: the process that wrote them died before its
+/// sync, or its sync failed, which the system tells once (#953). Whoever reads
+/// them next would lose them with the power.
+fn keepWal(fd: c_int, path: [:0]const u8) Error!void {
+    var unread: Unread = .no;
+    const found = walScan(fd, whole_wal, 0, &unread);
+    if (fault.shouldFail("recover-keep-read")) unread = .failed;
+    // There can be commits after those it found.
+    if (unread == .failed and !fault.mutated("recover-keep-unsaid")) return error.Io;
+    const last = found orelse return;
+    fault.event("recover-keep");
+    const size = 256 * 1024;
+    const buffer = std.heap.c_allocator.alloc(u8, size) catch return error.Io;
+    defer std.heap.c_allocator.free(buffer);
+    var offset: i64 = 0;
+    while (offset < last.end) {
+        const part = buffer[0..@intCast(@min(size, last.end - offset))];
+        if (os.pread(fd, part.ptr, part.len, offset) != @as(isize, @intCast(part.len))) return error.Io;
+        if (fault.powerLoss()) overlay.add(path, offset, part) else if (os.pwrite(fd, part.ptr, part.len, offset) != @as(isize, @intCast(part.len))) return error.Io;
+        offset += @intCast(part.len);
+    }
+    fault.event("recover-keep-sync");
+    if (fault.shouldFail("recover-keep-sync")) return error.Io;
+    if (fault.powerLoss()) overlay.flush(path);
+    os.sync(fd, .full) catch return error.Io;
+    if (fault.powerLoss()) overlay.synced(path, false);
+    fault.event("recover-kept");
+}
+
+/// Whether a search of a WAL left something out: `failed` if a read failed or
+/// memory ran out, `damaged` if what it read is not the header of a WAL, or a
+/// frame of this WAL that is damaged or cut short: it can have been a commit.
+const Unread = enum { no, damaged, failed };
+
+/// `walLastCommit`; sets `unread`. The WAL ends at `limit` if the file is
+/// longer (`Cuts.end`).
+fn walScan(fd: c_int, limit: i64, page: u32, unread: *Unread) ?LastCommit {
     var header: [wal_header_size]u8 = undefined;
-    unread.* = true;
-    if (os.pread(fd, &header, header.len, 0) != header.len) return null;
+    const got = os.pread(fd, &header, header.len, 0);
+    unread.* = if (got < 0) .failed else .damaged;
+    if (got != header.len) return null;
     const magic = std.mem.readInt(u32, header[0..4], .big);
     if (magic & 0xffff_fffe != 0x377f_0682) return null;
     const big = magic & 1 != 0;
@@ -3418,10 +3495,10 @@ fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
     var s: [2]u32 = .{ 0, 0 };
     walChecksum(big, header[0..24], &s);
     if (s[0] != std.mem.readInt(u32, header[24..28], .big) or s[1] != std.mem.readInt(u32, header[28..32], .big)) return null;
-    unread.* = false;
+    unread.* = .no;
     const frame_size: usize = wal_frame_header_size + page_size;
     const frame = std.heap.c_allocator.alloc(u8, frame_size) catch {
-        unread.* = true;
+        unread.* = .failed;
         return null;
     };
     defer std.heap.c_allocator.free(frame);
@@ -3434,16 +3511,16 @@ fn walScan(fd: c_int, limit: i64, page: u32, unread: *bool) ?LastCommit {
     var offset: i64 = wal_header_size;
     while (offset < limit) : (offset += @intCast(frame_size)) {
         const n = os.pread(fd, frame.ptr, frame_size, offset);
-        if (n < 0 or fault.shouldFail("scan-wal")) unread.* = true;
-        if (n < 16 or unread.*) break;
+        if (n < 0 or fault.shouldFail("scan-wal")) unread.* = .failed;
+        if (n < 16 or unread.* != .no) break;
         if (!std.mem.eql(u8, frame[8..16], header[16..24])) break;
-        unread.* = !fault.mutated("damaged-frame-ignored");
+        unread.* = if (fault.mutated("damaged-frame-ignored")) .no else .damaged;
         if (n != frame_size) break;
         if (std.mem.readInt(u32, frame[0..4], .big) == 0) break;
         walChecksum(big, frame[0..8], &s);
         walChecksum(big, frame[wal_frame_header_size..], &s);
         if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) break;
-        unread.* = false;
+        unread.* = .no;
         if (std.mem.readInt(u32, frame[0..4], .big) == page) {
             group_writes = true;
             group_frame = offset;
@@ -4373,13 +4450,20 @@ pub const Queue = struct {
 /// of SQLite's busy handler (`vfsSleep`). Never kept past the statement.
 threadlocal var queue_waiter: ?*Conn = null;
 
+/// `S[s]` bytes, one for each member: held, exclusive, by the handle that syncs
+/// the member's WAL for commits that share the sync (#953). They follow the
+/// bytes that the queue for the reservations takes (#952).
+const lock_s0: i64 = 2304;
+
 /// A commit in flight, owned by writer slot `w` (`Data.commit[w]`), or a
 /// fenced one (`Data.fenced`): its write members, its read intent (the
 /// read-only members whose `R` its owner holds until its windows close),
 /// and its marker number (0 for a single-member commit). Present from the
 /// commit hook until the windows close; the owner holds `R` on every member
 /// meanwhile, so an acquirer of `R` that finds an entry knows the owner
-/// died or failed.
+/// died or failed. Except for an entry with `appended_flag`: its commit is in
+/// the WAL and in the wal-index, its owner has given `R` back, and it ends when
+/// a sync covers frame `num` ("Shared syncs").
 pub const Entry = extern struct {
     active: u32 = 0,
     wmask: u32 = 0,
@@ -4390,6 +4474,31 @@ pub const Entry = extern struct {
     op: u32 = 0,
     tid: u64 = 0,
     num: u64 = 0,
+
+    /// An appended commit (`appended_flag`) published the wal-index header
+    /// `h`. What changes from one commit to the next is kept here, in the
+    /// fields it does not need: it reads no other member and has no number.
+    fn append(e: *Entry, h: *const [48]u8) void {
+        e.op |= appended_flag;
+        e.rmask = std.mem.readInt(u32, h[8..12], native_endian);
+        e.num = @as(u64, hdrPages(h)) << 32 | hdrMx(h);
+        e.tid = @bitCast(h[24..32].*);
+    }
+
+    fn mx(e: *const Entry) u32 {
+        return @truncate(e.num);
+    }
+
+    /// The header that `append` was given, whose other fields are as in `base`.
+    fn header(e: *const Entry, base: *const [48]u8) [48]u8 {
+        var h = base.*;
+        std.mem.writeInt(u32, h[8..12], e.rmask, native_endian);
+        std.mem.writeInt(u32, h[16..20], e.mx(), native_endian);
+        std.mem.writeInt(u32, h[20..24], @intCast(e.num >> 32), native_endian);
+        h[24..32].* = @bitCast(e.tid);
+        hdrSeal(&h);
+        return h;
+    }
 };
 
 /// A membership change a commit carries in its page entry (#295,
@@ -4446,6 +4555,16 @@ pub const Data = extern struct {
     /// Prepared transactions' holds (#401). A held member admits no R EX
     /// but its resolver's (`heldByPrepare`).
     holds: [max_holds]Hold,
+
+    /// The wal-index header of member m's newest commit: of those that wait
+    /// for a shared sync (#953) if there is one, else the saved one.
+    fn head(d: *const Data, m: usize) [48]u8 {
+        var out = d.hdr[m];
+        for (&d.commit) |*e| {
+            if (isAppended(e, slotBit(m)) and e.mx() > hdrMx(&out)) out = e.header(&d.hdr[m]);
+        }
+        return out;
+    }
 };
 
 /// A prepared transaction's hold (#401). `state` 1: reserved by a prepare
@@ -4475,6 +4594,27 @@ const prep_flag: u32 = 1 << 31;
 /// be as it was when it began, and its commit never overlaps one marked here.
 const schema_flag: u32 = 1 << 30;
 const partial_flag: u32 = 1 << 29;
+/// `Entry.op` bits of a commit on one member that shares its sync (#953):
+/// - `shared_flag`: its owner does not sync the WAL itself. A death check that
+///   finds it published makes it an appended one.
+/// - `appended_flag`: published in the wal-index without a sync, `R` given back.
+/// - `failed_flag`: the sync failed. On a commit's own entry it is the message
+///   to its owner, who clears it, and the entry then names no member; on a
+///   fenced commit it says that commits of several handles were undone.
+/// - `syncing_flag`: a sync that should cover it has begun. If it is still
+///   there when nobody holds `S`, that handle died, and nobody knows how its
+///   sync ended: the frames are written again before the next one.
+/// - `rewrite_flag`: that has happened while the commit was there, so its frames
+///   are written again before every sync that covers it.
+/// The six bits from `leader_shift` on name the writer slot that set
+/// `syncing_flag`.
+const shared_flag: u32 = 1 << 16;
+const appended_flag: u32 = 1 << 17;
+const failed_flag: u32 = 1 << 18;
+const syncing_flag: u32 = 1 << 19;
+const leader_shift = 20;
+const leader_bits: u32 = (max_writers - 1) << leader_shift;
+const rewrite_flag: u32 = 1 << 26;
 /// How long `SnapPage.schema_wait` lasts. A waiter renews it; that of one
 /// that died runs out.
 const schema_wait_ns: u64 = 100 * std.time.ns_per_ms;
@@ -4541,6 +4681,12 @@ pub const SnapPage = extern struct {
     /// next one clears it and starts such a rest.
     schema_refused: u32,
     _: u32,
+    /// Per slot, since when (`monotonicNs`) a handle syncs it for the commits
+    /// that share the sync (#953), or 0.
+    sync_since: [max_members]u64,
+    /// Per slot, how many shared syncs failed. Changes with `data`, but for a
+    /// handle that dies inside that update.
+    sync_fails: [max_members]u64,
 };
 
 const closed_cleanly: u32 = 1;
@@ -4558,11 +4704,13 @@ const snap_page_size = 16384;
 /// 11: `live` (#631); the rest is as in 10. 12: `Data.schema_gen` and the
 /// marks that go with it (#546); a build without them would change a schema
 /// unseen; and `schema_wait` to `schema_refused`. The stamps are as in 11.
-pub const snap_layout: u32 = 12;
+/// 13: commits that share a sync (`appended_flag`, #953), which a build without
+/// them would take for dead ones. The stamps are as in 11.
+pub const snap_layout: u32 = 13;
 
 /// Whether `SnapPage.live` of a page of this layout counts.
 fn hasLive(layout: u32) bool {
-    return layout == snap_layout or (layout == 11 and !fault.mutated("layout-11-unknown"));
+    return layout == snap_layout or layout == 12 or (layout == 11 and !fault.mutated("layout-11-unknown"));
 }
 
 /// What a page that no process has open says about how its last one ended.
@@ -4608,9 +4756,16 @@ comptime {
     std.debug.assert(@offsetOf(SnapPage, "live") == 12680 and @sizeOf(LiveStamp) == 32);
     std.debug.assert(@offsetOf(SnapPage, "repl") + @offsetOf(ReplShared, "standby_applied_k") == 12304);
     std.debug.assert(@offsetOf(SnapPage, "schema_wait") == 13672);
+    std.debug.assert(@offsetOf(SnapPage, "sync_since") == 13696);
     std.debug.assert(@sizeOf(SnapPage) <= snap_page_size);
 }
 const ckpt_started: u64 = 1 << 32;
+
+/// Whether `e` is a commit on the member with bit `b` that waits for a shared
+/// sync (#953).
+fn isAppended(e: *const volatile Entry, b: u32) bool {
+    return e.active != 0 and e.wmask & b != 0 and e.op & appended_flag != 0;
+}
 
 fn hdrMx(h: *const [48]u8) u32 {
     return std.mem.readInt(u32, h[16..20], native_endian);
@@ -4824,7 +4979,9 @@ pub const Current = struct {
 ///
 /// `moved`: another commit ended while a statement waited to write, so it
 /// starts again (`restartStatement`).
-pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, peer_fence, moved, unbound };
+///
+/// `unsynced`: the sync that commits share did not end in time (#953).
+pub const Refusal = enum { none, busy, conflict, fenced, protocol, rebuild, footprint, backpressure, held, peer_fence, moved, unbound, unsynced };
 
 /// The kind of the transaction this module runs on a handle.
 pub const Txn = enum {
@@ -5105,6 +5262,13 @@ pub const Stats = struct {
     cross_commits: u64 = 0,
     /// Commits that skipped both page updates (`soloCommit`).
     solo_commits: u64 = 0,
+    /// Commits that shared their sync (#953), the syncs this handle did for
+    /// such commits, how many commits those covered, and how many of them
+    /// wrote the frames again after another handle died in its sync.
+    shared_commits: u64 = 0,
+    group_syncs: u64 = 0,
+    group_covered: u64 = 0,
+    group_rewrites: u64 = 0,
     /// Cuts that asked whether a published single-member commit's writer is
     /// alive (`settledCut`).
     solo_queries: u64 = 0,
@@ -5499,6 +5663,17 @@ pub const Conn = struct {
     /// opened no window, and `solo_hdr` is its member's header before it.
     hook_solo: bool = false,
     solo_hdr: [48]u8 = undefined,
+    /// The statement that runs hands nothing to the caller before its commit
+    /// is durable, so it may read and extend commits that are not yet
+    /// (`stack`, #953).
+    stacking: bool = false,
+    /// R[m] is taken for SQLite's wal-index rebuild, or to put right what it
+    /// did (`healFailedOpen`): no wait for a sync.
+    rebuilding: bool = false,
+    /// The commit in progress shares its sync, and its member's header from
+    /// before it (#953).
+    share: bool = false,
+    share_hdr: [48]u8 = undefined,
     frame_seen: u32 = 0,
     commit_frame: u32 = 0,
     synced_any: bool = false,
@@ -6081,7 +6256,8 @@ pub const Conn = struct {
         if (m == 0 or fault.mutated("foreign-read-ok")) return;
         var d: Data = undefined;
         _ = conn.readPage(&d);
-        if (d.win & slotBit(m) == 0) return;
+        // Commits that wait for a shared sync are the set's own.
+        if (d.win & ~appendedOnly(&d) & slotBit(m) == 0) return;
         const e = entryOfWindow(&d, m);
         if (try conn.outsideWork(m, &d.hdr[m], e.num, e.wmask) != .none) conn.foreign[m] = d.hdr[m];
     }
@@ -6138,6 +6314,18 @@ pub const Conn = struct {
         const got = os.pread(fd, &header, header.len, 0);
         if (got < 0) return error.Io;
         return got == header.len and std.mem.readInt(u32, header[16..20], .big) +% 1 == std.mem.readInt(u32, saved[32..36], .big);
+    }
+
+    /// Whether m's WAL file is still the one of the header `saved`.
+    fn sameWal(conn: *Conn, m: usize, saved: *const [48]u8) Error!bool {
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return error.Io;
+        const fd = os.open(wal, .{}) catch |err| return if (err == error.NotFound) false else error.Io;
+        defer os.close(fd);
+        var header: [wal_header_size]u8 = undefined;
+        const got = os.pread(fd, &header, header.len, 0);
+        if (got < 0) return error.Io;
+        return got == header.len and std.mem.eql(u8, header[16..24], saved[32..40]);
     }
 
     /// The marker number in m's database file while its wal-index counts no
@@ -7346,6 +7534,7 @@ pub const Conn = struct {
             .protocol, .footprint, .unbound => error.ProtocolViolation,
             .rebuild => error.Rebuild,
             .backpressure => error.ReplicationBackpressure,
+            .unsynced => error.Busy,
         };
     }
 
@@ -7503,9 +7692,16 @@ pub const Conn = struct {
             if (!ofd.tryLock(conn.lock_fd, byte, .exclusive)) continue;
             test_delay.hit("slot-locked");
             conn.pageLock();
-            const active = conn.view().commit[w].active != 0;
+            const e = conn.view().commit[w];
+            // A message to a handle that died before it read it.
+            const unread = e.active != 0 and e.wmask == 0 and e.op & failed_flag != 0;
+            if (unread) {
+                const d = conn.pageBegin();
+                d.commit[w] = .{};
+                conn.pageCommit(false);
+            }
             conn.pageUnlock();
-            if (active) {
+            if (e.active != 0 and !unread) {
                 ofd.unlock(conn.lock_fd, byte);
                 continue;
             }
@@ -8574,6 +8770,7 @@ pub const Conn = struct {
         @atomicStore(u64, &p.schema_wait, 0, .seq_cst);
         @atomicStore(u64, &p.schema_rest, 0, .seq_cst);
         @atomicStore(u32, &p.schema_refused, 0, .seq_cst);
+        for (&p.sync_since) |*since| @atomicStore(u64, since, 0, .seq_cst);
         @atomicStore(u64, &p.cur, 0, .seq_cst);
         // Prepared transactions' holds, from their sidecars (#401). Their
         // marker numbers are on no member yet, and resolution commits
@@ -9295,7 +9492,7 @@ pub const Conn = struct {
             return conn.refuseRecovery("a member lacks a finished commit", cuts.finished);
         }
         if (!next) try conn.requireOlder(members, lost, &markers, &owners);
-        try conn.cutAll(cuts, if (owning) &owners else null);
+        try conn.cutAll(cuts, if (owning) &owners else null, clean);
         return next;
     }
 
@@ -9362,7 +9559,12 @@ pub const Conn = struct {
 
     /// Drop the commits of `cuts`, in the order in which they were found, so
     /// that a death in between leaves the next open the rest of them.
-    fn cutAll(conn: *Conn, cuts: *Cuts, owners: ?*const [max_members]?*c.sqlite3) Error!void {
+    ///
+    /// Unless the set was closed cleanly (`clean`), what stays in the WALs is
+    /// then written again (`keepWal`). A process that may not write them leaves
+    /// them as they are. Who joins it then reads commits that the power can
+    /// still take. Any other failure to open or read them fails the open.
+    fn cutAll(conn: *Conn, cuts: *Cuts, owners: ?*const [max_members]?*c.sqlite3, clean: bool) Error!void {
         for (cuts.list.items) |*cut| {
             const owned = for (0..max_members) |i| {
                 if (conn.has(i) and std.mem.eql(u8, conn.paths[i], cut.path)) break if (owners) |o| o[i] != null else true;
@@ -9379,6 +9581,23 @@ pub const Conn = struct {
             recovery_dropped = true;
         }
         cuts.clear();
+        if (!clean and !fault.mutated("recover-not-kept")) for (0..max_members) |i| {
+            if (!conn.has(i)) continue;
+            if (owners) |o| if (o[i] == null) continue;
+            var buf: [1100]u8 = undefined;
+            const wal = memberWalPath(&buf, conn.paths[i]) catch return error.Io;
+            const opened = if (fault.shouldFail("recover-keep-open")) error.Io else os.openIfAllowed(wal);
+            const fd = opened catch |err| {
+                if (err == error.NotFound or fault.mutated("recover-keep-unsaid")) continue;
+                return if (err == error.Busy) error.Busy else error.Io;
+            } orelse {
+                const readable = os.open(wal, .{}) catch |err| return if (err == error.Busy) error.Busy else error.Io;
+                os.close(readable);
+                continue;
+            };
+            defer os.close(fd);
+            try keepWal(fd, wal);
+        };
         // A wal-index built before the truncation (by a dead handle, or by
         // this one on the late-alone path) may list frames past it.
         try conn.resetShms(owners);
@@ -9632,8 +9851,8 @@ pub const Conn = struct {
         defer os.close(fd);
         if (@min(fileSize(fd) orelse return true, Cuts.end(wal)) <= wal_header_size) return false;
         if (fault.mutated("leftovers-as-commits")) return true;
-        var unread = false;
-        return walScan(fd, Cuts.end(wal), 1, &unread) != null or unread;
+        var unread: Unread = .no;
+        return walScan(fd, Cuts.end(wal), 1, &unread) != null or unread != .no;
     }
 
     /// Whether member `i`'s WAL file may hold a frame: it exists and is
@@ -9739,15 +9958,17 @@ pub const Conn = struct {
         }
     }
 
-    /// The current version's `fence` and `win`, lock-free.
-    fn pageMasks(conn: *Conn) struct { fence: u32, win: u32 } {
-        const page = conn.snap orelse return .{ .fence = 0, .win = 0 };
+    /// The current version's `fence` and `win`, lock-free, and which windows
+    /// are only those of appended commits (`appendedOnly`).
+    fn pageMasks(conn: *Conn) struct { fence: u32, win: u32, appended: u32 } {
+        const page = conn.snap orelse return .{ .fence = 0, .win = 0, .appended = 0 };
         while (true) {
             const s1 = conn.evenSeq();
             const d: *volatile Data = &page.data[@atomicLoad(u64, &page.cur, .seq_cst) & 1];
             const fence = d.fence;
             const win = d.win;
-            if (@atomicRmw(u64, &page.seq, .Add, 0, .seq_cst) == s1) return .{ .fence = fence, .win = win };
+            const appended = if (win == 0) 0 else win & appendedOnly(d);
+            if (@atomicRmw(u64, &page.seq, .Add, 0, .seq_cst) == s1) return .{ .fence = fence, .win = win, .appended = appended };
         }
     }
 
@@ -9762,7 +9983,7 @@ pub const Conn = struct {
             // commit on it. Keep both footprints in one record.
             d.fenced[i].wmask |= e.wmask;
             d.fenced[i].rmask |= e.rmask;
-            d.fenced[i].op |= e.op & (schema_flag | partial_flag);
+            d.fenced[i].op |= e.op & (schema_flag | partial_flag | failed_flag);
             return;
         }
         d.fenced[i] = e;
@@ -9916,7 +10137,18 @@ pub const Conn = struct {
             const deadline = monotonicNs() + conn.wait_ms * std.time.ns_per_ms;
             if (!conn.waitR(m, ex, deadline, null)) return error.Busy;
         }
-        return conn.heldR(m, ex);
+        try conn.heldR(m, ex);
+        // Without `wait`, only the death check is wanted.
+        if (!ex and wait) try conn.settleDeclared(m);
+    }
+
+    /// A declared read of member m, whose R[m] is held shared, reads the last
+    /// commit: it must be durable (#953). On error R[m] is released.
+    fn settleDeclared(conn: *Conn, m: usize) Error!void {
+        if (conn.group(m).state == .none or fault.mutated("group-declared-early")) return;
+        conn.r_sh &= ~slotBit(m);
+        try conn.settleHeld(m);
+        conn.r_sh |= slotBit(m);
     }
 
     /// Take R[m] when it is this handle's turn (`Queue`), until `deadline`.
@@ -10131,8 +10363,24 @@ pub const Conn = struct {
             };
             conn.pageUnlock();
         }
+        // What comes next reads the member where the last commit left it. Only
+        // a statement that hands out nothing before its own commit is durable
+        // may do that beside commits that are not (#953).
+        // Nor does a wal-index rebuild need it, which writes no file.
+        if (ex and !conn.rebuilding and conn.group(m).state != .none and (!conn.stacking or conn.syncStalls(m))) try conn.settleHeld(m);
         if (ex) conn.r_ex |= slotBit(m) else conn.r_sh |= slotBit(m);
         if (ex) test_delay.hitm("rex-m", m) else test_delay.hitm("rsh-m", m);
+    }
+
+    /// `settle`, holding R[m] that is not recorded yet. On error R[m] is
+    /// released.
+    fn settleHeld(conn: *Conn, m: usize) Error!void {
+        conn.settle(m, conn.waitEnd()) catch |err| {
+            ofd.unlock(conn.lock_fd, rByte(m));
+            if (err == error.Fenced) conn.fenced_member = @intCast(m);
+            if (err == error.Busy and conn.stmt_occ) conn.refused = .unsynced;
+            return err;
+        };
     }
 
     /// Lock-free, holding R[m]: whether the current page names m in an
@@ -10148,7 +10396,7 @@ pub const Conn = struct {
             var need = d.fence & b != 0 or (ex and d.hold_mask & b != 0 and !fault.mutated("prep-no-hold"));
             if (!need) {
                 for (0..max_writers) |w| {
-                    if (d.commit[w].active != 0 and (d.commit[w].wmask & b != 0 or (ex and d.commit[w].rmask & b != 0))) {
+                    if (d.commit[w].active != 0 and d.commit[w].op & appended_flag == 0 and (d.commit[w].wmask & b != 0 or (ex and d.commit[w].rmask & b != 0))) {
                         need = true;
                         break;
                     }
@@ -10186,7 +10434,7 @@ pub const Conn = struct {
         while (true) {
             ndead = 0;
             for (conn.view().commit, 0..) |e, w| {
-                if (e.active == 0) continue;
+                if (e.active == 0 or e.op & appended_flag != 0) continue;
                 if (e.wmask & b != 0 or (ex and e.rmask & b != 0)) {
                     dead[ndead] = w;
                     ndead += 1;
@@ -10226,7 +10474,17 @@ pub const Conn = struct {
             if (solo) {
                 var live: [48]u8 = undefined;
                 try conn.liveHeader(m, &live, true);
-                if (publishedSince(&live, &conn.view().hdr[m])) {
+                // It stands on commits that wait for a sync (#953).
+                const stands = conn.group(m).state == .waits;
+                if (publishedSince(&live, if (stands) &conn.view().head(m) else &conn.view().hdr[m])) {
+                    if (e.op & shared_flag != 0 and !fault.mutated("group-dead-finished")) {
+                        // Nobody has synced it: as if its owner had gone on.
+                        const d = conn.pageBegin();
+                        d.commit[w].append(&live);
+                        conn.pageCommit(false);
+                        conn.stats.finished_dead += 1;
+                        continue;
+                    }
                     // Published on its one member: finish it, with its
                     // membership change (#295).
                     const d = conn.pageBegin();
@@ -10240,6 +10498,15 @@ pub const Conn = struct {
                 } else {
                     // Not published: discard its frames durably, so a crash
                     // cannot bring it back after commits that read around it.
+                    if (stands and !fault.mutated("group-cut-unsettled")) {
+                        // A reader waits for no sync. The next writer does.
+                        if (conn.rebuilding) return error.Rebuild;
+                        // The cut syncs the WAL too (`failedShare`).
+                        conn.pageUnlock();
+                        const settled = conn.settle(m, conn.waitEnd());
+                        conn.pageLock();
+                        try settled;
+                    }
                     if (!fault.mutated("no-solo-discard")) {
                         conn.discardUnpublished(m, &conn.view().hdr[m], false, "discard") catch {
                             const d = conn.pageBegin();
@@ -10411,6 +10678,469 @@ pub const Conn = struct {
         return wal_frame_header_size + (sz & 0xfe00) + ((sz & 1) << 16);
     }
 
+    // -- Shared syncs (#953) ------------------------------------------------------
+    //
+    // Commits on one member that wait for each other share one sync of its WAL.
+    // Such a commit appends its frames and publishes them in the wal-index while
+    // it holds R[m], gives R[m] back (`appended_flag`), and ends when a sync that
+    // started later has succeeded. `Data.hdr[m]` is the header of the durable end
+    // while the member's window is open, and `Data.head(m)` that of the newest
+    // appended commit.
+    //
+    // - Whoever needs the sync first takes S[m] and syncs for all (`groupSync`).
+    //   Only one handle syncs at a time, also if it is slow or stopped: of two
+    //   syncs at once, one could be told of an error and the other not.
+    // - A handle that died in its sync leaves `syncing_flag`. Its sync may have
+    //   failed, and the system reports an error once. So the next one writes the
+    //   frames again before its own sync, and so does every later one for the
+    //   commits that were there already (`rewrite_flag`).
+    // - A sync that failed undoes every commit after the durable end, through a
+    //   fence (`failGroup`).
+    // - Nothing that is not durable leaves the set: a read takes its cut at
+    //   `Data.hdr[m]`, and a write that hands something to its caller, or that
+    //   does more than one statement, waits for the sync first (`settle`).
+
+    /// A commit that somebody waits for takes longer than this only on a slow
+    /// drive, or because the process that syncs is stopped: new writes then
+    /// wait before they append anything.
+    const sync_stall_ns: u64 = std.time.ns_per_s;
+
+    const Group = struct {
+        state: enum { none, waits, failed } = .none,
+        /// The last durable frame and the last appended one.
+        durable: u32 = 0,
+        head: u32 = 0,
+        fails: u64 = 0,
+    };
+
+    fn sByte(m: usize) i64 {
+        return lock_s0 + @as(i64, @intCast(m));
+    }
+
+    /// The commits on member m that wait for a sync, lock-free.
+    fn group(conn: *Conn, m: usize) Group {
+        const p = conn.snap orelse return .{};
+        const b = slotBit(m);
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            var out: Group = .{ .fails = p.sync_fails[m] };
+            if (groupFailed(d, b)) {
+                out.state = .failed;
+            } else if (d.win & b != 0) for (0..max_writers) |w| {
+                if (!isAppended(&d.commit[w], b)) continue;
+                out.state = .waits;
+                out.durable = std.mem.readInt(u32, @volatileCast(d.hdr[m][16..20]), native_endian);
+                out.head = @max(out.head, @as(u32, @truncate(d.commit[w].num)));
+            };
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) == s1) return out;
+        }
+    }
+
+    /// Whether a shared sync of the member with bit `b` failed, and its fence
+    /// has not been recovered yet.
+    fn groupFailed(d: *const volatile Data, b: u32) bool {
+        if (d.fence & b == 0) return false;
+        return for (0..max_members) |i| {
+            if (d.fenced[i].active != 0 and d.fenced[i].wmask & b != 0 and d.fenced[i].op & failed_flag != 0) break true;
+        } else false;
+    }
+
+    /// The members whose open window is only that of appended commits. Their
+    /// durable end has not moved, so they are as they were before it opened.
+    fn appendedOnly(d: *const volatile Data) u32 {
+        var appended: u32 = 0;
+        var other: u32 = 0;
+        for (0..max_writers) |w| {
+            if (d.commit[w].active == 0) continue;
+            if (d.commit[w].op & appended_flag != 0) appended |= d.commit[w].wmask else other |= d.commit[w].wmask;
+        }
+        return appended & ~other;
+    }
+
+    /// Close the window of the members in `b` that no commit names. Inside a
+    /// page update.
+    fn closeUnused(d: *Data, b: u32) void {
+        var used: u32 = 0;
+        for (&d.commit) |*e| {
+            if (e.active != 0) used |= e.wmask;
+        }
+        d.win &= ~(b & ~used);
+    }
+
+    /// Whether the sync of member m has been running for long.
+    fn syncStalls(conn: *Conn, m: usize) bool {
+        const since = @atomicLoad(u64, &conn.snap.?.sync_since[m], .seq_cst);
+        return since != 0 and monotonicNs() -| since > sync_stall_ns;
+    }
+
+    /// Until every commit that is appended to member m now is durable, syncing
+    /// it here if nobody does. `Busy` after `deadline`, `Fenced` if the sync
+    /// failed. With R[m] held none is left after it.
+    fn settle(conn: *Conn, m: usize, deadline: u64) Error!void {
+        if (fault.mutated("group-unsettled")) return;
+        const first = conn.group(m);
+        var late = false;
+        while (true) {
+            const now = conn.group(m);
+            if (now.state == .failed or now.fails != first.fails) return error.Fenced;
+            if (now.state == .none or now.durable >= first.head) return;
+            if (late) return error.Busy;
+            if (ofd.tryLock(conn.lock_fd, sByte(m), .exclusive)) {
+                const done = conn.groupSync(m, false);
+                ofd.unlock(conn.lock_fd, sByte(m));
+                if (!done) os.sleepUs(1000);
+            } else os.sleepUs(100);
+            late = monotonicNs() > deadline;
+        }
+    }
+
+    /// The end of the busy timeout, for a statement from its first wait on.
+    fn waitEnd(conn: *Conn) u64 {
+        if (conn.stmt_occ and conn.wait_start == 0) conn.wait_start = monotonicNs();
+        const start = if (conn.stmt_occ) conn.wait_start else monotonicNs();
+        return start + conn.wait_ms * std.time.ns_per_ms;
+    }
+
+    /// A statement in autocommit mode may hand out nothing that it read before
+    /// its commit is durable: `keeps` says so of its program
+    /// (`zova_keeps_to_itself`). Nor may anything else of this handle run
+    /// beside it that could.
+    pub fn stack(conn: *Conn, keeps: bool) void {
+        conn.stacking = keeps and conn.mode == .cwal and conn.role == .writer and !conn.replica and conn.repl == null and
+            !conn.alone_held and conn.txn == .occ and conn.stmt_occ and !conn.joined and
+            conn.views_held == 0 and !fault.mutated("no-group");
+    }
+
+    /// A statement that could stand on commits that are not durable ends
+    /// without a commit of its own. What it says, a constraint for example,
+    /// then waits for them.
+    pub fn settleStatement(conn: *Conn) Error!void {
+        // It starts again, or is refused, and says nothing.
+        if (!conn.stacking or conn.kept_r != 0 or conn.refused == .unsynced) return;
+        for (0..max_members) |m| {
+            if ((conn.read_touched | conn.r_ex) & slotBit(m) != 0) try conn.settle(m, conn.waitEnd());
+        }
+    }
+
+    /// Sync member m's WAL for every commit appended to it by now, holding
+    /// S[m]. False if this handle could not open the WAL: another one may be
+    /// able to, unless `last`, which counts as a failed sync.
+    // badbox-ignore zig/unopened-as-missing: no failed open counts as a missing file: the sync is tried again, or has failed
+    fn groupSync(conn: *Conn, m: usize, last: bool) bool {
+        const p = conn.snap.?;
+        const b = slotBit(m);
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return false;
+        const fd: c_int = if (fault.shouldFail("group-open-wal")) -1 else os.open(wal, .{ .access = .read_write }) catch -1;
+        if (fd < 0 and !last) return false;
+        defer if (fd >= 0) os.close(fd);
+        conn.pageLock();
+        var waits = false;
+        var again = false;
+        const cur = conn.view();
+        for (&cur.commit) |*e| {
+            if (!isAppended(e, b)) continue;
+            waits = true;
+            if (e.op & (syncing_flag | rewrite_flag) != 0) again = true;
+        }
+        if (!waits) {
+            conn.pageUnlock();
+            return true;
+        }
+        const base = cur.hdr[m];
+        const head = cur.head(m);
+        const fails = p.sync_fails[m];
+        @atomicStore(u64, &p.sync_since[m], monotonicNs(), .seq_cst);
+        if (!fault.mutated("group-unmarked")) {
+            const d = conn.pageBegin();
+            for (&d.commit) |*e| {
+                if (e.active == 0 or e.wmask & b == 0) continue;
+                if (again and !fault.mutated("group-rewrite-once")) e.op |= rewrite_flag;
+                if (e.op & appended_flag == 0) continue;
+                e.op = (e.op & ~leader_bits) | syncing_flag | @as(u32, conn.slot orelse 0) << leader_shift;
+            }
+            conn.pageCommit(false);
+        }
+        conn.pageUnlock();
+        test_delay.hitm("group-marked-m", m);
+        const ok = fd >= 0 and conn.syncShared(m, fd, wal, &base, &head, again);
+        test_delay.hitm("group-synced-m", m);
+        conn.pageLock();
+        const d = conn.pageBegin();
+        // A commit after these may have failed meanwhile, and undone them too.
+        // Its fence is there as long as S[m] is held (`recoverFenceIn`).
+        if (p.sync_fails[m] != fails) {} else if (!ok and !fault.mutated("group-failure-ignored")) conn.failGroup(d, m) else {
+            d.hdr[m] = head;
+            d.ver[m] += 1;
+            for (&d.commit) |*e| {
+                if (!isAppended(e, b) or e.mx() > hdrMx(&head)) continue;
+                e.* = .{};
+                conn.stats.group_covered += 1;
+            }
+            closeUnused(d, b);
+            conn.stats.group_syncs += 1;
+        }
+        conn.pageCommit(false);
+        @atomicStore(u64, &p.sync_since[m], 0, .seq_cst);
+        conn.pageUnlock();
+        test_delay.hitm("group-done-m", m);
+        return true;
+    }
+
+    fn syncShared(conn: *Conn, m: usize, fd: c_int, wal: [:0]const u8, base: *const [48]u8, head: *const [48]u8, again: bool) bool {
+        if (again and !fault.mutated("group-not-rewritten")) {
+            conn.stats.group_rewrites += 1;
+            rewriteFrames(fd, wal, base, head) catch {
+                conn.log("member {d}: frames {d} to {d} cannot be written again", .{ m, hdrMx(base) + 1, hdrMx(head) });
+                return false;
+            };
+            test_delay.hitm("group-rewritten-m", m);
+        }
+        fault.event("sync");
+        if (fault.shouldFail("sync-wal")) {
+            if (fault.powerLoss()) overlay.failSync(wal);
+            return false;
+        }
+        if (fault.powerLoss()) overlay.flush(wal);
+        _ = @atomicRmw(u64, &fault.syncs, .Add, 1, .seq_cst);
+        if (hooks and test_delay.wal_sync_delay_us != 0) os.sleepUs(test_delay.wal_sync_delay_us);
+        os.sync(fd, .full) catch return false;
+        if (fault.powerLoss()) overlay.synced(wal, false);
+        fault.event("sync-done");
+        test_delay.hitm("sync-m", m);
+        return true;
+    }
+
+    /// Write the frames after `base` up to `head` again as they are, so that the
+    /// next sync writes them to the disk whatever became of an earlier one.
+    /// They must be the commits that lead to `head`: the chain of checksums
+    /// starts at `base` and ends at `head`. Without the end, frames of a commit
+    /// that failed at the same place, and were cut, could pass.
+    fn rewriteFrames(fd: c_int, wal: [:0]const u8, base: *const [48]u8, head: *const [48]u8) Error!void {
+        if (!hdrSaltsEqual(base, head)) return error.ProtocolViolation;
+        const size: usize = @intCast(frameSize(head));
+        const frame = std.heap.c_allocator.alloc(u8, size) catch return error.Io;
+        defer std.heap.c_allocator.free(frame);
+        const big = head[13] != 0;
+        var s: [2]u32 = .{ std.mem.readInt(u32, base[24..28], native_endian), std.mem.readInt(u32, base[28..32], native_endian) };
+        var offset = frameEnd(base);
+        const end = frameEnd(head);
+        while (offset < end) : (offset += @intCast(size)) {
+            @memset(frame, 0);
+            if (os.pread(fd, frame.ptr, size, offset) < 0) return error.Io;
+            if (fault.powerLoss()) if (overlay.find(wal, false)) |slot| overlay.applyTo(slot, frame, offset);
+            if (!std.mem.eql(u8, frame[8..16], head[32..40])) return error.ProtocolViolation;
+            walChecksum(big, frame[0..8], &s);
+            walChecksum(big, frame[wal_frame_header_size..], &s);
+            if (s[0] != std.mem.readInt(u32, frame[16..20], .big) or s[1] != std.mem.readInt(u32, frame[20..24], .big)) return error.ProtocolViolation;
+            fault.event("group-rewrite");
+            if (fault.powerLoss()) {
+                overlay.add(wal, offset, frame);
+            } else if (os.pwrite(fd, frame.ptr, size, offset) != @as(isize, @intCast(size))) return error.Io;
+        }
+        if (fault.mutated("group-end-unchecked")) return;
+        if (s[0] != std.mem.readInt(u32, head[24..28], native_endian) or s[1] != std.mem.readInt(u32, head[28..32], native_endian)) return error.ProtocolViolation;
+    }
+
+    /// The commits after member m's durable end are undone: fence it, and tell
+    /// each owner. Inside a page update.
+    fn failGroup(conn: *Conn, d: *Data, m: usize) void {
+        const b = slotBit(m);
+        conn.log("member {d}: the commits that shared a sync are undone", .{m});
+        conn.snap.?.sync_fails[m] += 1;
+        recordFence(d, .{ .active = 1, .wmask = b, .op = failed_flag }, b);
+        for (&d.commit) |*e| {
+            if (e.active != 0 and e.wmask & b != 0) e.* = .{ .active = 1, .op = failed_flag };
+        }
+        conn.stats.fenced_failed += 1;
+    }
+
+    /// A writing statement starts to read member m, outside a cut and where the
+    /// last commit left it. If that commit is not durable, and the statement
+    /// hands something out before its own one is, settle it, and SQLite reads
+    /// the wal-index again. Under R[m], so that nobody
+    /// appends meanwhile; otherwise SQLite would never find the same header
+    /// twice beside a steady stream of commits.
+    fn readsDurable(conn: *Conn, m: u8) enum { yes, again, refused } {
+        if (conn.txn != .occ or !conn.stmt_occ or conn.stacking or conn.role != .writer) return .yes;
+        if (conn.group(m).state == .none or fault.mutated("group-read-early")) return .yes;
+        if (conn.refused == .unsynced) conn.refused = .none;
+        // With another member reserved, it must not wait for this one.
+        const alone = conn.r_ex | conn.r_sh == 0;
+        const done: Error!void = if (conn.r_ex & slotBit(m) == 0 and alone) held: {
+            conn.acquireR(m, true, true) catch |err| break :held err;
+            conn.dropR(m);
+        } else conn.settle(m, conn.waitEnd());
+        done catch |err| {
+            conn.stats.gate_refusals += 1;
+            if (err == error.Fenced) conn.fenced_member = m;
+            conn.refused = switch (err) {
+                error.Fenced => .fenced,
+                error.Busy => if (conn.refused == .held) .held else .unsynced,
+                error.Rebuild => .rebuild,
+                else => .protocol,
+            };
+            return .refused;
+        };
+        return .again;
+    }
+
+    /// Whether other handles wait for member m, in its row (`Queue`), so that
+    /// the commit under way gives R[m] back before its sync. Alone, a commit
+    /// that syncs itself costs less.
+    fn othersWait(conn: *Conn, m: usize) bool {
+        return !conn.rowsEmpty(m, 1) or fault.mutated("group-always");
+    }
+
+    /// Whether the commit of member m, which reads no other one, shares its
+    /// sync, and its header before it. It must if it stands on commits that are
+    /// not durable. Called in the commit hook, holding R[m]. `Busy` or `Fenced`
+    /// if it stands on some and cannot share.
+    fn mayShare(conn: *Conn, m: usize, plain: bool) Error!bool {
+        const waits = conn.group(m).state != .none;
+        if (!waits and !(plain and conn.stacking and conn.othersWait(m))) return false;
+        if (plain and conn.stacking) {
+            try conn.saveHeader(m, &conn.share_hdr);
+            // A commit that starts the WAL, or starts it again, is its own sync.
+            if (hdrMx(&conn.share_hdr) != 0 and conn.wal_copied & slotBit(m) == 0) return true;
+        }
+        if (waits) try conn.settle(m, conn.waitEnd());
+        return false;
+    }
+
+    const Fate = enum { waits, saved, failed };
+
+    fn sharedFate(conn: *Conn) Fate {
+        const p = conn.snap.?;
+        const w = conn.slot.?;
+        while (true) {
+            const s1 = conn.evenSeq();
+            const d: *volatile Data = &p.data[@atomicLoad(u64, &p.cur, .seq_cst) & 1];
+            const active = d.commit[w].active;
+            const op = d.commit[w].op;
+            if (@atomicRmw(u64, &p.seq, .Add, 0, .seq_cst) != s1) continue;
+            return if (active == 0) .saved else if (op & failed_flag != 0) .failed else .waits;
+        }
+    }
+
+    /// The rest of a commit that shares its sync, once it is published: give
+    /// R[m] back and wait until a sync has covered it. Nothing limits the wait:
+    /// the commit is in the WAL, and only the sync can tell what becomes of it.
+    fn shareCommit(conn: *Conn) c_int {
+        const m = lowestSlot(conn.hook_w);
+        const b = slotBit(m);
+        const w = conn.slot.?;
+        var live: [48]u8 = undefined;
+        const known = if (conn.liveHeader(m, &live, true)) |_| true else |_| false;
+        conn.pageLock();
+        const cur = conn.view();
+        const schema_known = conn.schema_ver[m] == cur.ver[m];
+        const schema_gen = cur.schema_gen;
+        if (cur.commit[w].op & failed_flag == 0) {
+            const d = conn.pageBegin();
+            if (!known) {
+                conn.failGroup(d, m);
+            } else if (hdrMx(&live) <= hdrMx(&d.hdr[m])) {
+                // It wrote nothing, and what it read is durable.
+                d.commit[w] = .{};
+                closeUnused(d, b);
+            } else {
+                d.commit[w].append(&live);
+                // Nothing else of the header may have changed.
+                if (!std.mem.eql(u8, &d.commit[w].header(&d.hdr[m]), &live)) conn.failGroup(d, m);
+            }
+            conn.pageCommit(false);
+        }
+        conn.pageUnlock();
+        test_delay.hitm("group-appended-m", m);
+        conn.dropR(m);
+        test_delay.hitm("group-waits-m", m);
+        var unopened: u64 = 0;
+        const fate = while (true) {
+            const fate = conn.sharedFate();
+            if (fate != .waits) break fate;
+            if (!ofd.tryLock(conn.lock_fd, sByte(m), .exclusive)) {
+                os.sleepUs(100);
+                continue;
+            }
+            const done = conn.groupSync(m, unopened != 0 and monotonicNs() > unopened);
+            ofd.unlock(conn.lock_fd, sByte(m));
+            if (done) continue;
+            if (unopened == 0) unopened = conn.waitEnd();
+            os.sleepUs(1000);
+        };
+        conn.share = false;
+        if (fate == .failed) {
+            conn.log("the sync that this commit shared failed", .{});
+            conn.in_commit = false;
+            conn.clearOwnEntry(m);
+            conn.markUndone(b);
+            return c.SQLITE_IOERR_FSYNC;
+        }
+        conn.stats.shared_commits += 1;
+        // SQLite reads this commit, and what came after it, from here on.
+        conn.view_ver[m] = unknown_view;
+        if (schema_known) {
+            conn.pageLock();
+            const d = conn.view();
+            if (d.schema_gen == schema_gen) conn.schema_ver[m] = d.ver[m];
+            conn.pageUnlock();
+        }
+        conn.commitEnded();
+        return c.SQLITE_OK;
+    }
+
+    /// Take the message of a failed sync, and recover the member before this
+    /// handle's next transaction.
+    fn clearOwnEntry(conn: *Conn, m: usize) void {
+        conn.pageLock();
+        const d = conn.pageBegin();
+        d.commit[conn.slot.?] = .{};
+        conn.pageCommit(false);
+        conn.pageUnlock();
+        conn.own_fence = @intCast(m);
+    }
+
+    /// `endFailed` of a commit that was to share its sync and failed before it
+    /// was appended. Its frames are cut, which syncs the WAL: first the commits
+    /// below are synced, or that sync could take the error of theirs.
+    fn failedShare(conn: *Conn) u32 {
+        conn.share = false;
+        const m = lowestSlot(conn.hook_w);
+        const b = slotBit(m);
+        if (conn.r_ex & b == 0) return b;
+        if (!fault.mutated("group-cut-unsettled")) while (true) {
+            conn.settle(m, conn.waitEnd()) catch |err| if (err == error.Busy) continue;
+            break;
+        };
+        var live: [48]u8 = undefined;
+        const known = if (conn.liveHeader(m, &live, true)) |_| true else |_| false;
+        var cut = known and !publishedSince(&live, &conn.share_hdr) and conn.sharedFate() != .failed;
+        if (cut) conn.discardUnpublished(m, &conn.share_hdr, false, "rollback") catch {
+            cut = false;
+        };
+        if (!cut) {
+            conn.pageLock();
+            if (conn.view().commit[conn.slot.?].op & failed_flag == 0) {
+                const d = conn.pageBegin();
+                conn.failGroup(d, m);
+                conn.pageCommit(false);
+            }
+            conn.pageUnlock();
+            conn.clearOwnEntry(m);
+            return b;
+        }
+        conn.pageLock();
+        const d = conn.pageBegin();
+        d.commit[conn.slot.?] = .{};
+        closeUnused(d, b);
+        conn.pageCommit(false);
+        conn.pageUnlock();
+        conn.stats.truncated_failed += 1;
+        return 0;
+    }
+
     // -- VFS gate ---------------------------------------------------------------
 
     /// `gateWrite` with the set held alone, which takes no reservation: a
@@ -10497,6 +11227,8 @@ pub const Conn = struct {
         const exempt_was = conn.hold_exempt;
         conn.hold_exempt = true;
         defer conn.hold_exempt = exempt_was;
+        conn.rebuilding = true;
+        defer conn.rebuilding = false;
         conn.acquireR(m, true, false) catch |err| switch (err) {
             // A fenced member stays readable, and its wal-index may need
             // rebuilding (every process that had its -shm open is gone).
@@ -10622,12 +11354,13 @@ pub const Conn = struct {
             conn.restart_r = 0;
             first = true;
         }
+        if (conn.refused == .unsynced) conn.refused = .none;
         if (!granted) (if (first and !conn.mayAsk(m) and !conn.lastTry()) error.Busy else conn.acquireR(m, true, false)) catch |err| {
             conn.stats.gate_refusals += 1;
             if (conn.wait_start == 0) conn.wait_start = monotonicNs();
             conn.refused = switch (err) {
                 error.Fenced => .fenced,
-                error.Busy => if (conn.refused == .held) .held else if (first) .busy else .conflict,
+                error.Busy => if (conn.refused == .held or conn.refused == .unsynced) conn.refused else if (first) .busy else .conflict,
                 error.Rebuild => .rebuild,
                 else => .protocol,
             };
@@ -10780,6 +11513,9 @@ pub const Conn = struct {
             // Nor a bind that is not finished: nothing says when it ends.
             .unbound => c.SQLITE_LOCKED,
             .moved => c.SQLITE_LOCKED,
+            // The busy timeout is over, which SQLite's busy handler does not
+            // know: it counts only its own waits.
+            .unsynced => c.SQLITE_LOCKED,
             // Nor a fence a statement's own death check recorded at its
             // first write: the statement recovers it and runs again
             // (#598, `Statement.step`).
@@ -10933,7 +11669,9 @@ pub const Conn = struct {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
         for (0..max_members) |m| {
-            if (!conn.has(m)) continue;
+            // Nor is a write to wait for a checkpoint that waits for a process
+            // that stands still.
+            if (!conn.has(m) or conn.syncStalls(m)) continue;
             const wal = walFrames(conn.member_db[m]);
             if (conn.autoTruncateDue(m, wal)) {
                 const restarted = if (conn.auto_truncate_wal[m]) |last| wal.salt != last.salt else true;
@@ -11286,6 +12024,8 @@ pub const Conn = struct {
         conn.hook_w = 0;
         conn.hook_ro = 0;
         conn.hook_solo = false;
+        conn.stacking = false;
+        conn.share = false;
         conn.frame_seen = 0;
         conn.commit_frame = 0;
         conn.hook_marks = 0;
@@ -11937,7 +12677,7 @@ pub const Conn = struct {
                         if (publishedSince(&live, &conn.cut[m]) and d.fence & slotBit(m) == 0) {
                             for (0..max_writers) |w| {
                                 const e = &d.commit[w];
-                                if (e.active != 0 and e.wmask == slotBit(m) and e.op & prep_flag == 0) conn.cut_solo |= slotBit(m);
+                                if (e.active != 0 and e.wmask == slotBit(m) and e.op & (prep_flag | shared_flag) == 0) conn.cut_solo |= slotBit(m);
                             }
                         }
                         const other = !hdrSaltsEqual(&live, &conn.cut[m]);
@@ -11983,7 +12723,8 @@ pub const Conn = struct {
     /// writer died before it closed its window: one that writes a single
     /// member is finished, not rolled back, so a read that began after its
     /// publication must see it (#416). The death check finishes it, under
-    /// R[m] SH, and the cut is taken again.
+    /// R[m] SH, and the cut is taken again. One that was to share its sync
+    /// (#953) is not durable.
     ///
     /// A live writer holds R[m] from before its entry until after its window
     /// closes. A query shows that without taking anything, so its commit is
@@ -12175,7 +12916,8 @@ pub const Conn = struct {
     ///
     /// The death check finishes or discards a dead single-member commit. A
     /// fenced one stays fenced, as after a rebuild (N2), and only
-    /// `nBackfillAttempted` is put right. Never waits: a live commit, or a
+    /// `nBackfillAttempted` is put right, as it is beside commits that wait
+    /// for a shared sync (#953). Waits for nothing: a live commit, or a
     /// recovery that runs now, holds R[m]. Returns whether an open can
     /// succeed now. Any handle may do this, a reader included.
     fn healFailedOpen(conn: *Conn) bool {
@@ -12190,17 +12932,25 @@ pub const Conn = struct {
         conn.hold_exempt = true;
         defer conn.hold_exempt = exempt_was;
         const settled = conn.stats.finished_dead + conn.stats.discarded_dead;
+        conn.rebuilding = true;
+        defer conn.rebuilding = false;
         if (conn.acquireR(m, true, false)) {
-            conn.dropR(m);
+            defer conn.dropR(m);
+            if (conn.group(m).state == .waits) {
+                conn.pageLock();
+                const durable = conn.view().hdr[m];
+                conn.pageUnlock();
+                return conn.lowerAttempted(m, &durable);
+            }
             return conn.stats.finished_dead + conn.stats.discarded_dead != settled;
-        } else |err| if (err != error.Fenced or !conn.tryR(m, true)) return false;
+        } else |err| if ((err != error.Fenced and err != error.Rebuild) or !conn.tryR(m, true)) return false;
         defer ofd.unlock(conn.lock_fd, rByte(m));
         conn.pageLock();
         const v = conn.view();
         const torn = v.win & v.fence & slotBit(m) != 0;
         const saved = v.hdr[m];
         conn.pageUnlock();
-        return torn and conn.lowerAttempted(m, &saved);
+        return (torn or conn.group(m).state == .waits) and conn.lowerAttempted(m, &saved);
     }
 
     /// A torn commit's window on m saved `saved`: if a wal-index rebuild set
@@ -12552,12 +13302,14 @@ pub const Conn = struct {
     /// it starts again. So if f's member has no open window and no fence
     /// now, the commit it reads is final: a commit opens its window before
     /// it publishes, and one that is rolled back has the header put back
-    /// before its window closes. Without a mapped header SQLite reads the
-    /// WAL file itself, and nothing is known.
+    /// before its window closes. A commit that waits for a shared sync is not
+    /// final, but it changed no schema, which is what the caller asks about.
+    /// Without a mapped header SQLite reads the WAL file itself, and nothing
+    /// is known.
     fn readsFinal(conn: *Conn, f: *File) bool {
         if (conn.snap == null or shmOf(f) == null) return false;
         const masks = conn.pageMasks();
-        return (masks.win | masks.fence) & slotBit(f.member) == 0;
+        return (masks.win & ~masks.appended | masks.fence) & slotBit(f.member) == 0;
     }
 
     /// How often the pins' statements were prepared again, which loads
@@ -12824,7 +13576,8 @@ pub const Conn = struct {
         if (!ofd.tryLockRange(conn.lock_fd, rByte(run.lo), @intCast(run.len), if (ex) .exclusive else .shared)) return;
         const end = run.lo + run.len;
         for (run.lo..end) |m| {
-            conn.heldR(m, ex) catch |err| {
+            const held = conn.heldR(m, ex);
+            (if (ex) held else if (held) |_| conn.settleDeclared(m) else |err| err) catch |err| {
                 if (m + 1 < end) ofd.unlockRange(conn.lock_fd, rByte(m + 1), @intCast(end - m - 1));
                 return err;
             };
@@ -13595,7 +14348,16 @@ pub const Conn = struct {
             conn.refused = .protocol;
             return 1;
         }
-        if (conn.prep_xid == null and !schema and conn.soloCommit(w, ro, optimistic)) return conn.hooked(w, 0, true);
+        conn.share = false;
+        for (0..max_members) |m| {
+            if (w & slotBit(m) == 0) continue;
+            const plain = w == slotBit(m) and ro == 0 and conn.member_op == 0 and conn.prep_xid == null and !schema;
+            conn.share = conn.mayShare(m, plain) catch |err| {
+                conn.refused = if (err == error.Fenced) .fenced else .busy;
+                return 1;
+            };
+        }
+        if (conn.prep_xid == null and !schema and !conn.share and conn.soloCommit(w, ro, optimistic)) return conn.hooked(w, 0, true);
         const partial = several and (w | ro) & conn.present != conn.present;
         // A schema change that does not count every member waits for the
         // commits that do not either: each could come before the other.
@@ -13678,14 +14440,18 @@ pub const Conn = struct {
             return 1;
         }
         if (optimistic and !fault.mutated("occ-no-read-validation")) {
+            // A commit that waits for its shared sync counts too (#953): it can
+            // become visible before this one does, and a reader in between
+            // would see it without this one, which did not.
+            const ignored = if (fault.mutated("group-read-unvalidated")) appendedOnly(cur) else 0;
             for (0..max_members) |m| {
                 const b = slotBit(m);
                 if (ro & b == 0) continue;
                 var owned = false;
                 for (cur.commit) |e| {
-                    if (e.active != 0 and e.wmask & b != 0) owned = true;
+                    if (e.active != 0 and e.wmask & b & ~ignored != 0) owned = true;
                 }
-                if (conn.cut_win & b != 0 or cur.ver[m] != conn.cut_ver[m] or cur.win & b != 0 or cur.fence & b != 0 or owned) {
+                if (conn.cut_win & b & ~ignored != 0 or cur.ver[m] != conn.cut_ver[m] or cur.win & b & ~ignored != 0 or cur.fence & b != 0 or owned) {
                     conn.pageUnlock();
                     conn.refused = .conflict;
                     conn.log("commit hook: read member {d} changed", .{m});
@@ -13720,12 +14486,19 @@ pub const Conn = struct {
         const d = conn.pageBegin();
         for (0..max_members) |m| {
             if (w & slotBit(m) == 0 or solo_quiet) continue;
+            if (conn.share) {
+                // With commits below that wait for a sync, `hdr` stays at the
+                // durable end.
+                if (d.win & slotBit(m) == 0) d.hdr[m] = conn.share_hdr;
+                d.win |= slotBit(m);
+                continue;
+            }
             d.win |= slotBit(m);
             conn.saveHeader(m, &d.hdr[m]) catch {};
         }
         const read_intent = conn.txn != .none and !fault.mutated("no-read-intent");
         const marks = (if (schema) schema_flag else 0) | (if (partial) partial_flag else 0);
-        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op | conn.prepFlag() | marks, .tid = conn.tid, .num = conn.marker_num };
+        d.commit[conn.slot.?] = .{ .active = 1, .wmask = w, .rmask = if (read_intent) ro else 0, .op = conn.member_op | conn.prepFlag() | marks | (if (conn.share) shared_flag else 0), .tid = conn.tid, .num = conn.marker_num };
         conn.pageCommit(solo_quiet);
         conn.pageUnlock();
         const rc = conn.hooked(w, ro, false);
@@ -14010,6 +14783,20 @@ pub const Conn = struct {
         test_delay.hit("closed");
     }
 
+    /// `phaseTwo` of a commit that shares its sync. An error makes SQLite roll
+    /// back what it has of the commit, and the caller gets it.
+    fn sharePhaseTwo(conn: *Conn) c_int {
+        fault.event("phase-two");
+        test_delay.hit("phase2");
+        const rc = conn.shareCommit();
+        if (rc == c.SQLITE_OK) {
+            conn.queue.again = false;
+            conn.stats.commits += 1;
+        }
+        test_delay.hit("closed");
+        return rc;
+    }
+
     fn closeWindows(conn: *Conn, bump: bool) void {
         const w = conn.hook_w;
         const quiet = @popCount(w) == 1 and fault.mutated("no-solo-window");
@@ -14077,6 +14864,8 @@ pub const Conn = struct {
     fn commitEnded(conn: *Conn) void {
         conn.in_commit = false;
         conn.hook_solo = false;
+        // What it read was durable before its commit was.
+        conn.stacking = false;
         // A statement's reservations whose write lock is gone.
         for (0..max_members) |m| {
             if (conn.stmt_r & slotBit(m) != 0 and conn.write_locked & slotBit(m) == 0) conn.dropR(m);
@@ -14107,6 +14896,7 @@ pub const Conn = struct {
     /// were published, and those of which that is not known.
     fn endFailed(conn: *Conn) u32 {
         conn.in_commit = false;
+        if (conn.share) return conn.failedShare();
         const w = conn.hook_w & conn.mayTruncate();
         const foot = if (fault.mutated("fence-wset-only")) w else w | conn.hook_ro;
         const entry: Entry = .{ .active = 1, .wmask = w, .rmask = conn.hook_ro, .op = conn.member_op | conn.prepFlag() | conn.hook_marks, .tid = conn.tid, .num = conn.marker_num };
@@ -16330,6 +17120,12 @@ pub const Conn = struct {
 
         // 1. R EX on the footprint, in slot order, bounded by the timeout.
         var held: u32 = 0;
+        // After a failed shared sync (#953), S of its member too: a sync that
+        // runs now must not be told of an error of what follows, nor take what
+        // follows for what it began with.
+        const synced = if (rec.op & failed_flag != 0) lowestSlot(rec.wmask) else null;
+        var s_held = false;
+        defer if (s_held) ofd.unlock(conn.lock_fd, sByte(synced.?));
         defer for (0..max_members) |s| {
             if (held & slotBit(s) != 0) ofd.unlock(conn.lock_fd, rByte(s));
         };
@@ -16342,6 +17138,12 @@ pub const Conn = struct {
             }
             held |= slotBit(s);
         }
+        if (synced) |s| while (!s_held) {
+            s_held = ofd.tryLock(conn.lock_fd, sByte(s), .exclusive);
+            if (s_held) break;
+            if (monotonicNs() > deadline) return error.Busy;
+            os.sleepUs(100);
+        };
         test_delay.hit("fence-reserved");
         // Work from outside the protocol after the dead commit's start: done
         // while no live handle had the member mapped, since every handle
@@ -16357,7 +17159,9 @@ pub const Conn = struct {
             if (wmask & slotBit(s) == 0) continue;
             const now = monotonicNs();
             _ = try conn.walWriteLock(s, if (deadline > now) (deadline - now) / std.time.ns_per_ms else 0);
-            const found = try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask);
+            // After a failed shared sync several commits can follow. None of
+            // them starts the WAL again.
+            const found: Outside = if (rec.op & failed_flag == 0) try conn.outsideWork(s, &d0.hdr[s], rec.num, rec.wmask) else if (try conn.sameWal(s, &d0.hdr[s])) .none else .copied;
             if (found == .none) continue;
             outside = s;
             if (found == .replaced or found == .cut) replaced = true;
@@ -16397,7 +17201,10 @@ pub const Conn = struct {
             // envelope before it.
             // A prepare's commit (#401) is never completed: its images are
             // in its sidecar, or it never prepared.
-            if (complete and !replaced and !conn.replica and rec.op & prep_flag == 0 and !fault.mutated("fence-always-drop")) {
+            // After a failed sync nobody knows what the disk has, and the
+            // owners were told that their commits failed (#953).
+            const undo = rec.op & failed_flag != 0 and !fault.mutated("group-fence-completed");
+            if (complete and !replaced and !undo and !conn.replica and rec.op & prep_flag == 0 and !fault.mutated("fence-always-drop")) {
                 // 4. One page update makes the commit visible everywhere.
                 const d = conn.pageBegin();
                 for (0..max_members) |s| {

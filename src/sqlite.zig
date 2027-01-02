@@ -306,6 +306,9 @@ pub const Coordinator = struct {
     /// SQLite rolled back what the transaction wrote but left it open: no
     /// commit or release may succeed before a rollback (#732).
     lost: bool = false,
+    /// The write that has just ended read a commit that is not on the disk,
+    /// and may never be: what it found out is not told.
+    unsettled: bool = false,
     /// `prepare_commit` has run for the statement that `execCommitting` runs.
     committing: bool = false,
     /// The caller's transaction is gone, or must go: every statement fails
@@ -2535,7 +2538,9 @@ pub const Statement = struct {
         if (rc != c.SQLITE_DONE and (c.sqlite3_stmt_busy(self.handle) != 0 or zova_refused(self.handle) != 0)) _ = resetRaw(self.handle);
         endStatementRead(connection_handle, self.handle) catch |err| {
             others.* = .undone;
-            if (saysLess(result, self.handle, frame.pending)) result = err;
+            const unsettled = co != null and co.?.unsettled;
+            if (co) |coord| coord.unsettled = false;
+            if (unsettled or saysLess(result, self.handle, frame.pending)) result = err;
         };
         if (co) |coord| coord.prepare_open_write(coord.context) catch |err| {
             others.* = .undone;
@@ -2622,11 +2627,13 @@ pub const Statement = struct {
         const err: ?Error = if (rc == c.SQLITE_OK) null else if (lost) writeLost(connection_handle) else if (commits) connectionError(connection_handle, rc) else failed(connection_handle, rc);
         // SQLite's own error says why the write is not saved.
         const ended: Error!void = if (co) |coord| coord.end_statement_read(coord.context, self.handle) else {};
+        const unsettled = co != null and co.?.unsettled;
+        if (co) |coord| coord.unsettled = false;
         const prepared: Error!void = if (co) |coord| coord.prepare_open_write(coord.context) else {};
         if (co) |coord| noteOpen(coord, self.handle, false);
         if (ended) {} else |_| others.* = .undone;
         if (prepared) {} else |_| others.* = .undone;
-        if (err) |e| if (!saysLess(@as(Error!Step, e), self.handle, before.writing)) {
+        if (err) |e| if (!unsettled and !saysLess(@as(Error!Step, e), self.handle, before.writing)) {
             if (!lost) others.* = .undone else if (others.* == .follow) others.* = .kept;
             return e;
         };

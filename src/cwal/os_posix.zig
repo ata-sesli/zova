@@ -81,6 +81,21 @@ pub fn open(path: [*:0]const u8, flags: OpenFlags) Error!c_int {
     });
 }
 
+/// Open an existing file for reading and writing; null if this process may not
+/// write it: no permission, or a file system that is read-only. Every other
+/// failure is an error, so that nobody takes it for that.
+pub fn openIfAllowed(path: [*:0]const u8) Error!?c_int {
+    if (private_files.isDatabase(path)) return error.Io;
+    const private = try private_files.Opening.begin(path, true);
+    defer private.end();
+    // Not every failure comes from the system.
+    std.c._errno().* = 0;
+    return openWith(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }) catch |err| switch (std.c._errno().*) {
+        sys.EACCES, sys.EPERM, sys.EROFS => null,
+        else => err,
+    };
+}
+
 /// Open a directory, to sync it (`sync`) or to see that it is one.
 pub fn openDir(path: [*:0]const u8) Error!c_int {
     return openWith(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });

@@ -1354,7 +1354,8 @@ fn checkUndoMutation(comptime path: Undo) !void {
     if (!cwal.hooks) return;
     const saved = cwal.fault.mutate;
     defer cwal.fault.mutate = saved;
-    cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced";
+    // Recovery syncs the WAL once more, for what it keeps (#953).
+    cwal.fault.mutate = @tagName(path) ++ "-truncate-unsynced" ++ (if (path == .recover) ",recover-not-kept" else "");
     const sweep = try undoSweep(path, true);
     std.debug.print("#370 undo {s}, mutation {s}: {d} runs, {d} broken\n", .{ @tagName(path), cwal.fault.mutate, sweep.runs, sweep.broken });
     try std.testing.expect(sweep.broken > 0);
