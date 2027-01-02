@@ -462,6 +462,8 @@ pub const fault = struct {
     /// "hidden-by-growth" (a commit that makes the file larger hides it),
     /// "hidden-copied-schema" (the schema's number is taken from the file even
     /// if a checkpoint copied a later page 1 into it).
+    /// "empty-wal-restarted" (a TRUNCATE checkpoint that finds the WAL empty
+    /// gives it new salts, #955).
     pub var mutate: []const u8 = "";
     pub var syncs: u64 = 0;
     /// I/O error injection: with CWAL_FAIL_TAG (a comma-separated list of
@@ -11053,6 +11055,17 @@ pub const Conn = struct {
         return out;
     }
 
+    /// Whether member m's WAL is an empty file. The caller holds R[m].
+    fn walEmpty(conn: *Conn, m: usize) bool {
+        const live = liveOf(conn.member_db[m] orelse return false) orelse return false;
+        if (live.mx != 0) return false;
+        var buf: [1100]u8 = undefined;
+        const wal = memberWalPath(&buf, conn.paths[m]) catch return false;
+        const fd = os.open(wal, .{}) catch return false;
+        defer os.close(fd);
+        return os.fileSize(fd) == 0;
+    }
+
     /// One attempt of `checkpointMemberMode`, under a non-blocking R[m] EX.
     fn checkpointAttempt(conn: *Conn, m: usize, mode: c_int) Error!Checkpointed {
         var out: Checkpointed = .{};
@@ -11086,6 +11099,14 @@ pub const Conn = struct {
         }
         defer conn.dropR(m);
         test_delay.hitm("ckpt-m", m);
+        // Another handle has emptied the WAL since this one looked. Doing it
+        // again would only give the WAL new salts, and a transaction that has
+        // begun in between could not write m any more: `Conflict`, though
+        // nobody wrote it (#955).
+        if (mode == c.SQLITE_CHECKPOINT_TRUNCATE and !fault.mutated("empty-wal-restarted") and conn.walEmpty(m)) {
+            if (m == 0) conn.releaseRetained();
+            return .{ .ran = true, .log_frames = 0, .checkpointed_frames = 0 };
+        }
         // A RESTART or TRUNCATE needs every frame copied (#360): copy now,
         // and refuse at once if that fails, rather than let the gate make
         // SQLite wait out its busy timeout (F16).
