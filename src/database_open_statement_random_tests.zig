@@ -77,6 +77,21 @@ fn xMalloc(n: c_int) callconv(.c) ?*anyopaque {
 fn xRealloc(p: ?*anyopaque, n: c_int) callconv(.c) ?*anyopaque {
     return if (refuse()) null else real.xRealloc.?(p, n);
 }
+/// While `keep_freed`, freed memory is not used again until `releaseKept`.
+var keep_freed = false;
+var kept_memory: std.ArrayList(*anyopaque) = .empty;
+fn xFree(p: ?*anyopaque) callconv(.c) void {
+    const x = p orelse return;
+    if (keep_freed) {
+        if (kept_memory.append(gpa, x)) |_| return else |_| {}
+    }
+    real.xFree.?(x);
+}
+fn releaseKept() void {
+    keep_freed = false;
+    for (kept_memory.items) |x| real.xFree.?(x);
+    kept_memory.clearAndFree(gpa);
+}
 /// Before any connection opens: SQLite takes its allocator when it starts.
 fn install() !void {
     if (installed) return;
@@ -85,6 +100,7 @@ fn install() !void {
     var wrapped = real;
     wrapped.xMalloc = xMalloc;
     wrapped.xRealloc = xRealloc;
+    wrapped.xFree = xFree;
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_MALLOC, &wrapped));
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_config(c.SQLITE_CONFIG_LOOKASIDE, @as(c_int, 0), @as(c_int, 0)));
     installed = true;
@@ -2305,7 +2321,7 @@ test "random sequences see each bug that was fixed" {
     if (c.sqlite3_compileoption_used("DEBUG") != 0) return error.SkipZigTest;
     const before = cwal.fault.mutate;
     defer cwal.fault.mutate = before;
-    const Bug = struct { mutation: [:0]const u8, place: Place, mix: ?[]const u8 = null, first: u64, count: u64 };
+    const Bug = struct { mutation: [:0]const u8, place: Place, mix: ?[]const u8 = null, first: u64, count: u64, keep_freed: bool = false };
     for ([_]Bug{
         .{ .mutation = "open-write-released", .place = .file, .first = 700_100_000, .count = 15 }, // #657
         .{ .mutation = "rollback-by-statement-only,rollback-not-owed", .place = .memory, .first = 700_000_182, .count = 70 }, // #837
@@ -2317,7 +2333,10 @@ test "random sequences see each bug that was fixed" {
         .{ .mutation = "function-call-unchecked", .place = .memory, .first = 700_000_383, .count = 20 }, // #859
         .{ .mutation = "notify-after-loss", .place = .stores, .first = 700_200_325, .count = 20 }, // #845
         .{ .mutation = "text-begin-unseen", .place = .memory, .first = 700_000_000, .count = 20 }, // #852
-        .{ .mutation = "read-kept-by-any-statement", .place = .file, .first = 700_100_397, .count = 20 }, // #854
+        // It takes a statement of the R-Tree module for the one that keeps the
+        // read open. Another statement at the same address, once that one is
+        // freed, would end the read after all.
+        .{ .mutation = "read-kept-by-any-statement", .place = .file, .first = 700_100_397, .count = 20, .keep_freed = true }, // #854
         .{ .mutation = "hidden-read-counts-as-transaction", .place = .file, .first = 700_100_000, .count = 80 }, // open statements
         .{ .mutation = "call-transaction-is-callers", .place = .file, .first = 700_100_309, .count = 20 }, // open statements
         .{ .mutation = "refused-commit-asked", .place = .file, .first = 700_100_405, .count = 20 }, // #860
@@ -2328,6 +2347,8 @@ test "random sequences see each bug that was fixed" {
         .{ .mutation = "begin-immediate-refused-late", .place = .stores, .mix = "prep", .first = 8_938_617_700_440, .count = 20 }, // #861
     }) |bug| {
         cwal.fault.mutate = bug.mutation;
+        keep_freed = bug.keep_freed;
+        defer releaseKept();
         errdefer std.debug.print("\n{s}: not seen\n", .{bug.mutation});
         const wrong = try wrongSequence(.{ .place = bug.place, .mix = bug.mix, .first = 0, .count = 0 }, bug.first, bug.count, 0, false);
         try std.testing.expect(wrong != null);
