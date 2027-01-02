@@ -702,12 +702,33 @@ pub const ofd = struct {
         unlockByte(fd, byte);
         return false;
     }
+
+    /// Whether another handle holds one of `len` bytes from `byte`, of which
+    /// this handle holds none; asked as in `heldElsewhere`.
+    pub fn anyHeld(fd: c_int, byte: i64, len: i64) bool {
+        var at: Overlapped = .at(@intCast(byte));
+        check(k32.LockFileEx(handle(fd), 0x1, 0, @intCast(len), 0, &at)) catch return true;
+        at = .at(@intCast(byte));
+        _ = k32.UnlockFileEx(handle(fd), 0, @intCast(len), 0, &at);
+        return false;
+    }
+
+    /// The last of `len` bytes from `byte` that another handle holds.
+    pub fn lastHeld(fd: c_int, byte: i64, len: i64) ?i64 {
+        if (!anyHeld(fd, byte, len)) return null;
+        var b = byte + len;
+        while (b > byte) {
+            b -= 1;
+            if (heldElsewhere(fd, b)) return b;
+        }
+        return null;
+    }
 };
 
 /// The bytes each handle holds through `ofd`.
 const held_locks = struct {
     /// Bytes 0 to 255: the last one in use is 128, the dead-man switch of a
-    /// `-shm`.
+    /// `-shm`. The queue's bytes of `-cwal-lock` follow, and are not kept.
     const Bits = u256;
     const Held = struct { fd: c_int, bits: Bits };
     const gpa = std.heap.c_allocator;
@@ -715,6 +736,7 @@ const held_locks = struct {
     var srw: ?*anyopaque = null;
 
     fn bit(byte: i64) Bits {
+        if (byte >= @bitSizeOf(Bits)) return 0;
         return @as(Bits, 1) << @intCast(byte);
     }
 
