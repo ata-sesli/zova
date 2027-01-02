@@ -1118,7 +1118,7 @@ pub fn build(b: *std.Build) void {
             // next two, and part 8.
             &.{ "database_cwal_dead_commit_tests", "database_cwal_lost_writes_tests" },
             &.{ "database_kept_read_tests", "database_cwal_refused_writes_tests", "database_cwal_open_statement_tests", "database_cwal_open_statement_faults_tests" },
-            &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests", "database_prepare_open_query_tests", "database_cwal_rebound_store_tests", "database_moved_outcome_tests", "database_recovery_cut_tests", "database_kept_note_tests" },
+            &.{ "database_cwal_joined_write_tests", "database_cwal_failed_call_tests", "database_cwal_failed_cleanup_tests", "database_notifications_tests", "database_outdated_schema_tests", "database_read_set_tests", "database_schema_rule_tests", "database_cwal_savepoint_tests", "database_cwal_temp_write_tests", "database_emptied_file_tests", "database_convert_source_tests", "database_decided_hold_tests", "database_prepared_schema_tests", "database_prepare_open_query_tests", "database_cwal_rebound_store_tests", "database_moved_outcome_tests", "database_recovery_cut_tests", "database_kept_note_tests", "database_saving_a_large_table_tests" },
             // Its own part: they replace SQLite's allocator.
             &.{ "database_open_statement_random_tests", "database_failed_read_tests", "database_failed_bind_tests", "database_lost_part_tests" },
             // Its own part: it syncs millions of times.
@@ -1436,6 +1436,16 @@ pub fn build(b: *std.Build) void {
 
     const c_abi_test_step = b.step("c-abi-test", "Run the C ABI smoke test");
     c_abi_test_step.dependOn(&c_smoke_cmd.step);
+
+    const c_example_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    c_example_module.addIncludePath(b.path("include"));
+    c_example_module.addCSourceFile(.{ .file = b.path("examples/saving_a_large_table.c"), .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror" } });
+    c_example_module.linkLibrary(c_abi_lib);
+    const c_example_cmd = b.addRunArtifact(b.addExecutable(.{ .name = "saving_a_large_table", .root_module = c_example_module }));
+    _ = c_example_cmd.addOutputFileArg("shop.zova");
+    _ = c_example_cmd.addOutputFileArg("catalog.zova");
+    c_example_cmd.expectStdOutMatch("products_3: product 1");
+    c_abi_test_step.dependOn(&c_example_cmd.step);
     c_abi_test_step.dependOn(&cli_info_c_abi_db_cmd.step);
     c_abi_test_step.dependOn(&cli_check_c_abi_db_cmd.step);
     c_abi_test_step.dependOn(&cxx_header_cmd.step);

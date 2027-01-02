@@ -499,7 +499,9 @@ routes `_zova_objects`, `_zova_chunks`, and manifests through the internal
 `object_store` schema. A bound vector store similarly routes vector collections
 and vector rows through the internal `vector_store` schema. A bound graph store
 routes graphs, nodes, and edges through the internal `graph_store` schema.
-User SQL records stay in the main database.
+User SQL records stay in the main database, unless the application creates a
+table in a store itself, with the store's schema name. See
+[Saving a large table](docs/saving-a-large-table.md) for when that helps.
 
 Use the matching `object-store unbind`, `vector-store unbind`, or
 `graph-store unbind` command to remove binding metadata without deleting the
@@ -1077,6 +1079,9 @@ does not.
 - **Online index builds.** `create index` in short batches, so other connections
   keep reading and writing the table. See
   [Online index builds](docs/online-index.md) and `zova index`.
+- **Saving a large table.** How to replace a large table by a whole new set of
+  rows, with its indexes built at the end. See
+  [Saving a large table](docs/saving-a-large-table.md).
 
 ## Extensions
 

@@ -6315,6 +6315,55 @@ test "cli backup compact and restore refuse an all-default set with an applicati
     }
 }
 
+test "cli check, backup and salvage take a store with a large table that a save left unfinished (#961)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffers: [4][std.fs.max_path_bytes]u8 = undefined;
+    const source_path = try testingDbPath(&buffers[0], tmp.sub_path[0..], "shop.zova");
+    const store_path = try testingDbPath(&buffers[1], tmp.sub_path[0..], "catalog.zova");
+    try zova.createObjectStore(store_path);
+    {
+        var db = try zova.Database.create(source_path);
+        defer db.deinit();
+        try db.bindNamedStore(.object, "catalog", store_path);
+        // products_2 has a part of its rows and one of its two indexes.
+        try db.exec("create table current_tables(kind text primary key, table_name text not null);" ++
+            "insert into current_tables values ('products', 'products_1');" ++
+            "create table object_store_catalog.products_1(category text, name text, price int);" ++
+            "create table object_store_catalog.products_2(category text, name text, price int);" ++
+            "insert into object_store_catalog.products_1 values ('toys', 'kite', 5), ('books', 'atlas', 30);" ++
+            "insert into object_store_catalog.products_2 values ('toys', 'kite', 6);" ++
+            "create index object_store_catalog.products_1_category on products_1(category);" ++
+            "create index object_store_catalog.products_1_price on products_1(price);" ++
+            "create index object_store_catalog.products_2_category on products_2(category);");
+    }
+    const copies = [_][:0]const u8{
+        try testingDbPath(&buffers[2], tmp.sub_path[0..], "backup.zova"),
+        try testingDbPath(&buffers[3], tmp.sub_path[0..], "salvaged.zova"),
+    };
+    for (copies, [_][]const u8{ "backup", "salvage" }) |copy_path, command| {
+        errdefer std.debug.print("^ {s}\n", .{command});
+        var copied = try runCli(&.{ "zova", command, source_path, copy_path });
+        defer copied.deinit();
+        try expectCliCode(&copied, 0);
+    }
+    for ([_][:0]const u8{ source_path, copies[0], copies[1] }) |path| {
+        errdefer std.debug.print("^ {s}\n", .{path});
+        var deep = try runCli(&.{ "zova", "check", "--deep", path });
+        defer deep.deinit();
+        try expectCliCode(&deep, 0);
+        var db = try zova.Database.open(path);
+        defer db.deinit();
+        var stmt = try db.prepare("select (select table_name from current_tables) = 'products_1'" ++
+            " and (select count(*) from object_store_catalog.products_1) = 2" ++
+            " and (select count(*) from object_store_catalog.products_2) = 1" ++
+            " and (select count(*) from object_store_catalog.sqlite_schema where type = 'index' and tbl_name glob 'products_*') = 3");
+        defer stmt.deinit();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqual(@as(i64, 1), stmt.columnInt64(0));
+    }
+}
+
 test "cli salvage keeps and reports application tables in a store file, for an all-default and a named set (#574)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

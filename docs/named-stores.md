@@ -30,8 +30,10 @@ For each kind (objects, vectors, graphs) separately:
 | One is named `default` | uses the `default` store |
 | Only others | fails with `ZOVA_BOUND_STORE_NOT_FOUND` |
 
-Every store other than `default` is reached through a **store view**. SQL tables
-and key-value entries always stay in the main file.
+Every store other than `default` is reached through a **store view**. Key-value
+entries always stay in the main file, and so do SQL tables, unless you create
+one with a store's [schema name](#sql); see
+[Saving a large table](saving-a-large-table.md).
 
 The first store of a kind cannot be bound while the main file holds data of that
 kind, because the data would no longer be visible. `split` creates the store and
@@ -178,7 +180,8 @@ SQLite attaches each store under a schema name:
 | `default` | `object_store`, `vector_store`, `graph_store` |
 | any other | `object_store_<name>`, `vector_store_<name>`, `graph_store_<name>` |
 
-Use these names for a `PRAGMA` on one store or to find the store in an error
+Use these names for a `PRAGMA` on one store, for
+[a table of your own in a store](saving-a-large-table.md), or to find the store in an error
 message. The `_zova_*` tables inside are private.
 
 The SQL helpers for vectors and graphs choose a store through their `store`
