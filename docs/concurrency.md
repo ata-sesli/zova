@@ -1769,6 +1769,15 @@ database is written only through its own worker connection.
   32 MiB of disk space for every file that is written. Up to 2.0.0-alpha.5 the
   copy was made at 1,000 pages and the file emptied at 4,000. To copy at a
   moment of your choice, call a `truncate` checkpoint.
+- **A large WAL costs readers a little, and more when it is not in memory.** A
+  reader takes the newest version of a page from the `-wal` file. Measured on
+  one computer (btrfs, 336,000 rows, a database of 58 MB), a WAL of almost
+  32 MiB against one of 4 MiB: with the files in the system's file cache, reads
+  took 1 to 2% longer. With neither file in the cache, in a database that had
+  been changed for a while, reading single rows took 34% longer and a scan of
+  the table 9%; in a newly written database 82% and 132%. That is just before
+  the WAL is emptied; a smaller WAL costs less. The first open after a crash
+  reads the whole WAL and took 0.23 s instead of 0.08 s.
 - **Long read transactions make the WAL file grow.** SQLite moves WAL content
   back into the database file in checkpoints, and a checkpoint cannot pass a
   point that an open read transaction still needs. Keep reader transactions
