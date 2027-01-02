@@ -1009,7 +1009,7 @@ pub fn migrateDatabaseInternal(
         main_final = try allocator.dupeSentinel(u8, destination_path, 0);
         // Every destination member is a sibling of main, in one directory.
         try filesystem.requireWritableLocal(main_final.?);
-        if (cwal_set.available) try filesystem.requireCwal(main_final.?, .main);
+        if (cwal_set.available) try filesystem.requireNewCwal(main_final.?, .main);
         // Like a copy, a migrated file does not go beside what a deleted
         // database left: SQLite would replay its WAL into the file, and
         // beside its prepares or replication state the set does not open.
@@ -1021,7 +1021,7 @@ pub fn migrateDatabaseInternal(
             const sibling = try migrationSiblingPath(allocator, destination_path, binding.suffix);
             allocator.free(binding.final_path);
             binding.final_path = sibling;
-            if (cwal_set.available) try filesystem.requireCwal(sibling, .store);
+            if (cwal_set.available) try filesystem.requireNewCwal(sibling, .store);
             try @import("database/copy_files.zig").checkName(sibling, main_final.?);
             try publication.?.reserve(index, binding.final_path);
         }
@@ -1137,7 +1137,7 @@ pub fn migrateDatabaseInternal(
 // badbox-ignore zig/copy-with-undecided-rows: only a CWAL set has prepared transactions
 fn migrateWithoutCwal(source_path: [:0]const u8, destination_path: [:0]const u8, options: MigrateOptions, registry: ExtensionRegistry) Error!void {
     try filesystem.requireWritableLocal(destination_path);
-    try filesystem.requireCwal(destination_path, .main);
+    try filesystem.requireNewCwal(destination_path, .main);
     var locks: migration_impl.SourceLocks = .{};
     defer locks.release();
     try locks.acquire(source_path);
@@ -1385,7 +1385,7 @@ pub const Database = struct {
             // A network filesystem is refused, and read-only media cannot
             // hold a new database (#296).
             try filesystem.requireWritableLocal(path);
-            if (cwal_set.available) try filesystem.requireCwal(path, .main);
+            if (cwal_set.available) try filesystem.requireNewCwal(path, .main);
 
             if (!@import("database/paths.zig").wasm_opfs) return createNative(path, options, registry);
             try @import("database/paths.zig").reserveDestinationZovaFile(path);
@@ -5130,7 +5130,7 @@ pub const Database = struct {
         const storage = StoreStorage(kind);
         // Step 1.
         if (!isZovaPath(path)) return error.NotZovaPath;
-        try filesystem.requireCwal(path, .store);
+        try (if (mode == .split) filesystem.requireNewCwal(path, .store) else filesystem.requireCwal(path, .store));
         try self.sqlite_db.refuseInFunction();
         try self.refuseActiveTransaction();
         if (!cwal_set.isWriter(conn)) return error.ReadOnly;

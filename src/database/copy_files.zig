@@ -264,6 +264,11 @@ fn refuseLeftWal(final: []const u8) Error!void {
 fn leftWal(final: []const u8, buffer: []u8) Error!?[]const u8 {
     for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
         const path = std.fmt.bufPrint(buffer, "{s}{s}", .{ final, suffix }) catch return error.CantOpen;
+        // Of a name that is too long, `statFile` makes a panic in a Debug build.
+        std.Io.Dir.cwd().access(io(), path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return error.CantOpen,
+        };
         const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return error.CantOpen,

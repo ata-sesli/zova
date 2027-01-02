@@ -275,7 +275,25 @@ pub fn mkdir(path: [*:0]const u8) Error!void {
     const owner = Owner.of(path) orelse return;
     const fd = openWith(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }) catch return;
     defer close(fd);
-    owner.give(fd, .directory);
+    // The database's user can have put another directory of root in its place.
+    if (isNewOfRoot(fd)) owner.give(fd, .directory);
+}
+
+/// Whether the directory that `fd` is open on belongs to root and is empty.
+fn isNewOfRoot(fd: c_int) bool {
+    const uid = if (builtin.os.tag == .linux) linux: {
+        var stx: std.os.linux.Statx = undefined;
+        if (std.c.statx(fd, "", std.c.AT.EMPTY_PATH, .{ .UID = true }, &stx) != 0) return false;
+        break :linux stx.uid;
+    } else other: {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return false;
+        break :other st.uid;
+    };
+    if (uid != 0) return false;
+    const dir: std.Io.Dir = .{ .handle = fd };
+    var entries = dir.iterate();
+    return (entries.next(std.Io.Threaded.global_single_threaded.io()) catch return false) == null;
 }
 
 /// A new directory whose files no other user can read.

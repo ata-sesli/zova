@@ -1758,6 +1758,16 @@ database is written only through its own worker connection.
   naming the file. On Windows a read-only store file has no such effect on the
   files SQLite creates, but the same errors follow if the `-shm` or `-wal` file
   itself is marked read-only.
+- **Name length.** Zova makes files beside a database whose names are up to 11
+  bytes longer, and Linux and macOS take names of at most 255 bytes, on some
+  file systems fewer. So a database or store file's name can have at most 244
+  bytes there. Create, migrate, a split and a new standby fail with
+  `ZOVA_CANT_OPEN` for a longer one, before anything is written, and the message
+  says so. A backup or compact copy does not check it; the copy opens once its
+  name is short enough. A migration from Zova 1.x needs a longer path while it
+  runs, so it can fail with the same error for a shorter name; it leaves nothing
+  behind then either. Windows limits the whole path instead (see "CWAL on
+  Windows").
 - **Root can open another user's database.** On Linux and macOS, the files and
   folders that Zova then makes beside it (`-cwal-*`, `-node`, `-prep/`,
   `-repl/`, and those in `-standby/` and `-stores/`) get the owner, the group

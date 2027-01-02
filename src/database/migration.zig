@@ -1541,6 +1541,9 @@ pub fn planMigrationSet(
         if (index == 0 and failure == null) @import("filesystem.zig").requireWritableLocal(member.destination_path) catch |err| {
             failure = err;
         };
+        if (converts_to_cwal and failure == null) @import("filesystem.zig").requireNewCwal(member.destination_path, if (index == 0) .main else .store) catch |err| {
+            failure = err;
+        };
     }
 
     var preflight: MigrationPreflight = .skipped;
@@ -1598,7 +1601,7 @@ fn planWithoutCwal(
     filesystem.requireWritableLocal(destination_path) catch |err| {
         failure = err;
     };
-    if (failure == null) filesystem.requireCwal(destination_path, .main) catch |err| {
+    if (failure == null) filesystem.requireNewCwal(destination_path, .main) catch |err| {
         failure = err;
     };
     var rows: bound_stores.BoundStoreRows = .{};
