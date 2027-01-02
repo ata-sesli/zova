@@ -724,24 +724,49 @@ test "checkpoint copies frames on the writer and reports busy on a reader" {
     try std.testing.expect(try expectWhole(&reader, 1));
 }
 
-test "autocommit writes on a CWAL writer keep main's WAL near SQLite's autocheckpoint size" {
+test "a CWAL writer empties a WAL when it holds 32 MiB, whatever the page size" {
     if (!cwal_set.available) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var paths: Paths = .{};
-    try paths.init(&tmp);
-    try createCwalSet(&paths);
-
-    var db = try Database.open(paths.main);
-    defer db.deinit();
-    // Each commit writes a few frames: without automatic checkpoints the
-    // WAL would pass 4000 frames. A restart reuses the file from its start,
-    // so its size is the largest the WAL grew.
-    for (0..1500) |_| try db.exec("insert into t values (randomblob(3000))");
-    var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const wal_path = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{paths.main});
-    const wal = try std.Io.Dir.cwd().statFile(std.testing.io, wal_path, .{});
-    try std.testing.expect(wal.size < 1500 * (24 + 4096));
+    // Larger pages: the same bytes. Smaller ones: the same frames, because
+    // readers look up frames.
+    for ([_]u32{ 4096, 65536, 1024 }, [_]u64{ 8192, 512, 8192 }) |page, limit| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var paths: Paths = .{};
+        try paths.init(&tmp);
+        errdefer std.debug.print("page size {d}\n", .{page});
+        {
+            var db = try Database.createWithOptions(paths.main, .{ .page_size = page });
+            defer db.deinit();
+            try db.exec("create table t(x)");
+        }
+        var db = try Database.open(paths.main);
+        defer db.deinit();
+        const stats = &db.cwal_conn.?.stats;
+        var wal_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const wal_path = try std.fmt.bufPrint(&wal_buffer, "{s}-wal", .{paths.main});
+        var size: u64 = 0;
+        var before: u64 = 0;
+        // Each commit writes at least one frame, so this ends.
+        for (0..2 * 8192 + 2) |_| {
+            before = size;
+            const runs = stats.auto_checkpoints;
+            try db.exec("insert into t values (randomblob(3000))");
+            const wal = try std.Io.Dir.cwd().statFile(std.testing.io, wal_path, .{});
+            size = wal.size;
+            if (stats.auto_checkpoints == runs) {
+                try std.testing.expect(size >= before);
+                continue;
+            }
+            // The write before this one reached the limit, and now the WAL
+            // holds this write alone.
+            try std.testing.expect(before >= limit * (24 + page));
+            try std.testing.expect(before < (limit + 20) * (24 + page));
+            try std.testing.expect(size < 20 * (24 + page));
+            if (runs == 1) break;
+        }
+        try std.testing.expectEqual(@as(u64, 2), stats.auto_checkpoints);
+        try std.testing.expectEqual(@as(u64, 2), stats.auto_truncates);
+    }
 }
 
 test "Zova calls and caller transactions on a CWAL writer run the automatic checkpoint" {
@@ -755,11 +780,12 @@ test "Zova calls and caller transactions on a CWAL writer run the automatic chec
     var db = try Database.open(paths.main);
     defer db.deinit();
     const conn = db.cwal_conn.?;
+    conn.autocheckpoint = 1000;
     const value: [3000]u8 = @splat(7);
     var key_buffer: [32]u8 = undefined;
     var n: usize = 0;
     // Each commit writes at least one frame to main, so 1200 commits pass
-    // the 1000-frame autocheckpoint size whatever the WAL held before.
+    // this 1000-frame autocheckpoint size whatever the WAL held before.
     // A Zova call (declared on its footprint), a caller's `begin`
     // (optimistic) and `beginImmediate` (declared exclusive) each run it.
     for (0..3) |strategy| {
@@ -801,14 +827,15 @@ test "a CWAL writer checkpoints per autocheckpoint size of new frames while othe
     defer db.deinit();
     var others: [2]Database = .{ try Database.open(paths.main), try Database.open(paths.main) };
     defer for (&others) |*other| other.deinit();
+    for ([_]*Database{ &db, &others[0], &others[1] }) |handle| handle.cwal_conn.?.autocheckpoint = 1000;
     const value: [3000]u8 = @splat(7);
     var key_buffer: [32]u8 = undefined;
     // Two other handles' transactions overlap in turn, so each begin finds
     // a read mark older than the last commit: no checkpoint can copy the
     // whole WAL, no writer can restart it, and its frame count only grows
     // (SQLite's checkpoint starvation, as under several optimistic writers).
-    // A checkpoint is due per 1000 frames not yet copied, not at every
-    // begin once the WAL holds 1000 frames.
+    // A checkpoint is due when the WAL holds 1000 frames and then per 256
+    // more, not at every begin once it holds 1000.
     try others[1].begin();
     for (0..1500) |n| {
         const other = &others[n % 2];
@@ -820,8 +847,11 @@ test "a CWAL writer checkpoints per autocheckpoint size of new frames while othe
         try others[(n + 1) % 2].rollback();
     }
     try others[1499 % 2].rollback();
-    var checkpoints = db.cwal_conn.?.stats.auto_checkpoints;
-    for (&others) |*other| checkpoints += other.cwal_conn.?.stats.auto_checkpoints;
+    var checkpoints: u64 = 0;
+    for ([_]*Database{ &db, &others[0], &others[1] }) |handle| {
+        const stats = handle.cwal_conn.?.stats;
+        checkpoints += stats.auto_checkpoints + stats.auto_truncate_busy;
+    }
     try std.testing.expect(checkpoints > 0);
     try std.testing.expect(checkpoints < 50);
 }

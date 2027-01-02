@@ -3318,15 +3318,35 @@ fn unpinWriteLock(f: *File) void {
 /// checkpoint has copied yet (less nBackfill) and the first salt, which
 /// changes at each restart. A fully copied WAL has no uncopied frames: the
 /// writer's first frame of its next transaction restarts it, unless a
-/// reader holds one of read marks 1..4.
-const WalFrames = struct { frames: u32 = 0, uncopied: u32 = 0, salt: u32 = 0 };
+/// reader holds one of read marks 1..4. `page` is the page size.
+const WalFrames = struct {
+    frames: u32 = 0,
+    uncopied: u32 = 0,
+    salt: u32 = 0,
+    page: u32 = 0,
+
+    /// `count` frames of 4 KiB pages, for this WAL: as many bytes of larger
+    /// pages, and as many frames of smaller ones, because a WAL's readers
+    /// look up frames.
+    fn limit(wal: WalFrames, count: u32) u32 {
+        return framesFor(count, wal.page);
+    }
+};
+
+/// `WalFrames.limit` for pages of `page` bytes.
+fn framesFor(count: u32, page: u32) u32 {
+    if (page <= 4096) return count;
+    return @max(1, count / (page / 4096));
+}
 
 fn walFrames(f: ?*File) WalFrames {
     const shm: [*]u8 = @ptrCast((f orelse return .{}).shm0 orelse return .{});
     const mx_frame = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 16))), .seq_cst);
     const salt = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 32))), .seq_cst);
     const backfill = @atomicLoad(u32, @as(*u32, @ptrCast(@alignCast(shm + 96))), .seq_cst);
-    return .{ .frames = mx_frame, .uncopied = mx_frame -| backfill, .salt = salt };
+    // 65536 is stored as 1.
+    const page: u32 = @atomicLoad(u16, @as(*u16, @ptrCast(@alignCast(shm + 14))), .seq_cst);
+    return .{ .frames = mx_frame, .uncopied = mx_frame -| backfill, .salt = salt, .page = if (page == 1) 65536 else page };
 }
 
 fn ioShmBarrier(file: [*c]c.sqlite3_file) callconv(.c) void {
@@ -4850,7 +4870,9 @@ pub const Options = struct {
     store_id: ?StoreIdFn = null,
     /// Checkpoint a member once its WAL holds this many frames; 0 never
     /// does. In CWAL mode a writer runs it before a write transaction
-    /// (`autoCheckpoint`); in plain mode it is SQLite's own autocheckpoint.
+    /// (`autoCheckpoint`), and the count is for pages of up to 4 KiB: of
+    /// larger ones so many fewer that the WAL has the same size. In plain
+    /// mode it is SQLite's own autocheckpoint.
     autocheckpoint: u32 = 0,
     /// Lists the set's members as main's SQL sees them, for
     /// `refreshMembers` (#295). Null: a refresh only adopts the page's
@@ -10873,27 +10895,24 @@ pub const Conn = struct {
         _ = @atomicRmw(u64, &conn.snap.?.ckpt, .And, ~(ckpt_started - 1), .seq_cst);
     }
 
+    /// The `Options.autocheckpoint` of Zova's sets: a WAL of 32 MiB (#953).
+    /// Each checkpoint writes the pages a second time and syncs the database
+    /// file, so a larger WAL means fewer writes, but also a longer copy for
+    /// the one writer that meets it, and more frames for readers to look in.
+    pub const auto_checkpoint_frames = 32 * 1024 * 1024 / 4096;
+
     /// Run before a write transaction begins (`beginOccAs`, a writing
-    /// `beginDeclaredAs`, `beginWriteStatement`): a PASSIVE checkpoint of each
-    /// member whose WAL holds at least `Options.autocheckpoint` frames no
-    /// checkpoint has copied yet (`checkpointMember`), and, unless the WAL
-    /// restarted since, at least that many frames past its size at this
-    /// handle's last try. SQLite's own autocheckpoint, which runs after
-    /// each commit, is off in CWAL mode. Both limits matter when
-    /// overlapping transactions keep the WAL from restarting: it then only
-    /// grows (SQLite's checkpoint starvation), and an older read mark can
-    /// keep a checkpoint from copying the newest frames, so without them
-    /// every begin would try one and the writers would serialize on R[m]
-    /// EX (#348). A no-op on readers, in plain mode, inside a transaction
-    /// and with no autocheckpoint size.
+    /// `beginDeclaredAs`, `beginWriteStatement`): a TRUNCATE checkpoint of
+    /// each member whose WAL holds at least `Options.autocheckpoint` frames
+    /// since its last restart. SQLite's own autocheckpoint, which runs after
+    /// each commit, is off in CWAL mode. A no-op on readers, in plain mode,
+    /// inside a transaction and with no autocheckpoint size.
     ///
-    /// SQLite restarts a checkpointed WAL only at the writer's next write,
-    /// and only if no reader holds read marks 1..4 then and, on a
-    /// replication source, the history has copied every frame (#360 G1).
-    /// So once a member's WAL holds `auto_truncate_factor` times the
-    /// autocheckpoint size since its last restart, the checkpoint escalates
-    /// to TRUNCATE (#590): on a source it copies first under the state lock
-    /// (`replBeforeRestart`), it waits for readers up to
+    /// A PASSIVE one would not do: SQLite restarts a checkpointed WAL only at
+    /// the writer's next write, and only if no reader holds read marks 1..4
+    /// then and, on a replication source, the history has copied every frame
+    /// (#360 G1, #590). The TRUNCATE copies on a source first, under the
+    /// state lock (`replBeforeRestart`), it waits for readers up to
     /// `auto_truncate_wait_ms`, twice if they kept it from copying every
     /// frame at first (`checkpointMemberWait`), and it empties the WAL. One
     /// that did not restart the WAL is tried again after
@@ -10901,6 +10920,15 @@ pub const Conn = struct {
     /// and waits twice as long, up to `auto_truncate_max_wait_ms`, if readers
     /// were the reason. After a longest wait that failed, the next try also
     /// waits for `auto_truncate_pause_ms` to pass.
+    ///
+    /// Until the next try, a WAL with that many frames no checkpoint has
+    /// copied yet gets a PASSIVE one (`checkpointMember`), if it has also
+    /// grown by that many since this handle's last try. Both matter when
+    /// overlapping transactions keep the WAL from restarting: it then only
+    /// grows (SQLite's checkpoint starvation), and an older read mark can
+    /// keep a checkpoint from copying the newest frames, so without them
+    /// every begin would try one and the writers would serialize on R[m]
+    /// EX (#348).
     pub fn autoCheckpoint(conn: *Conn) void {
         if (conn.autocheckpoint == 0 or conn.mode != .cwal or conn.role != .writer) return;
         if (c.sqlite3_get_autocommit(conn.db) == 0 or conn.txn != .none) return;
@@ -10933,9 +10961,10 @@ pub const Conn = struct {
                 }
                 continue;
             }
-            if (wal.uncopied < conn.autocheckpoint) continue;
+            const limit = wal.limit(conn.autocheckpoint);
+            if (wal.uncopied < limit) continue;
             const last = conn.auto_checkpoint_wal[m];
-            if (wal.salt == last.salt and wal.frames -| last.frames < conn.autocheckpoint) continue;
+            if (wal.salt == last.salt and wal.frames -| last.frames < limit) continue;
             conn.auto_checkpoint_wal[m] = wal;
             const t0 = monotonicNs();
             if (conn.checkpointMember(m) catch false) conn.stats.auto_checkpoints += 1;
@@ -10943,11 +10972,7 @@ pub const Conn = struct {
         }
     }
 
-    /// `autoCheckpoint`'s TRUNCATE: a WAL of this many autocheckpoint sizes
-    /// since its last restart (4000 frames, 16 MiB of 4 KiB pages, at
-    /// SQLite's default 1000).
-    pub const auto_truncate_factor = 4;
-    /// How long its first TRUNCATE since a restart waits for readers before
+    /// How long the first TRUNCATE since a restart waits for readers before
     /// it gives up until the next try. A reader that began after the
     /// checkpoint copied the WAL reads at mark 0 and does not hold the
     /// restart up, so the wait is for transactions already open: short read
@@ -10971,16 +10996,16 @@ pub const Conn = struct {
     /// refused: a transaction that stays open for minutes refuses every
     /// try, and this keeps the waits under 10% of the writer's time.
     pub const auto_truncate_pause_ms = 20 * auto_truncate_max_wait_ms;
-    /// Frames after a TRUNCATE that did not restart the WAL before the
-    /// next try.
+    /// Frames (of 4 KiB pages, `WalFrames.limit`) after a TRUNCATE that did
+    /// not restart the WAL before the next try.
     pub const auto_truncate_retry_frames = 256;
 
     fn autoTruncateDue(conn: *Conn, m: usize, wal: WalFrames) bool {
         if (fault.mutated("no-auto-truncate")) return false;
-        if (wal.frames < auto_truncate_factor * conn.autocheckpoint) return false;
+        if (wal.frames < wal.limit(conn.autocheckpoint)) return false;
         const last = conn.auto_truncate_wal[m] orelse return true;
         if (wal.salt != last.salt) return true;
-        return wal.frames -| last.frames >= auto_truncate_retry_frames and monotonicNs() >= conn.auto_truncate_after_ns[m];
+        return wal.frames -| last.frames >= wal.limit(auto_truncate_retry_frames) and monotonicNs() >= conn.auto_truncate_after_ns[m];
     }
 
     /// PASSIVE checkpoint of member m by an idle handle, under a
@@ -16578,16 +16603,15 @@ pub const Conn = struct {
     /// commit frame has a wrong salt, and none before it ends a commit. The
     /// next commit writes over them. The cut costs a truncation and a sync per
     /// member, so it is made only for more frames than an automatic checkpoint
-    /// leaves in a WAL (`auto_truncate_factor`), because those checkpoints
+    /// leaves in a WAL (`Options.autocheckpoint`), because those checkpoints
     /// do not count these. The recovery of a prepare that died cuts always
     /// (`recoverFence`), as for any commit that did. `page_size` is that of
     /// the WAL's own header: the wal-index header that the rollback puts back
     /// has none if the prepare was the first write after an open.
     fn leavesFrames(conn: *const Conn, page_size: i64, bytes: i64) bool {
         if (fault.mutated("prep-cut-kept")) return false;
-        // SQLite's own size where none is set.
-        const size: i64 = if (conn.autocheckpoint == 0) 1000 else conn.autocheckpoint;
-        const frames = auto_truncate_factor * size;
+        const size = if (conn.autocheckpoint == 0) auto_checkpoint_frames else conn.autocheckpoint;
+        const frames: i64 = framesFor(size, @intCast(page_size));
         return bytes <= frames * (wal_frame_header_size + page_size) or fault.mutated("prep-large-uncut");
     }
 

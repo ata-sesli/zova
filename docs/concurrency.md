@@ -1580,8 +1580,8 @@ error detail names the store and the transaction.
 ### What a prepare leaves in the `-wal` file
 
 A prepare leaves the pages that it wrote in each member's `-wal` file, up to
-four times the automatic checkpoint size (16 MiB with 4096-byte pages and the
-default of 1000). It cuts off a larger number of pages, which takes longer.
+the size at which Zova empties that file by itself (32 MiB with 4096-byte
+pages). It cuts off a larger number of pages, which takes longer.
 They are no commit: no query, checkpoint or recovery reads them, and later
 commits write over them. Two things follow:
 
@@ -1750,15 +1750,25 @@ database is written only through its own worker connection.
   itself is marked read-only.
 - **Same host only.** SQLite's WAL mode requires all handles to be on the same
   machine. It does not work across a network filesystem, so Zova refuses one.
+- **Zova empties a WAL at 32 MiB.** When a write begins and finds 8,192 pages
+  in a member's `-wal` file, it first copies them into the database file and
+  empties the `-wal` file. With pages larger than 4 KiB it does so after fewer
+  pages, also at 32 MiB. Every page is written once to the WAL and once more by
+  this copy, so pages that change often are copied less often the larger the WAL
+  may get. The write that makes the copy takes longer, and other writes of the
+  same file wait for it. Each file of a set has its own `-wal` file, so allow
+  32 MiB of disk space for every file that is written. Up to 2.0.0-alpha.5 the
+  copy was made at 1,000 pages and the file emptied at 4,000. To copy at a
+  moment of your choice, call a `truncate` checkpoint.
 - **Long read transactions make the WAL file grow.** SQLite moves WAL content
   back into the database file in checkpoints, and a checkpoint cannot pass a
   point that an open read transaction still needs. Keep reader transactions
   short. The checkpoint call reports, per member, the frames in the WAL and
   the frames copied back, so a WAL that keeps growing is visible; a
   `truncate` checkpoint with no readers active resets the `-wal` file to zero
-  bytes. Zova also resets a WAL that has grown to 4,000 pages by itself, when a
-  writer begins. For that the writer waits for the reads that are open: 10 ms at
-  first, and up to 250 ms twice for each file after tries that failed. If reads
+  bytes. The writer that empties a WAL of 32 MiB waits for the reads that are
+  open: 10 ms at first, and up to 250 ms twice for each file after tries that
+  failed. Beside such reads a WAL can grow a few MiB beyond the 32. If reads
   follow each other without a gap and each lasts longer than 250 ms, the WAL can
   still keep growing. `zova salvage` of a database that another program has open
   is one such read from its start to its end:

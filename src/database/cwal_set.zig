@@ -1232,8 +1232,7 @@ fn openSet(path: [:0]const u8, options: OpenOptions, relocation: ?*relocate.Relo
             .schemas = member_schemas[0..members.len],
             .slots = members.slots[0..members.len],
             .require_markers = true,
-            // SQLite's default, as on a plain set.
-            .autocheckpoint = 1000,
+            .autocheckpoint = Conn.auto_checkpoint_frames,
             .resolver = if (is_standby) standby.readerResolver else resolveMembers,
             .pending = members.pending,
             .replica = is_standby,

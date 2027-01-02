@@ -1,19 +1,16 @@
 //! #590: a member's WAL must stay bounded under a steady writer.
 //!
-//! CWAL checkpoints a member before a write transaction once its WAL holds
-//! `autocheckpoint` (1000) frames no checkpoint copied, and at most once per
-//! 1000 frames (`Conn.autoCheckpoint`, #348). SQLite restarts the WAL only at
-//! the next write transaction's begin, and only if the WAL is then fully
-//! checkpointed and it can take read slots 1..4 exclusive. A refusal at that
-//! moment is not retried for another 1000 frames, so a refusal at nearly
-//! every attempt makes the WAL grow without bound:
+//! A PASSIVE checkpoint alone does not bound it. SQLite restarts the WAL only
+//! at the next write transaction's begin, and only if the WAL is then fully
+//! checkpointed and it can take read slots 1..4 exclusive:
 //! - on a replication source, the gate (#360 G1) refuses while the history
 //!   has not copied every frame, or while the producer holds the state lock;
 //! - on any CWAL set, a standby included, a reader whose snapshot is open at
 //!   that moment holds a read slot.
-//! So the writer escalates to a TRUNCATE checkpoint once a WAL holds four
-//! autocheckpoint sizes since its last restart (`Conn.autoCheckpoint`), and
-//! waits longer for readers after each try that they refused.
+//! So before a write transaction the writer runs a TRUNCATE checkpoint once a
+//! WAL holds `Conn.auto_checkpoint_frames` (32 MiB) since its last restart
+//! (`Conn.autoCheckpoint`), and waits longer for readers after each try that
+//! they refused.
 
 const std = @import("std");
 const testing = std.testing;
@@ -26,12 +23,15 @@ const testingDbPath = @import("zova_test_support.zig").testingDbPath;
 
 const Database = zova.Database;
 
-/// Commits each test makes: about 12 checkpoint intervals of 1000 frames.
-const commits = 12_000;
-/// The bound: six checkpoint intervals of 4 KiB frames. A set without the
-/// defect stays near one interval (4 MiB); with it, the WAL holds every
-/// frame of the run (about 50 MiB).
-pub const wal_bound = 6 * 1000 * (4096 + 24);
+/// Commits each test makes, of about 4 frames each.
+const commits = 6_000;
+/// The bound: 32 MiB of 4 KiB pages, and 2000 frames for the tries that
+/// readers refuse. A set without the defect stays near the 32 MiB; with it,
+/// the WAL holds every frame of the run (about 96 MiB).
+pub const wal_bound = (Limit.auto_checkpoint_frames + 2000) * (4096 + 24);
+const Limit = if (cwal_set.available) cwal.Conn else struct {
+    const auto_checkpoint_frames = 0;
+};
 
 fn open(path: [:0]const u8) !Database {
     return Database.openWithOptions(path, .{ .busy_timeout_ms = 5000 });
@@ -70,12 +70,12 @@ fn walPath(buf: []u8, path: []const u8, replicated: bool) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}-{s}", .{ path, if (replicated) "zwal" else "wal" });
 }
 
-/// `commits` one-row commits of a 1000-byte blob; `after(i)` runs after
+/// `commits` one-row commits of a 3000-byte blob; `after(i)` runs after
 /// commit i. Returns main's largest WAL size.
 fn write(db: *Database, wal: []const u8, ctx: anytype, comptime after: fn (@TypeOf(ctx), usize) anyerror!void) !u64 {
     var peak: u64 = 0;
     for (0..commits) |i| {
-        try db.exec("insert into t values (randomblob(1000))");
+        try db.exec("insert into t values (randomblob(3000))");
         try after(ctx, i);
         peak = @max(peak, fileSize(wal));
     }
@@ -281,6 +281,7 @@ test "#590: a try outlasts the read open at its start and the one after it" {
     var db = try open(path);
     defer db.deinit();
     const conn = db.cwal_conn.?;
+    conn.autocheckpoint = 1000;
     {
         // An open read keeps the WAL from restarting meanwhile.
         var pin = try Database.openWithOptions(path, .{ .read_only = true, .busy_timeout_ms = 5000 });
@@ -289,9 +290,11 @@ test "#590: a try outlasts the read open at its start and the one after it" {
         var stmt = try pin.sqlite_db.prepare("select count(*) from t");
         _ = try stmt.step();
         stmt.deinit();
-        for (0..1500) |_| try db.exec("insert into t values (randomblob(1000))");
+        for (0..1000) |_| try db.exec("insert into t values (randomblob(1000))");
         try pin.commit();
     }
+    // Few enough tries that no pause follows them.
+    try testing.expect(conn.stats.auto_truncate_busy > 0 and conn.auto_truncate_after_ns[0] == 0);
     // No checkpoint until the reads run.
     conn.autocheckpoint = 0;
 

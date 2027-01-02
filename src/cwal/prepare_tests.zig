@@ -2170,9 +2170,9 @@ test "#555 a prepare leaves its frames in the WAL: no truncation, no sync, the r
 }
 
 /// A prepare with one frame more than the limit is cut, one at the limit is
-/// not. The limit is `auto_truncate_factor` (4) times the size of an
-/// automatic checkpoint, also for the first write after the set was opened,
-/// when no wal-index header has the page size yet.
+/// not. The limit is the size of an automatic checkpoint, also for the first
+/// write after the set was opened, when no wal-index header has the page size
+/// yet.
 fn scenarioLargePrepare() anyerror!void {
     var frames: u32 = 0;
     for (0..5) |step| {
@@ -2184,8 +2184,8 @@ fn scenarioLargePrepare() anyerror!void {
         var options = writer;
         options.autocheckpoint = switch (step) {
             0 => 1000,
-            1, 3 => std.math.divCeil(u32, frames, 4) catch unreachable,
-            else => (frames - 1) / 4,
+            1, 3 => frames,
+            else => frames - 1,
         };
         // The first open of a new set writes its marker tables.
         if (first) (try cwal.Conn.open(set.slice(), options)).close();
